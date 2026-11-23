@@ -30,6 +30,8 @@ import {
   isTranslationalChannel,
   getChannelUnit,
   getChannelLabel,
+  getStepEventTime,
+  getStepUniqueKey,
 } from './sixChannelGraphing';
 
 export interface MetrologyEvaluationContext {
@@ -528,6 +530,7 @@ export function estimateStepChannelSigma(
 export function computeSeriesErrorAnalysis(params: {
   steps: PointStep[];
   frames: number[];
+  stepKeys?: string[];
   yValues: (number | null)[];
   xValues: (number | null)[];
   varY: PlotVariable;
@@ -539,6 +542,7 @@ export function computeSeriesErrorAnalysis(params: {
   const {
     steps,
     frames,
+    stepKeys,
     yValues,
     xValues,
     varY,
@@ -586,11 +590,11 @@ export function computeSeriesErrorAnalysis(params: {
   const mode: '2D' | '3D' | '6DOF' =
     normalizedContextMode ?? (has6Dof ? '6DOF' : has3D ? '3D' : '2D');
 
-  // Estimate average frame interval dt
+  // Estimate average frame interval dt (using unified eventTimeSec when present)
   let dtSum = 0;
   let dtCount = 0;
   for (let i = 1; i < steps.length; i++) {
-    const dt = steps[i].time - steps[i - 1].time;
+    const dt = getStepEventTime(steps[i]) - getStepEventTime(steps[i - 1]);
     if (dt > 1e-7) {
       dtSum += dt;
       dtCount++;
@@ -663,8 +667,12 @@ export function computeSeriesErrorAnalysis(params: {
 
   // Calibration scale in px/m
   const scalePxPerMeter = context?.calibration?.scale || 400;
+  const stepByKey = new Map<string, PointStep>();
   const stepByFrame = new Map<number, PointStep>();
-  for (const s of steps) {
+  for (let idx = 0; idx < steps.length; idx++) {
+    const s = steps[idx];
+    stepByKey.set(getStepUniqueKey(s, idx), s);
+    if (s.stepKey) stepByKey.set(s.stepKey, s);
     stepByFrame.set(s.frame, s);
   }
 
@@ -700,12 +708,14 @@ export function computeSeriesErrorAnalysis(params: {
 
   for (let i = 0; i < frames.length; i++) {
     const frameNum = frames[i];
-    const step = stepByFrame.get(frameNum);
+    const stepKey = stepKeys?.[i];
+    const step = (stepKey ? stepByKey.get(stepKey) : undefined) ?? stepByFrame.get(frameNum);
     const yVal = yValues[i];
     const xVal = xValues[i];
 
     if (!step || yVal === null || !Number.isFinite(yVal)) {
       frameMetrics.push({
+        stepKey,
         frame: frameNum,
         value: null,
         xValue: xVal,
@@ -775,6 +785,7 @@ export function computeSeriesErrorAnalysis(params: {
 
     const effResAbs = Number((residualAbs > 0 ? residualAbs : sigmaY).toFixed(6));
     frameMetrics.push({
+      stepKey,
       frame: frameNum,
       value: yVal,
       xValue: xVal,

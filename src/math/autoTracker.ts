@@ -1,11 +1,13 @@
 /**
- * Defense-Grade Sub-Pixel 2D Template Auto-Tracker (TEMA / TrackEye / OSP Architecture)
+ * Defense-Grade Sub-Pixel 2D Template Auto-Tracker
  *
  * Implements:
  * 1. Zero-Mean Normalized Cross-Correlation (ZNCC) template matching within a configurable search window
- * 2. 2D Sub-Pixel Parabolic Peak Refinement (1/20th pixel precision) around the integer correlation peak
- * 3. Adaptive template blending (controlled evolution rate) to handle slight perspective/lighting changes
- * 4. Direct integration with AviHighSpeedLoader (zero-copy File.slice() frame decoding) and HTMLCanvasElement
+ * 2. Strictly concave 2D Sub-Pixel Parabolic Peak Refinement clamped to [-0.5, +0.5] px
+ * 3. Zero-variance flat-patch guard (prevents NaN and false-positive locks on uniform backgrounds)
+ * 4. Adaptive template blending (controlled evolution rate) to handle gradual perspective/lighting changes
+ * 5. Full-resolution native decoding via UnifiedFrameSource (zero-copy raw luma / decoded frames)
+ *    or a detached native-resolution HTML5 <video> element with AbortSignal cancellation & event-loop yielding
  */
 
 import {
@@ -35,7 +37,7 @@ export interface TemplatePatch {
   radius: number;
   luminance: Float32Array;
   mean: number;
-  stdDev: number;
+  stdDev: number; // L2 norm of zero-mean patch: sqrt(sum((T - mean)^2)); 0 on flat patch
 }
 
 export interface SubPixelMatchResult {
@@ -45,6 +47,83 @@ export interface SubPixelMatchResult {
   intU: number; // Integer peak u
   intV: number; // Integer peak v
   znccScore: number; // Peak Zero-Mean Normalized Cross-Correlation in [-1, 1]
+}
+
+export interface AutoTrackedPoint {
+  frame: number;
+  u: number;
+  v: number;
+  znccScore: number;
+}
+
+export type AutoTrackStopReason =
+  | 'completed'
+  | 'aborted'
+  | 'low_correlation'
+  | 'flat_template'
+  | 'frame_decode_failed'
+  | 'no_media';
+
+export interface AutoTrackerProgress {
+  currentFrame: number;
+  startFrame: number;
+  endFrame: number;
+  processedFrames: number;
+  totalExpectedFrames: number;
+  matchedCount: number;
+  lastZnccScore: number;
+  lastU: number;
+  lastV: number;
+}
+
+export interface AutoTrackerRunOptions {
+  signal?: AbortSignal;
+  onProgress?: (progress: AutoTrackerProgress) => void;
+  /** Yield to the browser event loop every N frames (default: 1 when interactive). */
+  yieldEveryFrames?: number;
+}
+
+export interface AutoTrackerSequenceReport {
+  points: AutoTrackedPoint[];
+  stoppedReason: AutoTrackStopReason;
+  lastZnccScore: number;
+  framesProcessed: number;
+  nativeWidth: number;
+  nativeHeight: number;
+}
+
+const MIN_PATCH_STDDEV = 1e-6;
+const MIN_TARGET_VARIANCE_SQ = 1e-12;
+const MIN_PARABOLA_CONCAVITY = -1e-9;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/**
+ * Computes strictly concave 1D parabolic sub-pixel peak offset around the center sample.
+ * For samples at x = -1, 0, +1 with values (sPrev, sCenter, sNext):
+ *   denom = 2 * (sPrev - 2 * sCenter + sNext)
+ * A true local maximum requires strict concavity (denom < -1e-9).
+ * The returned offset is strictly clamped to [-0.5, +0.5] pixels.
+ */
+export function refineParabolicSubPixelOffset(
+  sPrev: number,
+  sCenter: number,
+  sNext: number
+): number {
+  if (!Number.isFinite(sPrev) || !Number.isFinite(sCenter) || !Number.isFinite(sNext)) {
+    return 0;
+  }
+  const denom = 2 * (sPrev - 2 * sCenter + sNext);
+  if (!(denom < MIN_PARABOLA_CONCAVITY)) {
+    return 0;
+  }
+  const rawOffset = (sPrev - sNext) / denom;
+  if (!Number.isFinite(rawOffset)) {
+    return 0;
+  }
+  return Math.max(-0.5, Math.min(0.5, rawOffset));
 }
 
 /**
@@ -93,6 +172,7 @@ export function sampleLuminanceBilinear(
 
 /**
  * Extracts a normalized template patch centered at (centerU, centerV) from a luminance buffer.
+ * Preserves true zero stdDev on flat/constant patches so zero-variance templates are explicitly rejected.
  */
 export function extractTemplatePatch(
   lum: Float32Array,
@@ -102,13 +182,14 @@ export function extractTemplatePatch(
   centerV: number,
   radius: number
 ): TemplatePatch {
-  const size = 2 * radius + 1;
+  const safeRadius = Math.max(1, Math.round(radius));
+  const size = 2 * safeRadius + 1;
   const patch = new Float32Array(size * size);
   let sum = 0;
 
   let idx = 0;
-  for (let dy = -radius; dy <= radius; dy++) {
-    for (let dx = -radius; dx <= radius; dx++) {
+  for (let dy = -safeRadius; dy <= safeRadius; dy++) {
+    for (let dx = -safeRadius; dx <= safeRadius; dx++) {
       const val = sampleLuminanceBilinear(lum, imgWidth, imgHeight, centerU + dx, centerV + dy);
       patch[idx++] = val;
       sum += val;
@@ -121,12 +202,12 @@ export function extractTemplatePatch(
     const d = patch[i] - mean;
     sqSum += d * d;
   }
-  const stdDev = Math.sqrt(Math.max(1e-9, sqSum));
+  const stdDev = sqSum > 0 ? Math.sqrt(sqSum) : 0;
 
   return {
     width: size,
     height: size,
-    radius,
+    radius: safeRadius,
     luminance: patch,
     mean,
     stdDev,
@@ -136,6 +217,7 @@ export function extractTemplatePatch(
 /**
  * Computes Zero-Mean Normalized Cross-Correlation (ZNCC) between a TemplatePatch and
  * a candidate integer location (candU, candV) in the target luminance image.
+ * Strictly returns 0 (never NaN) if either the template or target window has zero variance.
  */
 export function evaluateZNCCAtPoint(
   template: TemplatePatch,
@@ -145,8 +227,13 @@ export function evaluateZNCCAtPoint(
   candU: number,
   candV: number
 ): number {
+  if (!Number.isFinite(template.stdDev) || template.stdDev < MIN_PATCH_STDDEV) {
+    return 0;
+  }
+
   const r = template.radius;
   const n = template.luminance.length;
+  if (n === 0 || imgWidth <= 0 || imgHeight <= 0) return 0;
 
   let sumTarget = 0;
   for (let dy = -r; dy <= r; dy++) {
@@ -175,14 +262,23 @@ export function evaluateZNCCAtPoint(
     }
   }
 
-  const denom = template.stdDev * Math.sqrt(Math.max(1e-9, denomTargetSq));
-  if (denom < 1e-7) return 0;
-  return Math.max(-1, Math.min(1, num / denom));
+  if (!Number.isFinite(denomTargetSq) || denomTargetSq < MIN_TARGET_VARIANCE_SQ) {
+    return 0;
+  }
+
+  const denom = template.stdDev * Math.sqrt(denomTargetSq);
+  if (!Number.isFinite(denom) || denom < 1e-9) {
+    return 0;
+  }
+  const score = num / denom;
+  if (!Number.isFinite(score)) return 0;
+  return Math.max(-1, Math.min(1, score));
 }
 
 /**
  * Searches for a TemplatePatch around (searchCenterU, searchCenterV) in targetLum using ZNCC
- * and refines the correlation peak to sub-pixel precision via 2D parabolic interpolation.
+ * and refines the correlation peak to sub-pixel precision via strictly concave 2D parabolic
+ * interpolation clamped to [-0.5, +0.5] px.
  */
 export function matchTemplateZNCCSubPixel(
   template: TemplatePatch,
@@ -193,6 +289,28 @@ export function matchTemplateZNCCSubPixel(
   searchCenterV: number,
   config: AutoTrackerConfig = DEFAULT_AUTO_TRACKER_CONFIG
 ): SubPixelMatchResult {
+  const fallbackU = Number.isFinite(searchCenterU) ? searchCenterU : 0;
+  const fallbackV = Number.isFinite(searchCenterV) ? searchCenterV : 0;
+
+  // Reject zero-variance / flat templates immediately to prevent NaN or arbitrary locks
+  if (
+    !Number.isFinite(template.stdDev) ||
+    template.stdDev < MIN_PATCH_STDDEV ||
+    !Number.isFinite(searchCenterU) ||
+    !Number.isFinite(searchCenterV) ||
+    imgWidth <= 0 ||
+    imgHeight <= 0
+  ) {
+    return {
+      matched: false,
+      u: fallbackU,
+      v: fallbackV,
+      intU: Math.round(fallbackU),
+      intV: Math.round(fallbackV),
+      znccScore: 0,
+    };
+  }
+
   const sr = Math.max(2, Math.round(config.searchRadius));
   const minU = Math.max(template.radius + 1, Math.round(searchCenterU) - sr);
   const maxU = Math.min(imgWidth - template.radius - 2, Math.round(searchCenterU) + sr);
@@ -202,10 +320,10 @@ export function matchTemplateZNCCSubPixel(
   if (minU > maxU || minV > maxV) {
     return {
       matched: false,
-      u: searchCenterU,
-      v: searchCenterV,
-      intU: Math.round(searchCenterU),
-      intV: Math.round(searchCenterV),
+      u: fallbackU,
+      v: fallbackV,
+      intU: Math.round(fallbackU),
+      intV: Math.round(fallbackV),
       znccScore: 0,
     };
   }
@@ -225,32 +343,32 @@ export function matchTemplateZNCCSubPixel(
     }
   }
 
-  // 2D Sub-Pixel Parabolic Peak Fitting along U and V axes around (bestU, bestV)
+  if (!Number.isFinite(bestScore) || bestScore < -1) {
+    return {
+      matched: false,
+      u: fallbackU,
+      v: fallbackV,
+      intU: Math.round(fallbackU),
+      intV: Math.round(fallbackV),
+      znccScore: 0,
+    };
+  }
+
+  // Strictly concave 2D Sub-Pixel Parabolic Peak Fitting along U and V axes around (bestU, bestV),
+  // clamped strictly to [-0.5, +0.5] px.
   let deltaU = 0;
   let deltaV = 0;
 
   if (bestU > minU && bestU < maxU) {
     const sLeft = evaluateZNCCAtPoint(template, targetLum, imgWidth, imgHeight, bestU - 1, bestV);
     const sRight = evaluateZNCCAtPoint(template, targetLum, imgWidth, imgHeight, bestU + 1, bestV);
-    const denomU = 2 * (sLeft - 2 * bestScore + sRight);
-    if (Math.abs(denomU) > 1e-7) {
-      const offset = (sLeft - sRight) / denomU;
-      if (Math.abs(offset) <= 0.75) {
-        deltaU = offset;
-      }
-    }
+    deltaU = refineParabolicSubPixelOffset(sLeft, bestScore, sRight);
   }
 
   if (bestV > minV && bestV < maxV) {
     const sUp = evaluateZNCCAtPoint(template, targetLum, imgWidth, imgHeight, bestU, bestV - 1);
     const sDown = evaluateZNCCAtPoint(template, targetLum, imgWidth, imgHeight, bestU, bestV + 1);
-    const denomV = 2 * (sUp - 2 * bestScore + sDown);
-    if (Math.abs(denomV) > 1e-7) {
-      const offset = (sUp - sDown) / denomV;
-      if (Math.abs(offset) <= 0.75) {
-        deltaV = offset;
-      }
-    }
+    deltaV = refineParabolicSubPixelOffset(sUp, bestScore, sDown);
   }
 
   const subU = bestU + deltaU;
@@ -276,7 +394,11 @@ export function evolveTemplatePatch(
   evolutionRate: number
 ): TemplatePatch {
   const alpha = Math.max(0, Math.min(0.5, evolutionRate));
-  if (alpha <= 0 || reference.luminance.length !== currentPatch.luminance.length) {
+  if (
+    alpha <= 0 ||
+    reference.luminance.length !== currentPatch.luminance.length ||
+    currentPatch.stdDev < MIN_PATCH_STDDEV
+  ) {
     return reference;
   }
 
@@ -294,21 +416,23 @@ export function evolveTemplatePatch(
     const d = blended[i] - mean;
     sqSum += d * d;
   }
+  const stdDev = sqSum > 0 ? Math.sqrt(sqSum) : 0;
+  if (stdDev < MIN_PATCH_STDDEV) {
+    return reference;
+  }
 
   return {
     ...reference,
     luminance: blended,
     mean,
-    stdDev: Math.sqrt(Math.max(1e-9, sqSum)),
+    stdDev,
   };
 }
 
 /**
  * Unified frame pixel sampler for ZNCC auto-tracking across both `UnifiedFrameSource`
  * (.AVI, Photo-JPEG .MOV, .GIF, image sequences, single images) and native HTML5 `<video>`.
- * Whenever a `UnifiedFrameSource` is active, fetches frame pixels directly via
- * `await frameSource.getFrame(frameIndex)` (drawn to an offscreen canvas for `getImageData`)
- * instead of reading from an unmounted `<video>` element.
+ * Always samples at FULL NATIVE RESOLUTION (never CSS-scaled display canvas).
  */
 export async function sampleFrameImageDataFromViewport(
   frameSource: UnifiedFrameSource | null,
@@ -319,7 +443,12 @@ export async function sampleFrameImageDataFromViewport(
     return await extractImageDataFromFrameSource(frameSource, frameIndex);
   }
 
-  if (videoElement && videoElement.readyState >= 2 && videoElement.videoWidth > 0 && videoElement.videoHeight > 0) {
+  if (
+    videoElement &&
+    videoElement.readyState >= 2 &&
+    videoElement.videoWidth > 0 &&
+    videoElement.videoHeight > 0
+  ) {
     if (typeof document !== 'undefined') {
       const canvas = document.createElement('canvas');
       canvas.width = videoElement.videoWidth;
@@ -336,23 +465,77 @@ export async function sampleFrameImageDataFromViewport(
 }
 
 /**
- * Runs multi-frame ZNCC + Sub-Pixel auto-tracking directly on any `UnifiedFrameSource`
- * (`AviHighSpeedLoader`, `QuickTimeMovSliceLoader`, `AnimatedGifLoader`, `ImageSequenceLoader`).
+ * Extracts a linear luminance buffer from any `UnifiedFrameSource` (or HTML5 `<video>`).
+ * For high-bit-depth raw cameras (`.cine`, `.mraw`, 16-bit `.tiff`), prefers `getRawLumaFrame()`
+ * so 10/12/16-bit sensor precision is preserved untouched by display tone-mapping (Black/White/Gamma).
  */
-export async function autoTrackSequenceOnFrameSource(
-  frameSource: UnifiedFrameSource,
+export async function sampleFrameLuminanceFromViewport(
+  frameSource: UnifiedFrameSource | null,
+  videoElement: HTMLVideoElement | null,
+  frameIndex: number
+): Promise<{ width: number; height: number; luminance: Float32Array } | null> {
+  if (frameSource && typeof frameSource.getRawLumaFrame === 'function') {
+    const raw = await frameSource.getRawLumaFrame(frameIndex);
+    if (raw && raw.width > 0 && raw.height > 0 && raw.data.length === raw.width * raw.height) {
+      return { width: raw.width, height: raw.height, luminance: raw.data };
+    }
+  }
+
+  const imgData = await sampleFrameImageDataFromViewport(frameSource, videoElement, frameIndex);
+  if (!imgData) return null;
+  return {
+    width: imgData.width,
+    height: imgData.height,
+    luminance: extractLuminanceBuffer(imgData),
+  };
+}
+
+/**
+ * Core frame-by-frame ZNCC sequence tracker parameterized by an arbitrary async full-res
+ * luminance decoder, with AbortSignal cancellation, flat-template rejection, and event-loop yielding.
+ */
+async function runAutoTrackSequenceWithFetcher(
+  fetchLuminance: (
+    frameIndex: number
+  ) => Promise<{ width: number; height: number; luminance: Float32Array } | null>,
   startFrame: number,
   endFrame: number,
   stepSize: number,
   initialU: number,
   initialV: number,
-  config: AutoTrackerConfig = DEFAULT_AUTO_TRACKER_CONFIG
-): Promise<{ frame: number; u: number; v: number; znccScore: number }[]> {
-  const firstFrameData = await extractImageDataFromFrameSource(frameSource, startFrame);
-  if (!firstFrameData) return [];
+  config: AutoTrackerConfig,
+  options?: AutoTrackerRunOptions
+): Promise<AutoTrackerSequenceReport> {
+  const safeStep = Math.max(1, Math.floor(stepSize));
+  const safeStart = Math.max(0, Math.floor(startFrame));
+  const safeEnd = Math.max(safeStart, Math.floor(endFrame));
+  const totalExpectedFrames = Math.floor((safeEnd - safeStart) / safeStep) + 1;
+  const yieldEvery = Math.max(1, options?.yieldEveryFrames ?? 1);
 
-  const { width, height } = firstFrameData;
-  const firstLum = extractLuminanceBuffer(firstFrameData);
+  if (options?.signal?.aborted) {
+    return {
+      points: [],
+      stoppedReason: 'aborted',
+      lastZnccScore: 0,
+      framesProcessed: 0,
+      nativeWidth: 0,
+      nativeHeight: 0,
+    };
+  }
+
+  const firstFrameLum = await fetchLuminance(safeStart);
+  if (!firstFrameLum) {
+    return {
+      points: [],
+      stoppedReason: 'frame_decode_failed',
+      lastZnccScore: 0,
+      framesProcessed: 0,
+      nativeWidth: 0,
+      nativeHeight: 0,
+    };
+  }
+
+  const { width, height, luminance: firstLum } = firstFrameLum;
   let template = extractTemplatePatch(
     firstLum,
     width,
@@ -362,26 +545,90 @@ export async function autoTrackSequenceOnFrameSource(
     config.templateRadius
   );
 
-  const tracked: { frame: number; u: number; v: number; znccScore: number }[] = [
-    { frame: startFrame, u: initialU, v: initialV, znccScore: 1.0 },
+  if (!Number.isFinite(template.stdDev) || template.stdDev < MIN_PATCH_STDDEV) {
+    return {
+      points: [],
+      stoppedReason: 'flat_template',
+      lastZnccScore: 0,
+      framesProcessed: 1,
+      nativeWidth: width,
+      nativeHeight: height,
+    };
+  }
+
+  const tracked: AutoTrackedPoint[] = [
+    { frame: safeStart, u: Number(initialU.toFixed(4)), v: Number(initialV.toFixed(4)), znccScore: 1.0 },
   ];
 
   let prevU = initialU;
   let prevV = initialV;
   let velU = 0;
   let velV = 0;
-  const safeStep = Math.max(1, Math.floor(stepSize));
+  let framesProcessed = 1;
+  let lastZnccScore = 1.0;
+  let stoppedReason: AutoTrackStopReason = 'completed';
 
-  for (let f = startFrame + safeStep; f <= endFrame; f += safeStep) {
-    const imgData = await extractImageDataFromFrameSource(frameSource, f);
-    if (!imgData) break;
+  options?.onProgress?.({
+    currentFrame: safeStart,
+    startFrame: safeStart,
+    endFrame: safeEnd,
+    processedFrames: 1,
+    totalExpectedFrames,
+    matchedCount: 1,
+    lastZnccScore: 1.0,
+    lastU: initialU,
+    lastV: initialV,
+  });
 
-    const lum = extractLuminanceBuffer(imgData);
+  for (let f = safeStart + safeStep; f <= safeEnd; f += safeStep) {
+    if (options?.signal?.aborted) {
+      stoppedReason = 'aborted';
+      break;
+    }
+
+    if (options && framesProcessed % yieldEvery === 0) {
+      await yieldToEventLoop();
+      if (options.signal?.aborted) {
+        stoppedReason = 'aborted';
+        break;
+      }
+    }
+
+    const frameLum = await fetchLuminance(f);
+    if (!frameLum) {
+      stoppedReason = 'frame_decode_failed';
+      break;
+    }
+
+    const lum = frameLum.luminance;
     const predU = config.useVelocityPrediction ? prevU + velU : prevU;
     const predV = config.useVelocityPrediction ? prevV + velV : prevV;
 
-    const match = matchTemplateZNCCSubPixel(template, lum, width, height, predU, predV, config);
+    const match = matchTemplateZNCCSubPixel(
+      template,
+      lum,
+      frameLum.width,
+      frameLum.height,
+      predU,
+      predV,
+      config
+    );
+    framesProcessed += 1;
+    lastZnccScore = match.znccScore;
+
     if (!match.matched) {
+      stoppedReason = 'low_correlation';
+      options?.onProgress?.({
+        currentFrame: f,
+        startFrame: safeStart,
+        endFrame: safeEnd,
+        processedFrames: framesProcessed,
+        totalExpectedFrames,
+        matchedCount: tracked.length,
+        lastZnccScore: match.znccScore,
+        lastU: prevU,
+        lastV: prevV,
+      });
       break;
     }
 
@@ -400,17 +647,257 @@ export async function autoTrackSequenceOnFrameSource(
     if (config.templateEvolutionRate > 0) {
       const newPatch = extractTemplatePatch(
         lum,
-        width,
-        height,
+        frameLum.width,
+        frameLum.height,
         match.u,
         match.v,
         config.templateRadius
       );
       template = evolveTemplatePatch(template, newPatch, config.templateEvolutionRate);
     }
+
+    options?.onProgress?.({
+      currentFrame: f,
+      startFrame: safeStart,
+      endFrame: safeEnd,
+      processedFrames: framesProcessed,
+      totalExpectedFrames,
+      matchedCount: tracked.length,
+      lastZnccScore: match.znccScore,
+      lastU: match.u,
+      lastV: match.v,
+    });
   }
 
-  return tracked;
+  return {
+    points: tracked,
+    stoppedReason,
+    lastZnccScore,
+    framesProcessed,
+    nativeWidth: width,
+    nativeHeight: height,
+  };
+}
+
+/**
+ * Runs multi-frame ZNCC + Sub-Pixel auto-tracking with full diagnostic report directly on any
+ * `UnifiedFrameSource` at native full resolution (or raw 10/12/16-bit luma when available).
+ */
+export async function autoTrackSequenceWithReportOnFrameSource(
+  frameSource: UnifiedFrameSource,
+  startFrame: number,
+  endFrame: number,
+  stepSize: number,
+  initialU: number,
+  initialV: number,
+  config: AutoTrackerConfig = DEFAULT_AUTO_TRACKER_CONFIG,
+  options?: AutoTrackerRunOptions
+): Promise<AutoTrackerSequenceReport> {
+  return await runAutoTrackSequenceWithFetcher(
+    (frameIndex) => sampleFrameLuminanceFromViewport(frameSource, null, frameIndex),
+    startFrame,
+    endFrame,
+    stepSize,
+    initialU,
+    initialV,
+    config,
+    options
+  );
+}
+
+/**
+ * Runs multi-frame ZNCC + Sub-Pixel auto-tracking directly on any `UnifiedFrameSource`
+ * (`AviHighSpeedLoader`, `QuickTimeMovSliceLoader`, `AnimatedGifLoader`, `ImageSequenceLoader`,
+ * `PhantomCineLoader`, `PhotronMrawLoader`, `TiffSequenceLoader`).
+ * Automatically preserves full 10/12/16-bit raw luminance precision when `getRawLumaFrame` is available.
+ */
+export async function autoTrackSequenceOnFrameSource(
+  frameSource: UnifiedFrameSource,
+  startFrame: number,
+  endFrame: number,
+  stepSize: number,
+  initialU: number,
+  initialV: number,
+  config: AutoTrackerConfig = DEFAULT_AUTO_TRACKER_CONFIG,
+  options?: AutoTrackerRunOptions
+): Promise<AutoTrackedPoint[]> {
+  const report = await autoTrackSequenceWithReportOnFrameSource(
+    frameSource,
+    startFrame,
+    endFrame,
+    stepSize,
+    initialU,
+    initialV,
+    config,
+    options
+  );
+  return report.points;
+}
+
+/**
+ * Runs multi-frame ZNCC + Sub-Pixel auto-tracking on an HTML5 `<video>` URL using a detached
+ * offscreen `<video>` element and a full-native-resolution (`videoWidth × videoHeight`) offscreen
+ * canvas so CSS display scaling never degrades sub-pixel tracking accuracy.
+ */
+export async function autoTrackSequenceOnVideoUrl(
+  videoUrl: string,
+  playbackFps: number,
+  startFrame: number,
+  endFrame: number,
+  stepSize: number,
+  initialU: number,
+  initialV: number,
+  config: AutoTrackerConfig = DEFAULT_AUTO_TRACKER_CONFIG,
+  options?: AutoTrackerRunOptions & { frameTimestampsSec?: number[] }
+): Promise<AutoTrackerSequenceReport> {
+  if (!videoUrl || typeof document === 'undefined') {
+    return {
+      points: [],
+      stoppedReason: 'no_media',
+      lastZnccScore: 0,
+      framesProcessed: 0,
+      nativeWidth: 0,
+      nativeHeight: 0,
+    };
+  }
+
+  const safePlaybackFps = Math.max(1, Number.isFinite(playbackFps) ? playbackFps : 30);
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.crossOrigin = 'anonymous';
+  video.src = videoUrl;
+
+  const waitForMetadata = (): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        video.removeEventListener('loadeddata', onReady);
+        video.removeEventListener('loadedmetadata', onMeta);
+        video.removeEventListener('error', onErr);
+        options?.signal?.removeEventListener('abort', onAbort);
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const onReady = () => done(video.videoWidth > 0 && video.videoHeight > 0);
+      const onMeta = () => {
+        if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+          done(true);
+        }
+      };
+      const onErr = () => done(false);
+      const onAbort = () => done(false);
+      const timer = setTimeout(() => done(video.videoWidth > 0 && video.videoHeight > 0), 10000);
+      video.addEventListener('loadeddata', onReady);
+      video.addEventListener('loadedmetadata', onMeta);
+      video.addEventListener('error', onErr);
+      options?.signal?.addEventListener('abort', onAbort, { once: true });
+      video.load();
+    });
+
+  const seekVideoToTime = (targetTimeSec: number): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (options?.signal?.aborted) {
+        resolve(false);
+        return;
+      }
+      const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetTimeSec + 1;
+      const clamped = Math.max(0, Math.min(Math.max(0, duration - 1e-4), targetTimeSec));
+      if (Math.abs(video.currentTime - clamped) < 0.0005 && video.readyState >= 2) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        video.removeEventListener('seeked', onSeeked);
+        video.removeEventListener('error', onErr);
+        options?.signal?.removeEventListener('abort', onAbort);
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const onSeeked = () => done(true);
+      const onErr = () => done(false);
+      const onAbort = () => done(false);
+      const timer = setTimeout(() => done(video.readyState >= 2), 4000);
+      video.addEventListener('seeked', onSeeked);
+      video.addEventListener('error', onErr);
+      options?.signal?.addEventListener('abort', onAbort, { once: true });
+      video.currentTime = clamped;
+    });
+
+  try {
+    const loaded = await waitForMetadata();
+    if (!loaded || options?.signal?.aborted) {
+      return {
+        points: [],
+        stoppedReason: options?.signal?.aborted ? 'aborted' : 'frame_decode_failed',
+        lastZnccScore: 0,
+        framesProcessed: 0,
+        nativeWidth: 0,
+        nativeHeight: 0,
+      };
+    }
+
+    const nativeW = video.videoWidth;
+    const nativeH = video.videoHeight;
+    const offscreenCanvas = document.createElement('canvas');
+    offscreenCanvas.width = nativeW;
+    offscreenCanvas.height = nativeH;
+    const ctx = offscreenCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      return {
+        points: [],
+        stoppedReason: 'frame_decode_failed',
+        lastZnccScore: 0,
+        framesProcessed: 0,
+        nativeWidth: nativeW,
+        nativeHeight: nativeH,
+      };
+    }
+
+    const ptsTable = options?.frameTimestampsSec;
+    return await runAutoTrackSequenceWithFetcher(
+      async (frameIndex) => {
+        const targetSec =
+          ptsTable && frameIndex >= 0 && frameIndex < ptsTable.length && Number.isFinite(ptsTable[frameIndex])
+            ? ptsTable[frameIndex]
+            : (frameIndex + 0.5) / safePlaybackFps;
+        const ok = await seekVideoToTime(targetSec);
+        if (!ok || options?.signal?.aborted) return null;
+        ctx.drawImage(video, 0, 0, nativeW, nativeH);
+        const imageData = ctx.getImageData(0, 0, nativeW, nativeH);
+        return {
+          width: nativeW,
+          height: nativeH,
+          luminance: extractLuminanceBuffer(imageData),
+        };
+      },
+      startFrame,
+      endFrame,
+      stepSize,
+      initialU,
+      initialV,
+      config,
+      options
+    );
+  } finally {
+    try {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    } catch {
+      // ignore cleanup errors
+    }
+  }
 }
 
 /**
@@ -423,8 +910,9 @@ export async function autoTrackSequenceOnAviLoader(
   stepSize: number,
   initialU: number,
   initialV: number,
-  config: AutoTrackerConfig = DEFAULT_AUTO_TRACKER_CONFIG
-): Promise<{ frame: number; u: number; v: number; znccScore: number }[]> {
+  config: AutoTrackerConfig = DEFAULT_AUTO_TRACKER_CONFIG,
+  options?: AutoTrackerRunOptions
+): Promise<AutoTrackedPoint[]> {
   return await autoTrackSequenceOnFrameSource(
     aviLoader,
     startFrame,
@@ -432,6 +920,7 @@ export async function autoTrackSequenceOnAviLoader(
     stepSize,
     initialU,
     initialV,
-    config
+    config,
+    options
   );
 }

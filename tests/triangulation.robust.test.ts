@@ -30,8 +30,10 @@ describe('Batch 1: Numerically Robust Triangulation Suite', () => {
     ];
 
     for (const pt of testPoints) {
-      const p1 = project3DToDLT(pt.x, pt.y, pt.z, dltCam1);
-      const p2 = project3DToDLT(pt.x, pt.y, pt.z, dltCam2);
+      const p1 = project3DToDLT(pt.x, pt.y, pt.z, dltCam1)!;
+      const p2 = project3DToDLT(pt.x, pt.y, pt.z, dltCam2)!;
+      expect(p1).not.toBeNull();
+      expect(p2).not.toBeNull();
 
       const robust = triangulateDLTRobust(p1.u, p1.v, dltCam1, p2.u, p2.v, dltCam2);
 
@@ -59,8 +61,8 @@ describe('Batch 1: Numerically Robust Triangulation Suite', () => {
     );
 
     const groundTruth = { x: 0.5, y: 0.4, z: 0.3 };
-    const p1 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, dltCam1);
-    const p2 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, dltCam2);
+    const p1 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, dltCam1)!;
+    const p2 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, dltCam2)!;
 
     // Add +0.5 pixel noise
     const robust = triangulateDLTRobust(p1.u + 0.5, p1.v - 0.5, dltCam1, p2.u - 0.5, p2.v + 0.5, dltCam2);
@@ -113,8 +115,8 @@ describe('Batch 1: Numerically Robust Triangulation Suite', () => {
     );
 
     // Point in quadrant (+X, +Y, +Z): (0.5, 0.5, 0.5)
-    const proj1 = project3DToDLT(0.5, 0.5, 0.5, dltCam1);
-    const proj2 = project3DToDLT(0.5, 0.5, 0.5, dltCam2);
+    const proj1 = project3DToDLT(0.5, 0.5, 0.5, dltCam1)!;
+    const proj2 = project3DToDLT(0.5, 0.5, 0.5, dltCam2)!;
 
     expect(proj1.u).toBe(300); // 200 + 200*0.5
     expect(proj1.v).toBe(200); // 300 - 200*0.5
@@ -171,8 +173,8 @@ describe('Batch 1: Numerically Robust Triangulation Suite', () => {
   // 6. Extreme Outliers / Large Noise
   it('computes accurate RMS, Max, and Median reprojection metrics under asymmetric noise', () => {
     const { dltCam1, dltCam2 } = buildDefaultDLT('orthogonal-front-side', 200, 200);
-    const p1 = project3DToDLT(0.2, 0.3, 0.4, dltCam1);
-    const p2 = project3DToDLT(0.2, 0.3, 0.4, dltCam2);
+    const p1 = project3DToDLT(0.2, 0.3, 0.4, dltCam1)!;
+    const p2 = project3DToDLT(0.2, 0.3, 0.4, dltCam2)!;
 
     // Add asymmetric pixel errors: 2px on Cam 1, 6px on Cam 2
     const robust = triangulateDLTRobust(p1.u + 2.0, p1.v, dltCam1, p2.u, p2.v + 6.0, dltCam2);

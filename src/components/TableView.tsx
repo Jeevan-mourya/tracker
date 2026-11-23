@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Track, PointStep, ClipSettings, AnalysisMode, GraphConfig } from '../types';
+import { Track, PointStep, ClipSettings, AnalysisMode, GraphConfig, TriangulationConfig } from '../types';
 import { Copy, Download, Trash2, Check, Shield, Clock } from 'lucide-react';
 import { formatHighSpeedTime } from '../utils/highSpeedCameras';
 import {
@@ -8,6 +8,7 @@ import {
   isChannelRectifiedPositive,
   formatSignMatrixSummary,
   deriveSixChannelSeries,
+  getStepUniqueKey,
   DEFAULT_GRAPH_CONFIG,
 } from '../utils/sixChannelGraphing';
 import { formatCompactAbsoluteError } from '../utils/metrologyErrorEngine';
@@ -19,7 +20,10 @@ interface TableViewProps {
   clip?: ClipSettings;
   analysisMode?: AnalysisMode;
   graphConfig?: GraphConfig;
+  triangulation?: TriangulationConfig;
+  irigOriginIso?: string;
   onSelectFrame: (frame: number) => void;
+  onSelectEventTime?: (tauSec: number, cam1Frame?: number, cam2Frame?: number) => void;
   onDeletePoint: (frame: number) => void;
 }
 
@@ -34,7 +38,9 @@ export function buildCertifiedDefenseTelemetryCSV(
   analysisMode: AnalysisMode = '6DOF',
   graphConfig?: GraphConfig,
   viewMode: 'standard' | 'defense' = 'defense',
-  effectiveUnit: 's' | 'ms' | 'us' | 'ns' = 's'
+  effectiveUnit: 's' | 'ms' | 'us' | 'ns' = 's',
+  triangulation?: TriangulationConfig,
+  irigOriginIsoOverride?: string
 ): string {
   const rawSteps = activeTrack?.steps || [];
   if (rawSteps.length === 0) return '';
@@ -50,7 +56,13 @@ export function buildCertifiedDefenseTelemetryCSV(
   const activeVirtPtId = graphConfig?.activeVirtualPointId;
 
   const steps = conditionStepsForGraphing(rawSteps, filterCfg, refFrameMode, activeVirtPtId);
-  const sorted = [...steps].sort((a, b) => a.frame - b.frame);
+  const sorted = [...steps].sort((a, b) => {
+    if (a.eventTimeSec !== undefined || b.eventTimeSec !== undefined) {
+      const dt = (a.eventTimeSec ?? a.time) - (b.eventTimeSec ?? b.time);
+      if (Math.abs(dt) > 1e-9) return dt;
+    }
+    return a.frame - b.frame;
+  });
   const refT0Frame = graphConfig?.referenceFrameT0 ?? sorted[0]?.frame ?? 0;
   const refStep = sorted.find((s) => s.frame === refT0Frame) || sorted[0];
 
@@ -113,6 +125,25 @@ export function buildCertifiedDefenseTelemetryCSV(
     panel1ErrorReport.perFrame.map((f) => [f.frame, f])
   );
 
+  const irigEpochStr =
+    irigOriginIsoOverride || triangulation?.syncConfig?.irigOriginIso;
+  const irigResidualSec =
+    triangulation?.syncConfig?.subFrameResidualSec ?? triangulation?.timeOffsetCam2Sec;
+  const irigHeaderLines: string[] = [];
+  if (irigEpochStr) {
+    irigHeaderLines.push(`# IRIG-B Epoch (t = 0): ${irigEpochStr}`);
+  }
+  if (
+    triangulation?.syncConfig?.irigSyncActive ||
+    (irigResidualSec !== undefined && Number.isFinite(irigResidualSec) && Math.abs(irigResidualSec) > 0)
+  ) {
+    const resSec = Number.isFinite(irigResidualSec) ? Number(irigResidualSec) : 0;
+    const sign = resSec >= 0 ? '+' : '';
+    irigHeaderLines.push(
+      `# IRIG-B Sub-Frame Alignment Residual (dt): ${sign}${(resSec * 1000).toFixed(4)} ms (${sign}${resSec.toFixed(6)} s)`
+    );
+  }
+
   const metadataHeaderLines = [
     `# ==============================================================================`,
     `# CERTIFIED DEFENSE TELEMETRY & RANGE SAFETY METROLOGY EXPORT`,
@@ -126,6 +157,7 @@ export function buildCertifiedDefenseTelemetryCSV(
     `# Active Virtual Critical Point: ${activeVirtPtId || 'vp-cg (Missile CG)'}`,
     `# Minimum Store-to-Pylon Clearance: ${minClearanceLine}`,
     `# Sample Rate: ${clip?.fps || 500} fps`,
+    ...irigHeaderLines,
     `# ==============================================================================`,
     `# METROLOGICAL ACCURACY SUMMARY`,
     `# Overall Analysis Accuracy: ${panel1ErrorReport.overallAccuracyPct.toFixed(2)}%`,
@@ -187,11 +219,33 @@ export function buildCertifiedDefenseTelemetryCSV(
       'Residual_Abs',
     ];
 
+    const safeFmt = (val: number | null | undefined, digits: number): string =>
+      val !== null && val !== undefined && Number.isFinite(val) ? val.toFixed(digits) : '';
+
     const rows = sorted.map((s) => {
-      const dx = applyChannelRule(s.x - refStep.x, 'x');
-      const dy = applyChannelRule(s.y - refStep.y, 'y');
-      const dz = applyChannelRule((s.z ?? 0) - (refStep.z ?? 0), 'z');
-      const dist3d = Math.hypot(s.x - refStep.x, s.y - refStep.y, (s.z ?? 0) - (refStep.z ?? 0));
+      const tVal = s.eventTimeSec ?? s.time;
+      const refTVal = refStep.eventTimeSec ?? refStep.time;
+      const relTime = tVal - refTVal;
+      const isBad = Boolean(s.rejected) || s.valid === false || !Number.isFinite(s.x) || !Number.isFinite(s.y);
+      if (isBad) {
+        return [
+          s.frame.toString(),
+          formatStepTime(tVal),
+          safeFmt(relTime, 6),
+          ...new Array(33).fill(''),
+        ];
+      }
+      const dx = applyChannelRule(s.x - (Number.isFinite(refStep.x) ? refStep.x : 0), 'x');
+      const dy = applyChannelRule(s.y - (Number.isFinite(refStep.y) ? refStep.y : 0), 'y');
+      const hasZVal = !s.isMonocularOnly && s.z !== undefined && Number.isFinite(s.z);
+      const dz = hasZVal
+        ? applyChannelRule(s.z! - (Number.isFinite(refStep.z ?? NaN) ? refStep.z! : 0), 'z')
+        : null;
+      const dist3d = Math.hypot(
+        s.x - (Number.isFinite(refStep.x) ? refStep.x : 0),
+        s.y - (Number.isFinite(refStep.y) ? refStep.y : 0),
+        hasZVal ? s.z! - (Number.isFinite(refStep.z ?? NaN) ? refStep.z! : 0) : 0
+      );
       const roll = applyChannelRule(
         (s.roll ?? s.rollDeg ?? 0) - (refStep.roll ?? refStep.rollDeg ?? 0),
         'roll'
@@ -204,55 +258,54 @@ export function buildCertifiedDefenseTelemetryCSV(
         (s.yaw ?? s.azimuthDeg ?? 0) - (refStep.yaw ?? refStep.azimuthDeg ?? 0),
         'yaw'
       );
-      const vx = applyChannelRule(s.vx ?? 0, 'vx');
-      const vy = applyChannelRule(s.vy ?? 0, 'vy');
-      const vz = applyChannelRule(s.vz ?? 0, 'vz');
-      const ax = applyChannelRule(s.ax ?? 0, 'ax');
-      const ay = applyChannelRule(s.ay ?? 0, 'ay');
-      const az = applyChannelRule(s.az ?? 0, 'az');
+      const vx = s.vx != null && Number.isFinite(s.vx) ? applyChannelRule(s.vx, 'vx') : null;
+      const vy = s.vy != null && Number.isFinite(s.vy) ? applyChannelRule(s.vy, 'vy') : null;
+      const vz = !s.isMonocularOnly && s.vz != null && Number.isFinite(s.vz) ? applyChannelRule(s.vz, 'vz') : null;
+      const ax = s.ax != null && Number.isFinite(s.ax) ? applyChannelRule(s.ax, 'ax') : null;
+      const ay = s.ay != null && Number.isFinite(s.ay) ? applyChannelRule(s.ay, 'ay') : null;
+      const az = !s.isMonocularOnly && s.az != null && Number.isFinite(s.az) ? applyChannelRule(s.az, 'az') : null;
       const omegaRoll = applyChannelRule(s.omegaRoll ?? 0, 'omegaRoll');
       const omegaPitch = applyChannelRule(s.omegaPitch ?? 0, 'omegaPitch');
       const omegaYaw = applyChannelRule(s.omegaYaw ?? 0, 'omegaYaw');
-      const relTime = s.time - refStep.time;
       const rmsPx = s.triangulationResidual ?? s.residual ?? 0;
 
       return [
         s.frame.toString(),
-        formatStepTime(s.time),
-        relTime.toFixed(6),
-        dx.toFixed(5),
-        dy.toFixed(5),
-        dz.toFixed(5),
-        dist3d.toFixed(5),
-        roll.toFixed(3),
-        pitch.toFixed(3),
-        yaw.toFixed(3),
-        vx.toFixed(4),
-        vy.toFixed(4),
-        vz.toFixed(4),
-        (s.v ?? 0).toFixed(4),
-        ax.toFixed(4),
-        ay.toFixed(4),
-        az.toFixed(4),
-        (s.a ?? 0).toFixed(4),
-        omegaRoll.toFixed(3),
-        omegaPitch.toFixed(3),
-        omegaYaw.toFixed(3),
-        (s.machNumber ?? 0).toFixed(4),
-        (s.gForce ?? 0).toFixed(3),
+        formatStepTime(tVal),
+        safeFmt(relTime, 6),
+        safeFmt(dx, 5),
+        safeFmt(dy, 5),
+        safeFmt(dz, 5),
+        safeFmt(dist3d, 5),
+        safeFmt(roll, 3),
+        safeFmt(pitch, 3),
+        safeFmt(yaw, 3),
+        safeFmt(vx, 4),
+        safeFmt(vy, 4),
+        safeFmt(vz, 4),
+        safeFmt(s.v, 4),
+        safeFmt(ax, 4),
+        safeFmt(ay, 4),
+        safeFmt(az, 4),
+        safeFmt(s.a, 4),
+        safeFmt(omegaRoll, 3),
+        safeFmt(omegaPitch, 3),
+        safeFmt(omegaYaw, 3),
+        safeFmt(s.machNumber, 4),
+        safeFmt(s.gForce, 3),
         (s.markerCountA ?? '').toString(),
         (s.markerCountL ?? '').toString(),
         (s.markerCountM ?? '').toString(),
-        rmsPx ? rmsPx.toFixed(4) : '0.0000',
-        (s.sigmaX ?? 0).toFixed(5),
-        (s.sigmaY ?? 0).toFixed(5),
-        (s.sigmaZ ?? 0).toFixed(5),
-        (s.sigmaRoll ?? 0).toFixed(4),
-        (s.sigmaPitch ?? 0).toFixed(4),
-        (s.sigmaYaw ?? 0).toFixed(4),
-        (frameErrorLookup.get(s.frame)?.errorPct ?? 0).toFixed(4),
-        (frameErrorLookup.get(s.frame)?.accuracyPct ?? 100).toFixed(4),
-        (frameErrorLookup.get(s.frame)?.absoluteUncertainty ?? 0).toFixed(5),
+        Number.isFinite(rmsPx) ? rmsPx.toFixed(4) : '',
+        safeFmt(s.sigmaX ?? 0, 5),
+        safeFmt(s.sigmaY ?? 0, 5),
+        safeFmt(s.sigmaZ ?? 0, 5),
+        safeFmt(s.sigmaRoll ?? 0, 4),
+        safeFmt(s.sigmaPitch ?? 0, 4),
+        safeFmt(s.sigmaYaw ?? 0, 4),
+        safeFmt(frameErrorLookup.get(s.frame)?.errorPct ?? 0, 4),
+        safeFmt(frameErrorLookup.get(s.frame)?.accuracyPct ?? 100, 4),
+        safeFmt(frameErrorLookup.get(s.frame)?.absoluteUncertainty ?? 0, 5),
       ];
     });
 
@@ -310,15 +363,17 @@ export function buildCertifiedDefenseTelemetryCSV(
 
   const rows = sorted.map((s) => {
     const fmErr = frameErrorLookup.get(s.frame);
+    const tVal = s.eventTimeSec ?? s.time;
+    const isBad = Boolean(s.rejected) || s.valid === false || !Number.isFinite(s.x) || !Number.isFinite(s.y);
     const base = [
       s.frame.toString(),
-      formatStepTime(s.time),
-      s.time.toExponential(6),
-      s.x.toFixed(5),
-      s.y.toFixed(5),
+      formatStepTime(tVal),
+      Number.isFinite(tVal) ? tVal.toExponential(6) : '',
+      !isBad && Number.isFinite(s.x) ? s.x.toFixed(5) : '',
+      !isBad && Number.isFinite(s.y) ? s.y.toFixed(5) : '',
     ];
     if (hasZ) {
-      base.push((s.z ?? 0).toFixed(5));
+      base.push(!isBad && !s.isMonocularOnly && s.z !== undefined && Number.isFinite(s.z) ? s.z.toFixed(5) : '');
       base.push(
         s.cam1?.px != null ? s.cam1.px.toString() : s.cam1Px != null ? s.cam1Px.toString() : '',
         s.cam1?.py != null ? s.cam1.py.toString() : s.cam1Py != null ? s.cam1Py.toString() : '',
@@ -363,7 +418,10 @@ export const TableView: React.FC<TableViewProps> = ({
   clip,
   analysisMode = '2D',
   graphConfig,
+  triangulation,
+  irigOriginIso,
   onSelectFrame,
+  onSelectEventTime,
   onDeletePoint,
 }) => {
   const [copied, setCopied] = useState(false);
@@ -401,6 +459,16 @@ export const TableView: React.FC<TableViewProps> = ({
     }).panel1ErrorReport;
   }, [activeTrack, graphConfig, analysisMode, fps]);
 
+  const [selectedStepKey, setSelectedStepKey] = useState<string | null>(null);
+
+  const stepKeyErrorMap = React.useMemo(() => {
+    const map = new Map<string, (typeof errorReport.perFrame)[number]>();
+    for (const f of errorReport.perFrame) {
+      if (f.stepKey) map.set(f.stepKey, f);
+    }
+    return map;
+  }, [errorReport]);
+
   const frameErrorMap = React.useMemo(() => {
     return new Map(errorReport.perFrame.map((f) => [f.frame, f]));
   }, [errorReport]);
@@ -435,7 +503,9 @@ export const TableView: React.FC<TableViewProps> = ({
       analysisMode,
       graphConfig,
       viewMode,
-      effectiveUnit
+      effectiveUnit,
+      triangulation,
+      irigOriginIso
     );
     const tsv = csvStr.replace(/,/g, '\t');
     navigator.clipboard.writeText(tsv);
@@ -451,7 +521,9 @@ export const TableView: React.FC<TableViewProps> = ({
       analysisMode,
       graphConfig,
       viewMode,
-      effectiveUnit
+      effectiveUnit,
+      triangulation,
+      irigOriginIso
     );
 
     const blob = new Blob([csvStr], { type: 'text/csv;charset=utf-8;' });
@@ -490,7 +562,7 @@ export const TableView: React.FC<TableViewProps> = ({
                   ? 'bg-[#2563EB] text-white'
                   : 'text-[#334155] hover:bg-[#F1F3F5]'
               }`}
-              title="TrackEye Defense & Flight Telemetry: Mach, G-Force, Slant Range, Azimuth, Elevation"
+              title="Defense & Flight Telemetry: Mach, G-Force, Slant Range, Azimuth, Elevation"
             >
               <span>Defense Telemetry</span>
             </button>
@@ -691,8 +763,18 @@ export const TableView: React.FC<TableViewProps> = ({
             </thead>
             <tbody className="divide-y divide-[#E2E8F0] whitespace-nowrap">
               {steps.map((s, idx) => {
-                const isActive = s.frame === currentFrame;
-                const slantR = s.slantRange ?? Math.hypot(s.x, s.y, s.z ?? 0);
+                const rowStepKey = getStepUniqueKey(s, idx);
+                const matchesCurrentFrame = (s.sourceCam1Frame ?? s.frame) === currentFrame || s.frame === currentFrame;
+                const isActive =
+                  selectedStepKey && steps.some((st, stIdx) => getStepUniqueKey(st, stIdx) === selectedStepKey && ((st.sourceCam1Frame ?? st.frame) === currentFrame || st.frame === currentFrame))
+                    ? rowStepKey === selectedStepKey
+                    : matchesCurrentFrame;
+                const isRejected = Boolean(s.rejected);
+                const isOccluded = s.valid === false;
+                const isInvalidStep =
+                  isRejected || isOccluded || !Number.isFinite(s.x) || !Number.isFinite(s.y);
+                const isInterpolatedAny = Boolean(s.isInterpolatedCam1 || s.isInterpolatedCam2);
+                const isMonocularOnly = Boolean(s.isMonocularOnly);
                 const coordConv = graphConfig?.coordConvention ?? 'ENU_Z_UP';
                 const applyCellRule = (val: number | null | undefined, variable: string): number | null => {
                   if (val === null || val === undefined || !Number.isFinite(val)) return null;
@@ -708,23 +790,67 @@ export const TableView: React.FC<TableViewProps> = ({
                     ? Math.abs(norm)
                     : norm;
                 };
-                const xDisp = applyCellRule(s.x, 'x') ?? 0;
-                const yDisp = applyCellRule(s.y, 'y') ?? 0;
-                const zDisp = applyCellRule(s.z ?? 0, 'z') ?? 0;
-                const azimDisp = applyCellRule(s.yaw ?? s.azimuthDeg ?? 0, 'yaw') ?? 0;
-                const elevDisp = applyCellRule(s.pitch ?? s.elevationDeg ?? 0, 'pitch') ?? 0;
-                const vxDisp = applyCellRule(s.vx, 'vx');
-                const vyDisp = applyCellRule(s.vy, 'vy');
-                const vzDisp = applyCellRule(s.vz, 'vz');
-                const axDisp = applyCellRule(s.ax, 'ax');
-                const ayDisp = applyCellRule(s.ay, 'ay');
+                const xDisp = isInvalidStep ? null : applyCellRule(s.x, 'x');
+                const yDisp = isInvalidStep ? null : applyCellRule(s.y, 'y');
+                const zDisp =
+                  isInvalidStep ||
+                  (isMonocularOnly && (s.z === undefined || s.z === null)) ||
+                  s.z === undefined ||
+                  s.z === null ||
+                  !Number.isFinite(s.z)
+                    ? null
+                    : applyCellRule(s.z, 'z');
+                const slantR = isInvalidStep
+                  ? null
+                  : s.slantRange !== null && s.slantRange !== undefined && Number.isFinite(s.slantRange)
+                  ? s.slantRange
+                  : Math.hypot(s.x, s.y, zDisp !== null ? (s.z ?? 0) : 0);
+                const azimDisp = isInvalidStep ? null : applyCellRule(s.yaw ?? s.azimuthDeg, 'yaw');
+                const elevDisp = isInvalidStep ? null : applyCellRule(s.pitch ?? s.elevationDeg, 'pitch');
+                const vxDisp = isInvalidStep ? null : applyCellRule(s.vx, 'vx');
+                const vyDisp = isInvalidStep ? null : applyCellRule(s.vy, 'vy');
+                const vzDisp = isInvalidStep || isMonocularOnly ? null : applyCellRule(s.vz, 'vz');
+                const axDisp = isInvalidStep ? null : applyCellRule(s.ax, 'ax');
+                const ayDisp = isInvalidStep ? null : applyCellRule(s.ay, 'ay');
+                const vDisp = !isInvalidStep && s.v !== null && s.v !== undefined && Number.isFinite(s.v) ? s.v : null;
+                const machDisp =
+                  !isInvalidStep && s.machNumber !== null && s.machNumber !== undefined && Number.isFinite(s.machNumber)
+                    ? s.machNumber
+                    : null;
+                const gDisp =
+                  !isInvalidStep && s.gForce !== null && s.gForce !== undefined && Number.isFinite(s.gForce)
+                    ? s.gForce
+                    : null;
+                const aDisp = !isInvalidStep && s.a !== null && s.a !== undefined && Number.isFinite(s.a) ? s.a : null;
+                const hasDualSourceFrames =
+                  analysisMode === '3D' &&
+                  (s.sourceCam1Frame !== undefined || s.sourceCam2Frame !== undefined);
+                const handleRowClick = () => {
+                  setSelectedStepKey(rowStepKey);
+                  if (
+                    analysisMode === '3D' &&
+                    onSelectEventTime &&
+                    s.eventTimeSec !== undefined &&
+                    Number.isFinite(s.eventTimeSec)
+                  ) {
+                    onSelectEventTime(
+                      s.eventTimeSec,
+                      s.sourceCam1Frame ?? s.frame,
+                      s.sourceCam2Frame ?? s.cam2Frame
+                    );
+                    return;
+                  }
+                  onSelectFrame(s.frame);
+                };
                 return (
                   <tr
-                    key={s.frame}
-                    onClick={() => onSelectFrame(s.frame)}
+                    key={rowStepKey}
+                    onClick={handleRowClick}
                     className={`cursor-pointer transition-colors ${
                       isActive
                         ? 'bg-[#2563EB] text-white font-bold'
+                        : isRejected || isOccluded
+                        ? 'bg-[#FEF2F2] hover:bg-[#FEE2E2] text-[#991B1B]'
                         : idx % 2 === 0
                         ? 'bg-white hover:bg-[#F1F3F5] text-[#1E293B]'
                         : 'bg-[#F8FAFC] hover:bg-[#F1F3F5] text-[#1E293B]'
@@ -732,27 +858,72 @@ export const TableView: React.FC<TableViewProps> = ({
                   >
                     <td
                       className={`py-1 px-2 text-center border-r border-[#E2E8F0] font-semibold ${
-                        isActive ? 'text-white' : 'text-[#64748B]'
+                        isActive ? 'text-white' : isRejected || isOccluded ? 'text-[#B91C1C]' : 'text-[#64748B]'
                       }`}
+                      title={
+                        isRejected
+                          ? 'Rejected observation (degenerate triangulation or outlier)'
+                          : isOccluded
+                          ? 'Occluded / invalid 6-DOF pose solve (valid: false)'
+                          : hasDualSourceFrames
+                          ? `Cam 1 F#${s.sourceCam1Frame ?? '—'} | Cam 2 F#${s.sourceCam2Frame ?? '—'}${
+                              s.eventTimeSec !== undefined ? ` | τ = ${s.eventTimeSec.toFixed(4)} s` : ''
+                            }${isMonocularOnly ? ' | Monocular observation (not yet triangulated)' : ''}`
+                          : undefined
+                      }
                     >
-                      <span>{s.frame}</span>
-                      {s.isInterpolatedCam2 && (
+                      <span>
+                        {hasDualSourceFrames
+                          ? `${s.sourceCam1Frame ?? '·'}/${s.sourceCam2Frame ?? '·'}`
+                          : s.frame}
+                      </span>
+                      {isRejected && (
                         <span
-                          className={`ml-1 text-[9px] font-bold ${isActive ? 'text-amber-300' : 'text-amber-600'}`}
-                          title={`Camera 2 temporally interpolated (Sub-frame Spline matching, Δt=${((s.temporalDeltaSeconds || 0) * 1e6).toFixed(1)} µs)`}
+                          className={`ml-1 text-[8.5px] font-bold px-0.5 rounded-[1px] ${
+                            isActive ? 'bg-red-300/30 text-white' : 'bg-red-100 text-red-700'
+                          }`}
                         >
-                          ~
+                          [REJECTED]
+                        </span>
+                      )}
+                      {!isRejected && isOccluded && (
+                        <span
+                          className={`ml-1 text-[8.5px] font-bold px-0.5 rounded-[1px] ${
+                            isActive ? 'bg-amber-300/30 text-white' : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          [OCCLUDED]
+                        </span>
+                      )}
+                      {isMonocularOnly && (
+                        <span
+                          className={`ml-1 text-[8.5px] font-bold px-0.5 rounded-[1px] ${
+                            isActive ? 'bg-slate-200/30 text-white' : 'bg-slate-200 text-slate-700'
+                          }`}
+                          title="Single-camera observation preserved outside stereo overlap window (not triangulated in 3D)"
+                        >
+                          MONO
+                        </span>
+                      )}
+                      {isInterpolatedAny && (
+                        <span
+                          className={`ml-1 text-[8.5px] font-bold px-0.5 rounded-[1px] ${
+                            isActive ? 'bg-amber-400/30 text-amber-200' : 'bg-amber-100 text-amber-700'
+                          }`}
+                          title={`Monotone PCHIP temporally interpolated sample (Δt=${((s.temporalDeltaSeconds || 0) * 1e3).toFixed(2)} ms)`}
+                        >
+                          PCHIP
                         </span>
                       )}
                     </td>
                     <td className="py-1 px-2 border-r border-[#cccccc] font-semibold">
-                      {formatStepTime(s.time)}
+                      {Number.isFinite(s.eventTimeSec ?? s.time) ? formatStepTime(s.eventTimeSec ?? s.time) : '—'}
                     </td>
                     <td className="py-1 px-2 border-r border-[#cccccc] font-medium">
-                      {xDisp.toFixed(4)}
+                      {xDisp !== null ? xDisp.toFixed(4) : '—'}
                     </td>
                     <td className="py-1 px-2 border-r border-[#cccccc] font-medium">
-                      {yDisp.toFixed(4)}
+                      {yDisp !== null ? yDisp.toFixed(4) : '—'}
                     </td>
                     {viewMode === 'defense' ? (
                       <>
@@ -761,8 +932,8 @@ export const TableView: React.FC<TableViewProps> = ({
                             className="py-1 px-2 border-r border-[#cccccc] font-medium"
                             title={s.isInterpolatedCam2 ? 'Triangulated using sub-frame spline-interpolated Camera 2 ray' : undefined}
                           >
-                            {zDisp.toFixed(4)}
-                            {s.isInterpolatedCam2 && (
+                            {zDisp !== null ? zDisp.toFixed(4) : '—'}
+                            {zDisp !== null && s.isInterpolatedCam2 && (
                               <span className={`text-[9px] font-bold ml-0.5 ${isActive ? 'text-amber-300' : 'text-amber-600'}`}>
                                 *
                               </span>
@@ -770,32 +941,30 @@ export const TableView: React.FC<TableViewProps> = ({
                           </td>
                         )}
                         <td className="py-1 px-2 border-r border-[#cccccc] font-bold">
-                          {slantR.toFixed(4)}
+                          {slantR !== null ? slantR.toFixed(4) : '—'}
                         </td>
                         <td className="py-1 px-2 border-r border-[#cccccc]">
-                          {azimDisp.toFixed(2)}°
+                          {azimDisp !== null ? `${azimDisp.toFixed(2)}°` : '—'}
                         </td>
                         <td className="py-1 px-2 border-r border-[#cccccc]">
-                          {elevDisp.toFixed(2)}°
+                          {elevDisp !== null ? `${elevDisp.toFixed(2)}°` : '—'}
                         </td>
                         <td className="py-1 px-2 border-r border-[#cccccc] font-bold text-amber-700">
-                          {s.v !== null && s.v !== undefined ? s.v.toFixed(2) : '—'}
+                          {vDisp !== null ? vDisp.toFixed(2) : '—'}
                         </td>
                         <td className="py-1 px-2 border-r border-[#cccccc] font-bold text-blue-700">
-                          {s.machNumber !== null && s.machNumber !== undefined
-                            ? `M ${s.machNumber.toFixed(3)}`
-                            : '—'}
+                          {machDisp !== null ? `M ${machDisp.toFixed(3)}` : '—'}
                         </td>
                         <td className="py-1 px-2 border-r border-[#cccccc] font-bold text-red-700">
-                          {s.gForce !== null && s.gForce !== undefined
-                            ? `${s.gForce >= 1000 ? s.gForce.toExponential(2) : s.gForce.toFixed(1)} g`
+                          {gDisp !== null
+                            ? `${gDisp >= 1000 ? gDisp.toExponential(2) : gDisp.toFixed(1)} g`
                             : '—'}
                         </td>
                         <td className="py-1 px-2 border-r border-[#cccccc]">
-                          {s.a !== null && s.a !== undefined
-                            ? s.a >= 10000
-                              ? s.a.toExponential(3)
-                              : s.a.toFixed(2)
+                          {aDisp !== null
+                            ? aDisp >= 10000
+                              ? aDisp.toExponential(3)
+                              : aDisp.toFixed(2)
                             : '—'}
                         </td>
                       </>
@@ -803,7 +972,7 @@ export const TableView: React.FC<TableViewProps> = ({
                       <>
                         {hasZ && (
                           <td className="py-1 px-2 border-r border-[#cccccc] font-medium">
-                            {zDisp.toFixed(4)}
+                            {zDisp !== null ? zDisp.toFixed(4) : '—'}
                           </td>
                         )}
                         {hasZ && (
@@ -811,9 +980,9 @@ export const TableView: React.FC<TableViewProps> = ({
                             className="py-1 px-2 border-r border-[#cccccc] font-mono text-[#065f46]"
                             title="2D Reprojection residual in pixels. 3D reconstruction error available when independent ground truth is supplied."
                           >
-                            {s.triangulationResidual != null
+                            {!isInvalidStep && s.triangulationResidual != null && Number.isFinite(s.triangulationResidual)
                               ? s.triangulationResidual.toFixed(2)
-                              : s.residual != null
+                              : !isInvalidStep && s.residual != null && Number.isFinite(s.residual)
                               ? s.residual.toFixed(2)
                               : '—'}
                           </td>
@@ -830,7 +999,7 @@ export const TableView: React.FC<TableViewProps> = ({
                           </td>
                         )}
                         <td className="py-1 px-2 border-r border-[#cccccc] font-bold">
-                          {s.v !== null && s.v !== undefined ? s.v.toFixed(3) : '—'}
+                          {vDisp !== null ? vDisp.toFixed(3) : '—'}
                         </td>
                         <td className="py-1 px-2 border-r border-[#cccccc]">
                           {axDisp !== null ? axDisp.toFixed(2) : '—'}
@@ -839,12 +1008,12 @@ export const TableView: React.FC<TableViewProps> = ({
                           {ayDisp !== null ? ayDisp.toFixed(2) : '—'}
                         </td>
                         <td className="py-1 px-2 border-r border-[#cccccc] font-semibold">
-                          {s.a !== null && s.a !== undefined ? s.a.toFixed(2) : '—'}
+                          {aDisp !== null ? aDisp.toFixed(2) : '—'}
                         </td>
                       </>
                     )}
                     {(() => {
-                      const fmErr = frameErrorMap.get(s.frame);
+                      const fmErr = stepKeyErrorMap.get(rowStepKey) ?? frameErrorMap.get(s.frame);
                       const errPct = fmErr?.errorPct ?? 0;
                       const accPct = fmErr?.accuracyPct ?? 100;
                       const resAbs = fmErr?.absoluteUncertainty ?? 0;

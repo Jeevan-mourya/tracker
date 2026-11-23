@@ -7,6 +7,7 @@ import {
   RobustTriangulationResult,
   TriangulationStatus,
 } from '../types';
+import { interpolateCameraPchip } from './stereoTemporalFusion';
 
 /**
  * Solve a 3x3 linear system M * x = b via Cramer's rule / Gaussian elimination
@@ -257,19 +258,27 @@ export function calculateRayIntersectionAngleDeg(
 }
 
 /**
- * Project a 3D world point (X, Y, Z) in meters to 2D pixel coordinates (u, v) using DLT
+ * Project a 3D world point (X, Y, Z) in meters to 2D pixel coordinates (u, v) using DLT.
+ * Returns null when the projective denominator is near zero (point on camera principal plane)
+ * instead of silently substituting 1.0.
  */
 export function project3DToDLT(
   x: number,
   y: number,
   z: number,
   dlt: DLT11
-): { u: number; v: number } {
+): { u: number; v: number } | null {
   const denom = dlt[8] * x + dlt[9] * y + dlt[10] * z + 1.0;
-  const safeDenom = Math.abs(denom) < 1e-9 ? 1.0 : denom;
+  if (!Number.isFinite(denom) || Math.abs(denom) < 1e-9) {
+    return null;
+  }
 
-  const u = (dlt[0] * x + dlt[1] * y + dlt[2] * z + dlt[3]) / safeDenom;
-  const v = (dlt[4] * x + dlt[5] * y + dlt[6] * z + dlt[7]) / safeDenom;
+  const u = (dlt[0] * x + dlt[1] * y + dlt[2] * z + dlt[3]) / denom;
+  const v = (dlt[4] * x + dlt[5] * y + dlt[6] * z + dlt[7]) / denom;
+
+  if (!Number.isFinite(u) || !Number.isFinite(v)) {
+    return null;
+  }
 
   return { u, v };
 }
@@ -290,7 +299,7 @@ export function triangulateDLTRobust(
     maxReprojectionPixelError?: number;
   }
 ): RobustTriangulationResult {
-  const minRayAngle = options?.minRayAngleDeg ?? 1.5; // Warning / invalid if rays are within 1.5 deg
+  const minRayAngle = options?.minRayAngleDeg ?? 2.0; // Reject nearly parallel rays (< 2 deg)
   const maxAllowedResidual = options?.maxReprojectionPixelError ?? 50.0;
 
   // 1. Defensive input validation
@@ -395,6 +404,25 @@ export function triangulateDLTRobust(
   const p1 = project3DToDLT(x, y, z, dlt1);
   const p2 = project3DToDLT(x, y, z, dlt2);
 
+  if (!p1 || !p2) {
+    return {
+      x: NaN,
+      y: NaN,
+      z: NaN,
+      residual: NaN,
+      reprojectionErrorLeft: NaN,
+      reprojectionErrorRight: NaN,
+      reprojectionRms: NaN,
+      reprojectionMax: NaN,
+      reprojectionMedian: NaN,
+      conditionMetric,
+      rayAngleDeg: nominalRayAngle,
+      valid: false,
+      status: 'degenerate_geometry',
+      statusMessage: 'Reconstructed 3D point lies on a camera principal plane (projective denominator ≈ 0)',
+    };
+  }
+
   const eLeft = Math.hypot(p1.u - u1, p1.v - v1);
   const eRight = Math.hypot(p2.u - u2, p2.v - v2);
   const meanResidual = (eLeft + eRight) * 0.5;
@@ -443,7 +471,8 @@ export function triangulateDLTRobust(
 
 /**
  * Triangulate a 3D point (X, Y, Z) in meters from 2 camera image coordinates (u1, v1) and (u2, v2).
- * Backward-compatible wrapper over triangulateDLTRobust returning { x, y, z, residual } | null.
+ * Strictly rejects degenerate triangulations (nearly parallel rays < 2 deg, kappa > 1e6,
+ * residual > maxResidualPx, singular matrix, or principal-plane degeneracy) by returning null.
  */
 export function triangulateDLT(
   u1: number,
@@ -451,15 +480,21 @@ export function triangulateDLT(
   dlt1: DLT11,
   u2: number,
   v2: number,
-  dlt2: DLT11
+  dlt2: DLT11,
+  options?: {
+    minRayAngleDeg?: number;
+    maxReprojectionPixelError?: number;
+  }
 ): { x: number; y: number; z: number; residual: number } | null {
-  const result = triangulateDLTRobust(u1, v1, dlt1, u2, v2, dlt2);
-  if (!result.valid && result.status !== 'valid') {
-    // For borderline cases where rays are valid but residual is slightly high,
-    // still return coordinates if finite, but reject on true math failure.
-    if (!Number.isFinite(result.x) || result.status === 'singular_matrix' || result.status === 'invalid_input') {
-      return null;
-    }
+  const result = triangulateDLTRobust(u1, v1, dlt1, u2, v2, dlt2, options);
+  if (
+    !result.valid ||
+    result.status !== 'valid' ||
+    !Number.isFinite(result.x) ||
+    !Number.isFinite(result.y) ||
+    !Number.isFinite(result.z)
+  ) {
+    return null;
   }
   return {
     x: result.x,
@@ -467,6 +502,72 @@ export function triangulateDLT(
     z: result.z,
     residual: result.residual,
   };
+}
+
+/**
+ * Validates whether a DLT11 vector contains 11 finite coefficients.
+ */
+export function isValidDLT11(dlt: DLT11 | undefined | null): dlt is DLT11 {
+  return (
+    Array.isArray(dlt) &&
+    dlt.length === 11 &&
+    dlt.every((v) => typeof v === 'number' && Number.isFinite(v))
+  );
+}
+
+/**
+ * Resolves calibrated DLT matrices for stereo triangulation without ever fabricating
+ * mock convergent-stereo DLT matrices (with hardcoded L11 = 0.05) when empirical DLT
+ * calibration is required.
+ */
+export function resolveCalibratedDLTMatrices(config: {
+  method: TriangulationMethod;
+  calibrationMode?: 'idealized_demo' | 'empirical_measured';
+  dltCam1?: DLT11;
+  dltCam2?: DLT11;
+  pixelsPerMeterCam1?: number;
+  pixelsPerMeterCam2?: number;
+  originCam1?: { x: number; y: number };
+  originCam2?: { x: number; y: number };
+  baselineMeters?: number;
+  convergenceAngleDeg?: number;
+}): {
+  valid: boolean;
+  dltCam1: DLT11 | null;
+  dltCam2: DLT11 | null;
+  error?: string;
+} {
+  const requiresEmpiricalDLT =
+    config.calibrationMode === 'empirical_measured' || config.method === 'convergent-stereo';
+
+  if (requiresEmpiricalDLT) {
+    if (isValidDLT11(config.dltCam1) && isValidDLT11(config.dltCam2)) {
+      return { valid: true, dltCam1: config.dltCam1, dltCam2: config.dltCam2 };
+    }
+    return {
+      valid: false,
+      dltCam1: null,
+      dltCam2: null,
+      error:
+        'Uncalibrated DLT stereo mode: valid empirical 11-parameter DLT matrices for both Camera 1 and Camera 2 are required before triangulating in Convergent Stereo or Empirical DLT mode.',
+    };
+  }
+
+  // Orthogonal Front-Side / Front-Top metric models (exact orthographic projection with L9=L10=L11=0)
+  if (isValidDLT11(config.dltCam1) && isValidDLT11(config.dltCam2)) {
+    return { valid: true, dltCam1: config.dltCam1, dltCam2: config.dltCam2 };
+  }
+
+  const ortho = buildDefaultDLT(
+    config.method,
+    config.pixelsPerMeterCam1 ?? 240,
+    config.pixelsPerMeterCam2 ?? 240,
+    config.originCam1 ?? { x: 300, y: 350 },
+    config.originCam2 ?? { x: 300, y: 350 },
+    config.baselineMeters ?? 1.2,
+    config.convergenceAngleDeg ?? 90
+  );
+  return { valid: true, dltCam1: ortho.dltCam1, dltCam2: ortho.dltCam2 };
 }
 
 /**
@@ -556,43 +657,95 @@ export function compute3DKinematics(
 ): PointStep[] {
   if (steps.length === 0) return [];
 
-  const sorted = [...steps].sort((a, b) => a.frame - b.frame);
+  const hasEventTimes = steps.some((s) => s.eventTimeSec !== undefined);
+  const sorted = [...steps].sort((a, b) => {
+    if (hasEventTimes) {
+      const ta = a.eventTimeSec ?? a.time;
+      const tb = b.eventTimeSec ?? b.time;
+      if (Math.abs(ta - tb) > 1e-9) return ta - tb;
+    }
+    return a.frame - b.frame;
+  });
   const n = sorted.length;
   const result: PointStep[] = sorted.map((s) => ({ ...s }));
 
-  // Compute 3D velocities
+  const getStepTime = (s: PointStep): number =>
+    s.eventTimeSec !== undefined && Number.isFinite(s.eventTimeSec) ? s.eventTimeSec : s.time;
+
+  const isValid2D = (s: PointStep): boolean =>
+    !s.rejected && s.valid !== false && Number.isFinite(s.x) && Number.isFinite(s.y);
+
+  const hasTriangulatedZ = (s: PointStep): boolean =>
+    isValid2D(s) &&
+    !s.isMonocularOnly &&
+    s.z !== undefined &&
+    s.z !== null &&
+    Number.isFinite(s.z);
+
+  // Compute velocities (2D planar + strictly depth-guarded 3D Z)
   for (let i = 0; i < n; i++) {
     let vx: number | null = null;
     let vy: number | null = null;
     let vz: number | null = null;
 
+    if (!isValid2D(sorted[i])) {
+      result[i].vx = null;
+      result[i].vy = null;
+      result[i].vz = null;
+      result[i].v = null;
+      result[i].kineticEnergy = null;
+      result[i].potentialEnergy = null;
+      result[i].totalEnergy = null;
+      continue;
+    }
+
+    const prev2D = i > 0 && isValid2D(sorted[i - 1]) ? i - 1 : -1;
+    const next2D = i < n - 1 && isValid2D(sorted[i + 1]) ? i + 1 : -1;
+
     if (n === 1) {
       vx = 0;
       vy = 0;
-      vz = 0;
-    } else if (i === 0) {
-      // Forward difference
-      const dt = sorted[1].time - sorted[0].time;
-      if (dt > 0) {
-        vx = (sorted[1].x - sorted[0].x) / dt;
-        vy = (sorted[1].y - sorted[0].y) / dt;
-        vz = ((sorted[1].z ?? 0) - (sorted[0].z ?? 0)) / dt;
+    } else if (prev2D >= 0 && next2D >= 0) {
+      const dt = getStepTime(sorted[next2D]) - getStepTime(sorted[prev2D]);
+      if (dt > 1e-9) {
+        vx = (sorted[next2D].x - sorted[prev2D].x) / dt;
+        vy = (sorted[next2D].y - sorted[prev2D].y) / dt;
       }
-    } else if (i === n - 1) {
-      // Backward difference
-      const dt = sorted[n - 1].time - sorted[n - 2].time;
-      if (dt > 0) {
-        vx = (sorted[n - 1].x - sorted[n - 2].x) / dt;
-        vy = (sorted[n - 1].y - sorted[n - 2].y) / dt;
-        vz = ((sorted[n - 1].z ?? 0) - (sorted[n - 2].z ?? 0)) / dt;
+    } else if (next2D >= 0) {
+      const dt = getStepTime(sorted[next2D]) - getStepTime(sorted[i]);
+      if (dt > 1e-9) {
+        vx = (sorted[next2D].x - sorted[i].x) / dt;
+        vy = (sorted[next2D].y - sorted[i].y) / dt;
       }
-    } else {
-      // Central difference
-      const dt = sorted[i + 1].time - sorted[i - 1].time;
-      if (dt > 0) {
-        vx = (sorted[i + 1].x - sorted[i - 1].x) / dt;
-        vy = (sorted[i + 1].y - sorted[i - 1].y) / dt;
-        vz = ((sorted[i + 1].z ?? 0) - (sorted[i - 1].z ?? 0)) / dt;
+    } else if (prev2D >= 0) {
+      const dt = getStepTime(sorted[i]) - getStepTime(sorted[prev2D]);
+      if (dt > 1e-9) {
+        vx = (sorted[i].x - sorted[prev2D].x) / dt;
+        vy = (sorted[i].y - sorted[prev2D].y) / dt;
+      }
+    }
+
+    // Never differentiate Z across an isMonocularOnly or invalid boundary
+    if (hasTriangulatedZ(sorted[i])) {
+      const prevZ = i > 0 && hasTriangulatedZ(sorted[i - 1]) ? i - 1 : -1;
+      const nextZ = i < n - 1 && hasTriangulatedZ(sorted[i + 1]) ? i + 1 : -1;
+      if (n === 1) {
+        vz = 0;
+      } else if (prevZ >= 0 && nextZ >= 0) {
+        const dt = getStepTime(sorted[nextZ]) - getStepTime(sorted[prevZ]);
+        if (dt > 1e-9) {
+          vz = (sorted[nextZ].z! - sorted[prevZ].z!) / dt;
+        }
+      } else if (nextZ >= 0) {
+        const dt = getStepTime(sorted[nextZ]) - getStepTime(sorted[i]);
+        if (dt > 1e-9) {
+          vz = (sorted[nextZ].z! - sorted[i].z!) / dt;
+        }
+      } else if (prevZ >= 0) {
+        const dt = getStepTime(sorted[i]) - getStepTime(sorted[prevZ]);
+        if (dt > 1e-9) {
+          vz = (sorted[i].z! - sorted[prevZ].z!) / dt;
+        }
       }
     }
 
@@ -600,8 +753,8 @@ export function compute3DKinematics(
     result[i].vy = vy;
     result[i].vz = vz;
 
-    if (vx !== null && vy !== null && vz !== null) {
-      const speed = Math.sqrt(vx * vx + vy * vy + vz * vz);
+    if (vx !== null && vy !== null) {
+      const speed = vz !== null ? Math.hypot(vx, vy, vz) : Math.hypot(vx, vy);
       result[i].v = speed;
       result[i].kineticEnergy = 0.5 * mass * speed * speed;
     } else {
@@ -615,41 +768,82 @@ export function compute3DKinematics(
     }
   }
 
-  // Compute 3D accelerations
+  // Compute accelerations (2D planar + strictly depth-guarded 3D Z)
   for (let i = 0; i < n; i++) {
     let ax: number | null = null;
     let ay: number | null = null;
     let az: number | null = null;
 
-    if (n < 3) {
-      if (n === 2 && i === 1) {
-        const dt = result[1].time - result[0].time;
-        if (dt > 0 && result[1].vx !== null && result[0].vx !== null) {
-          ax = (result[1].vx! - result[0].vx!) / dt;
-          ay = (result[1].vy! - result[0].vy!) / dt;
-          az = ((result[1].vz ?? 0) - (result[0].vz ?? 0)) / dt;
+    if (!isValid2D(result[i])) {
+      result[i].ax = null;
+      result[i].ay = null;
+      result[i].az = null;
+      result[i].a = null;
+      result[i].gForce = null;
+      result[i].slantRange = null;
+      result[i].machNumber = null;
+      continue;
+    }
+
+    const hasVel2D = (idx: number) =>
+      idx >= 0 &&
+      idx < n &&
+      isValid2D(result[idx]) &&
+      result[idx].vx !== null &&
+      result[idx].vx !== undefined &&
+      result[idx].vy !== null &&
+      result[idx].vy !== undefined;
+
+    const prevV2D = hasVel2D(i - 1) ? i - 1 : -1;
+    const nextV2D = hasVel2D(i + 1) ? i + 1 : -1;
+
+    if (hasVel2D(i)) {
+      if (prevV2D >= 0 && nextV2D >= 0) {
+        const dt = getStepTime(result[nextV2D]) - getStepTime(result[prevV2D]);
+        if (dt > 1e-9) {
+          ax = (result[nextV2D].vx! - result[prevV2D].vx!) / dt;
+          ay = (result[nextV2D].vy! - result[prevV2D].vy!) / dt;
+        }
+      } else if (nextV2D >= 0 && (n >= 3 || i === 0)) {
+        const dt = getStepTime(result[nextV2D]) - getStepTime(result[i]);
+        if (dt > 1e-9 && n >= 3) {
+          ax = (result[nextV2D].vx! - result[i].vx!) / dt;
+          ay = (result[nextV2D].vy! - result[i].vy!) / dt;
+        }
+      } else if (prevV2D >= 0) {
+        const dt = getStepTime(result[i]) - getStepTime(result[prevV2D]);
+        if (dt > 1e-9) {
+          ax = (result[i].vx! - result[prevV2D].vx!) / dt;
+          ay = (result[i].vy! - result[prevV2D].vy!) / dt;
         }
       }
-    } else if (i === 0) {
-      const dt = result[1].time - result[0].time;
-      if (dt > 0 && result[1].vx !== null && result[0].vx !== null) {
-        ax = (result[1].vx! - result[0].vx!) / dt;
-        ay = (result[1].vy! - result[0].vy!) / dt;
-        az = ((result[1].vz ?? 0) - (result[0].vz ?? 0)) / dt;
-      }
-    } else if (i === n - 1) {
-      const dt = result[n - 1].time - result[n - 2].time;
-      if (dt > 0 && result[n - 1].vx !== null && result[n - 2].vx !== null) {
-        ax = (result[n - 1].vx! - result[n - 2].vx!) / dt;
-        ay = (result[n - 1].vy! - result[n - 2].vy!) / dt;
-        az = ((result[n - 1].vz ?? 0) - (result[n - 2].vz ?? 0)) / dt;
-      }
-    } else {
-      const dt = result[i + 1].time - result[i - 1].time;
-      if (dt > 0 && result[i + 1].vx !== null && result[i - 1].vx !== null) {
-        ax = (result[i + 1].vx! - result[i - 1].vx!) / dt;
-        ay = (result[i + 1].vy! - result[i - 1].vy!) / dt;
-        az = ((result[i + 1].vz ?? 0) - (result[i - 1].vz ?? 0)) / dt;
+    }
+
+    const hasVelZ = (idx: number) =>
+      idx >= 0 &&
+      idx < n &&
+      hasTriangulatedZ(result[idx]) &&
+      result[idx].vz !== null &&
+      result[idx].vz !== undefined;
+
+    if (hasVelZ(i)) {
+      const prevVZ = hasVelZ(i - 1) ? i - 1 : -1;
+      const nextVZ = hasVelZ(i + 1) ? i + 1 : -1;
+      if (prevVZ >= 0 && nextVZ >= 0) {
+        const dt = getStepTime(result[nextVZ]) - getStepTime(result[prevVZ]);
+        if (dt > 1e-9) {
+          az = (result[nextVZ].vz! - result[prevVZ].vz!) / dt;
+        }
+      } else if (nextVZ >= 0 && n >= 3) {
+        const dt = getStepTime(result[nextVZ]) - getStepTime(result[i]);
+        if (dt > 1e-9) {
+          az = (result[nextVZ].vz! - result[i].vz!) / dt;
+        }
+      } else if (prevVZ >= 0) {
+        const dt = getStepTime(result[i]) - getStepTime(result[prevVZ]);
+        if (dt > 1e-9) {
+          az = (result[i].vz! - result[prevVZ].vz!) / dt;
+        }
       }
     }
 
@@ -657,20 +851,22 @@ export function compute3DKinematics(
     result[i].ay = ay;
     result[i].az = az;
 
-    if (ax !== null && ay !== null && az !== null) {
-      result[i].a = Math.sqrt(ax * ax + ay * ay + az * az);
+    if (ax !== null && ay !== null) {
+      result[i].a = az !== null ? Math.hypot(ax, ay, az) : Math.hypot(ax, ay);
       result[i].gForce = result[i].a! / 9.80665;
     } else {
       result[i].a = null;
       result[i].gForce = null;
     }
 
-    // Defense & Aerospace Trajectory Telemetry (TrackEye standard metrics)
+    // Defense & Aerospace Trajectory Telemetry (Range Instrumentation standard metrics)
     const x = result[i].x;
     const y = result[i].y;
-    const z = result[i].z ?? 0;
+    const z = hasTriangulatedZ(result[i]) ? result[i].z! : 0;
     const groundRange = Math.sqrt(x * x + z * z);
-    result[i].slantRange = Math.sqrt(x * x + y * y + z * z);
+    result[i].slantRange = hasTriangulatedZ(result[i])
+      ? Math.sqrt(x * x + y * y + z * z)
+      : Math.hypot(x, y);
 
     // Flight-path attitude angles: Pitch and Yaw (heading)
     const vx = result[i].vx ?? 0;
@@ -794,10 +990,26 @@ export interface TemporalInterpolationResult {
 export function interpolateCameraCoordinates(
   samples: { time: number; px: number; py: number; frame?: number }[],
   targetTime: number,
-  method: TemporalInterpMethod = 'cubic-spline'
+  method: TemporalInterpMethod = 'pchip',
+  options?: { allowExtrapolation?: boolean }
 ): TemporalInterpolationResult | null {
   if (!samples || samples.length === 0) return null;
 
+  if (method === 'pchip') {
+    const pchipRes = interpolateCameraPchip(samples, targetTime);
+    if (pchipRes) {
+      return {
+        px: pchipRes.px,
+        py: pchipRes.py,
+        isExact: pchipRes.isExact,
+        timeDelta: pchipRes.timeDelta,
+        closestFrame: pchipRes.closestFrame,
+      };
+    }
+    return null;
+  }
+
+  const allowExtrapolation = options?.allowExtrapolation ?? true;
   const sorted = [...samples].sort((a, b) => a.time - b.time);
   const n = sorted.length;
 
@@ -816,6 +1028,7 @@ export function interpolateCameraCoordinates(
 
   // Single sample
   if (n === 1) {
+    if (!allowExtrapolation) return null;
     return {
       px: sorted[0].px,
       py: sorted[0].py,
@@ -827,6 +1040,7 @@ export function interpolateCameraCoordinates(
 
   // Before first sample
   if (targetTime <= sorted[0].time) {
+    if (!allowExtrapolation) return null;
     const dt = sorted[1].time - sorted[0].time;
     const factor = (targetTime - sorted[0].time) / Math.max(1e-9, dt);
     return {
@@ -840,6 +1054,7 @@ export function interpolateCameraCoordinates(
 
   // After last sample
   if (targetTime >= sorted[n - 1].time) {
+    if (!allowExtrapolation) return null;
     const dt = sorted[n - 1].time - sorted[n - 2].time;
     const factor = (targetTime - sorted[n - 1].time) / Math.max(1e-9, dt);
     return {

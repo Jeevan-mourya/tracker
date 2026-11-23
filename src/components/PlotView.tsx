@@ -74,18 +74,23 @@ import {
   X,
   GripHorizontal,
   ShieldCheck,
+  Camera,
 } from 'lucide-react';
+import type { ReportSnapshotItem } from '../utils/reportNarrativeBuilder';
 
 interface PlotViewProps {
   tracks: Track[];
   activeTrackId: string;
   currentFrame: number;
   onSelectFrame: (frame: number) => void;
+  onSelectEventTime?: (tauSec: number, cam1Frame?: number, cam2Frame?: number) => void;
   graphConfig?: GraphConfig;
   onUpdateGraphConfig?: (updates: Partial<GraphConfig>) => void;
   analysisMode?: '2d' | '3d_stereo' | '6dof';
   fps?: number;
   onOpenMetrologyAudit?: (panel: 'panel1' | 'panel2') => void;
+  onSnapToReport?: (snap: Omit<ReportSnapshotItem, 'id' | 'included' | 'layout'>) => void;
+  onRegisterGraphSnapshotGetter?: (getter: () => Promise<ReportSnapshotItem[]>) => void;
 }
 
 const CHANNEL_DISPLAY_NAMES: Record<SixDofChannel, { short: string; full: string; axis: string }> = {
@@ -509,11 +514,14 @@ export const PlotView: React.FC<PlotViewProps> = ({
   activeTrackId,
   currentFrame,
   onSelectFrame,
+  onSelectEventTime,
   graphConfig: externalConfig,
   onUpdateGraphConfig,
   analysisMode = '2d',
   fps = 60,
   onOpenMetrologyAudit,
+  onSnapToReport,
+  onRegisterGraphSnapshotGetter,
 }) => {
   const [localAuditModalPanel, setLocalAuditModalPanel] = useState<'panel1' | 'panel2' | null>(null);
   // Load initial config from external prop or localStorage fallback
@@ -658,7 +666,8 @@ export const PlotView: React.FC<PlotViewProps> = ({
     handleSetChannelSignMode(activeChannelKey, nextMode);
   };
 
-  const [hoveredFrame, setHoveredFrame] = useState<number | null>(null);
+  const [hoveredStepKey, setHoveredStepKey] = useState<string | null>(null);
+  const [selectedStepKey, setSelectedStepKey] = useState<string | null>(null);
 
   const activeTrack = tracks.find((t) => t.id === activeTrackId) || tracks[0];
 
@@ -746,22 +755,52 @@ export const PlotView: React.FC<PlotViewProps> = ({
     });
   }, [derivedPoints, fitResult]);
 
-  // Active point at currentFrame, reference t0 point, or hoveredFrame
+  // Active point at currentFrame (preferring exact selectedStepKey on multi-rate stereo tracks), reference t0, or hovered point
   const activePoint = useMemo(() => {
-    return chartData.find((p) => p.frame === currentFrame) || null;
-  }, [chartData, currentFrame]);
+    if (selectedStepKey) {
+      const exactSelected = chartData.find(
+        (p) =>
+          p.stepKey === selectedStepKey &&
+          (p.frame === currentFrame || p.sourceCam1Frame === currentFrame)
+      );
+      if (exactSelected) return exactSelected;
+    }
+    return (
+      chartData.find((p) => (p.sourceCam1Frame ?? p.frame) === currentFrame) ||
+      chartData.find((p) => p.frame === currentFrame) ||
+      null
+    );
+  }, [chartData, currentFrame, selectedStepKey]);
 
   const referenceT0Point = useMemo(() => {
     return chartData.find((p) => p.isReferenceT0) || null;
   }, [chartData]);
 
   const inspectedPoint = useMemo(() => {
-    if (hoveredFrame !== null) {
-      const found = chartData.find((p) => p.frame === hoveredFrame);
+    if (hoveredStepKey !== null) {
+      const found = chartData.find((p) => p.stepKey === hoveredStepKey);
       if (found) return found;
     }
     return activePoint;
-  }, [chartData, hoveredFrame, activePoint]);
+  }, [chartData, hoveredStepKey, activePoint]);
+
+  const formatPointTooltipHeader = useCallback(
+    (d: DerivedGraphPoint): string => {
+      if (
+        analysisMode === '3d_stereo' &&
+        (d.sourceCam1Frame !== undefined || d.sourceCam2Frame !== undefined || d.eventTimeSec !== undefined)
+      ) {
+        const c1 = d.sourceCam1Frame ?? d.frame;
+        const c2 = d.sourceCam2Frame !== undefined ? `F#${d.sourceCam2Frame}` : '—';
+        const tauVal = d.eventTimeSec ?? d.rawTime;
+        const tauStr = tauVal !== null && tauVal !== undefined ? ` · τ=${tauVal.toFixed(4)}s` : '';
+        const monoTag = d.isMonocularOnly ? ' [MONO]' : '';
+        return `Cam1 F#${c1} / Cam2 ${c2}${tauStr}${monoTag}`;
+      }
+      return `Frame #${d.frame} (Δt: ${d.relTime?.toFixed(3) ?? '0.000'}s)`;
+    },
+    [analysisMode]
+  );
 
   // Horizontal X bounds for manual zoom & pan
   const dataBoundsX = useMemo((): [number, number] => {
@@ -847,7 +886,8 @@ export const PlotView: React.FC<PlotViewProps> = ({
   // Custom dot renderer distinguishing Observed (solid circle), Interpolated (hollow diamond), Reference t0 (target ring), 2-Sigma outliers, and Parametric error crosshairs
   const renderCustomDot = (color: string) => (props: any): React.ReactElement<SVGElement> => {
     const { cx, cy, payload, index } = props;
-    const dotKey = props?.key ?? `dot-${color}-${index ?? 'idx'}-${payload?.frame ?? 'na'}`;
+    const dotKey =
+      props?.key ?? `dot-${color}-${payload?.stepKey ?? `${index ?? 'idx'}-${payload?.frame ?? 'na'}`}`;
 
     if (cx === undefined || cy === undefined || !payload) {
       return <g key={dotKey} />;
@@ -1006,7 +1046,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
           <button
             id={`hud-max-error-btn-${panelKey}`}
             type="button"
-            onClick={() => onSelectFrame(report.worstFrameIndex)}
+            onClick={() => handleSelectPointOrFrame(report.worstFrameIndex)}
             className="px-2 border-r border-[#CBD5E1] flex items-center gap-1 hover:bg-[#EFF6FF] hover:text-[#1D4ED8] transition-colors cursor-pointer"
             title={`Click to scrub playhead to Peak Error Frame #${report.worstFrameIndex}`}
           >
@@ -1039,16 +1079,67 @@ export const PlotView: React.FC<PlotViewProps> = ({
     );
   };
 
-  // Available frames for t0 selector
+  // Unified Event-Time (tau) click-to-seek for 3D Stereo mode keyed by unique DerivedGraphPoint
+  const handleSelectPointOrFrame = useCallback(
+    (target: DerivedGraphPoint | number) => {
+      if (typeof target !== 'number') {
+        setSelectedStepKey(target.stepKey);
+        if (
+          analysisMode === '3d_stereo' &&
+          onSelectEventTime &&
+          target.eventTimeSec !== undefined &&
+          Number.isFinite(target.eventTimeSec)
+        ) {
+          onSelectEventTime(
+            target.eventTimeSec,
+            target.sourceCam1Frame ?? target.frame,
+            target.sourceCam2Frame
+          );
+          return;
+        }
+        onSelectFrame(target.sourceCam1Frame ?? target.frame);
+        return;
+      }
+
+      const frame = target;
+      if (analysisMode === '3d_stereo' && onSelectEventTime && activeTrack?.steps) {
+        const matched = activeTrack.steps.find(
+          (s) => (s.sourceCam1Frame ?? s.frame) === frame || s.frame === frame
+        );
+        if (matched?.stepKey) {
+          setSelectedStepKey(matched.stepKey);
+        }
+        if (matched && matched.eventTimeSec !== undefined && Number.isFinite(matched.eventTimeSec)) {
+          onSelectEventTime(
+            matched.eventTimeSec,
+            matched.sourceCam1Frame ?? matched.frame,
+            matched.sourceCam2Frame ?? matched.cam2Frame
+          );
+          return;
+        }
+      }
+      setSelectedStepKey(null);
+      onSelectFrame(frame);
+    },
+    [analysisMode, onSelectEventTime, activeTrack, onSelectFrame]
+  );
+
+  // Available frames for t0 selector (chronologically ordered by Event-Time tau when fused)
   const availableFrames = useMemo(() => {
     if (!activeTrack?.steps) return [];
     return [...activeTrack.steps]
       .filter((s) => !s.rejected)
-      .sort((a, b) => a.frame - b.frame);
+      .sort((a, b) => {
+        if (a.eventTimeSec !== undefined || b.eventTimeSec !== undefined) {
+          const dt = (a.eventTimeSec ?? a.time) - (b.eventTimeSec ?? b.time);
+          if (Math.abs(dt) > 1e-9) return dt;
+        }
+        return a.frame - b.frame;
+      });
   }, [activeTrack]);
 
   const effectiveT0Frame = referenceStep?.frame ?? (availableFrames[0]?.frame ?? 0);
-  const effectiveT0Time = referenceStep?.time ?? 0;
+  const effectiveT0Time = referenceStep?.eventTimeSec ?? referenceStep?.time ?? 0;
 
   // Export Vector SVG
   const handleExportSVG = (themeOverride?: PublicationPlotTheme) => {
@@ -1110,6 +1201,81 @@ export const PlotView: React.FC<PlotViewProps> = ({
     img.src = url;
     setIsExportMenuOpen(false);
   };
+
+  // Capture Publication-Light white-paper PNG directly from active PlotView vector SVG for Official PDF Reports
+  const capturePublicationLightGraphSnapshots = React.useCallback(async (): Promise<ReportSnapshotItem[]> => {
+    if (!activeTrack || !activeTrack.steps || activeTrack.steps.length < 2) return [];
+    const svgString = renderPublicationPlotSVG(
+      activeTrack,
+      internalConfig,
+      derivedPoints,
+      'publication-light',
+      panel1ErrorReport,
+      panel2ErrorReport
+    );
+    const dataUrl = await new Promise<string | null>((resolve) => {
+      try {
+        const svgBlob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+        const url = URL.createObjectURL(svgBlob);
+        const img = new Image();
+        const timer = setTimeout(() => {
+          URL.revokeObjectURL(url);
+          resolve(null);
+        }, 3000);
+        img.onload = () => {
+          clearTimeout(timer);
+          const canvas = document.createElement('canvas');
+          canvas.width = 1400;
+          canvas.height = 956;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            URL.revokeObjectURL(url);
+            resolve(canvas.toDataURL('image/png'));
+          } else {
+            URL.revokeObjectURL(url);
+            resolve(null);
+          }
+        };
+        img.onerror = () => {
+          clearTimeout(timer);
+          URL.revokeObjectURL(url);
+          resolve(null);
+        };
+        img.src = url;
+      } catch {
+        resolve(null);
+      }
+    });
+    if (!dataUrl) return [];
+
+    const yAxisName = String(varY || 'y').toUpperCase();
+    const xAxisName = String(varX || 't').toUpperCase();
+    const splitSuffix =
+      internalConfig.viewMode === 'dual-sync'
+        ? ` & Panel 2 (${String(internalConfig.panel2TransformMode || 'abs').toUpperCase()})`
+        : '';
+    return [
+      {
+        id: `plot-light-${Date.now()}`,
+        dataUrl,
+        mimeType: 'image/png',
+        width: 1400,
+        height: 956,
+        kind: 'trajectory-graph',
+        title: `${yAxisName} vs. ${xAxisName}${splitSuffix} (Publication Light)`,
+        caption: `Certified telemetry graph for ${activeTrack.name} rendered in IEEE/Defense Publication Light theme (${derivedPoints.length} samples).`,
+        included: true,
+        layout: 'full-1up',
+      },
+    ];
+  }, [activeTrack, internalConfig, derivedPoints, panel1ErrorReport, panel2ErrorReport, varX, varY]);
+
+  useEffect(() => {
+    onRegisterGraphSnapshotGetter?.(capturePublicationLightGraphSnapshots);
+  }, [capturePublicationLightGraphSnapshots, onRegisterGraphSnapshotGetter]);
 
   // Dual-panel horizontal splitter drag handler
   const handleStartDualSplitDrag = (e: React.MouseEvent) => {
@@ -1506,6 +1672,25 @@ export const PlotView: React.FC<PlotViewProps> = ({
             <span>Parameters &amp; Filter</span>
           </button>
 
+          {onSnapToReport && (
+            <button
+              id="btn-snap-plot-to-report"
+              type="button"
+              onClick={async () => {
+                const snaps = await capturePublicationLightGraphSnapshots();
+                if (snaps[0]) {
+                  const { id: _id, included: _inc, layout: _lay, ...rest } = snaps[0];
+                  onSnapToReport(rest);
+                }
+              }}
+              className="px-2 h-[24px] rounded-[3px] bg-white hover:bg-blue-50 text-[#1E293B] hover:text-[#1D4ED8] border border-[#CBD5E1] hover:border-[#2563EB] text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap"
+              title="Queue current graph in crisp Publication-Light white theme for the Official PDF Report"
+            >
+              <Camera className="w-3 h-3 text-[#2563EB]" />
+              <span>+ Snap Graph</span>
+            </button>
+          )}
+
           {/* 1-Click Publication Plot Exporter */}
           <div className="relative">
             <button
@@ -1733,7 +1918,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
               <button
                 id="badge-min-store-clearance"
                 type="button"
-                onClick={() => onSelectFrame(activeTrack.overallMinClearance!.closestApproachFrame)}
+                onClick={() => handleSelectPointOrFrame(activeTrack.overallMinClearance!.closestApproachFrame)}
                 className="text-[#D97706] hover:underline font-semibold cursor-pointer"
                 title="Minimum Store-to-Pylon Clearance Envelope — Click to jump to Frame of Closest Approach"
               >
@@ -2416,14 +2601,16 @@ export const PlotView: React.FC<PlotViewProps> = ({
                       syncId="tracker-dual-sync"
                       margin={{ top: 6, right: 16, left: 0, bottom: 2 }}
                       onMouseMove={(e: any) => {
-                        if (e?.activePayload?.[0]?.payload?.frame !== undefined) {
-                          setHoveredFrame(e.activePayload[0].payload.frame);
+                        const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                        if (pt?.stepKey) {
+                          setHoveredStepKey(pt.stepKey);
                         }
                       }}
-                      onMouseLeave={() => setHoveredFrame(null)}
+                      onMouseLeave={() => setHoveredStepKey(null)}
                       onClick={(e: any) => {
-                        if (e?.activePayload?.[0]?.payload?.frame !== undefined) {
-                          onSelectFrame(e.activePayload[0].payload.frame);
+                        const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                        if (pt) {
+                          handleSelectPointOrFrame(pt);
                         }
                       }}
                     >
@@ -2466,7 +2653,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
                             return (
                               <div className="bg-white border border-[#CBD5E1] rounded-[3px] p-1.5 text-[10px] font-mono tabular-nums text-[#0F172A] shadow-md">
                                 <div className="font-bold text-[#334155]">
-                                  Frame #{d.frame} (Δt: {d.relTime?.toFixed(3)}s)
+                                  {formatPointTooltipHeader(d)}
                                 </div>
                                 <div className="text-[#2563EB] font-bold">
                                   Signed {varY.toUpperCase()}: {d.ySigned ?? 'GAP'} {yUnit}
@@ -2677,14 +2864,16 @@ export const PlotView: React.FC<PlotViewProps> = ({
                     syncId="tracker-dual-sync"
                     margin={{ top: 8, right: 20, left: 0, bottom: 16 }}
                     onMouseMove={(e: any) => {
-                      if (e?.activePayload?.[0]?.payload?.frame !== undefined) {
-                        setHoveredFrame(e.activePayload[0].payload.frame);
+                      const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                      if (pt?.stepKey) {
+                        setHoveredStepKey(pt.stepKey);
                       }
                     }}
-                    onMouseLeave={() => setHoveredFrame(null)}
+                    onMouseLeave={() => setHoveredStepKey(null)}
                     onClick={(e: any) => {
-                      if (e?.activePayload?.[0]?.payload?.frame !== undefined) {
-                        onSelectFrame(e.activePayload[0].payload.frame);
+                      const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                      if (pt) {
+                        handleSelectPointOrFrame(pt);
                       }
                     }}
                   >
@@ -2733,7 +2922,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
                             return (
                               <div className="bg-white border border-[#808080] rounded-[2px] p-1.5 text-[10px] font-mono tabular-nums text-black shadow-xs">
                                 <div className="font-bold text-slate-700">
-                                  Frame #{d.frame} (Δt: {d.relTime?.toFixed(3)}s)
+                                  {formatPointTooltipHeader(d)}
                                 </div>
                                 <div className="text-[#047857] font-bold">
                                   {yDistanceLabel}: {d.yPanel2Distance ?? 'GAP'} {yUnit}
@@ -2848,14 +3037,16 @@ export const PlotView: React.FC<PlotViewProps> = ({
                   data={chartData}
                   margin={{ top: 10, right: 20, left: 0, bottom: 18 }}
                   onMouseMove={(e: any) => {
-                    if (e?.activePayload?.[0]?.payload?.frame !== undefined) {
-                      setHoveredFrame(e.activePayload[0].payload.frame);
+                    const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                    if (pt?.stepKey) {
+                      setHoveredStepKey(pt.stepKey);
                     }
                   }}
-                  onMouseLeave={() => setHoveredFrame(null)}
+                  onMouseLeave={() => setHoveredStepKey(null)}
                   onClick={(e: any) => {
-                    if (e?.activePayload?.[0]?.payload?.frame !== undefined) {
-                      onSelectFrame(e.activePayload[0].payload.frame);
+                    const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                    if (pt) {
+                      handleSelectPointOrFrame(pt);
                     }
                   }}
                 >
@@ -2904,7 +3095,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
                         return (
                           <div className="bg-white border border-[#808080] rounded-[2px] p-2 text-[11px] font-mono tabular-nums text-black shadow-xs">
                             <div className="font-bold text-slate-800 mb-1">
-                              Frame #{d.frame} (Δt: {d.relTime?.toFixed(3)}s)
+                              {formatPointTooltipHeader(d)}
                             </div>
                             <div className="text-[#1e3a5f] font-bold">
                               Signed: {d.ySigned ?? 'GAP'} {yUnit}
@@ -3036,9 +3227,15 @@ export const PlotView: React.FC<PlotViewProps> = ({
                       data={chartData}
                       syncId="tracker-multi-stack"
                       margin={{ top: 6, right: 20, left: 0, bottom: 8 }}
+                      onMouseMove={(e: any) => {
+                        const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                        if (pt?.stepKey) setHoveredStepKey(pt.stepKey);
+                      }}
+                      onMouseLeave={() => setHoveredStepKey(null)}
                       onClick={(e: any) => {
-                        if (e?.activePayload?.[0]?.payload?.frame !== undefined) {
-                          onSelectFrame(e.activePayload[0].payload.frame);
+                        const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                        if (pt) {
+                          handleSelectPointOrFrame(pt);
                         }
                       }}
                     >
@@ -3068,7 +3265,26 @@ export const PlotView: React.FC<PlotViewProps> = ({
                         }}
                       />
                       <ReferenceLine y={0} stroke="#64748b" strokeDasharray="4 2" />
-                      <Tooltip />
+                      <Tooltip
+                        content={({ active, payload }) => {
+                          if (active && payload && payload.length) {
+                            const d = payload[0].payload as DerivedGraphPoint;
+                            return (
+                              <div className="bg-white border border-[#808080] rounded-[2px] p-1.5 text-[10px] font-mono tabular-nums text-black shadow-xs">
+                                <div className="font-bold text-slate-800 mb-0.5">
+                                  {formatPointTooltipHeader(d)}
+                                </div>
+                                {payload.map((entry: any) => (
+                                  <div key={entry.dataKey} style={{ color: entry.color }} className="font-semibold">
+                                    {entry.name}: {entry.value !== null && entry.value !== undefined ? Number(entry.value).toFixed(4) : 'GAP'}
+                                  </div>
+                                ))}
+                              </div>
+                            );
+                          }
+                          return null;
+                        }}
+                      />
                       <Legend verticalAlign="top" height={20} wrapperStyle={{ fontSize: '10px' }} />
                       {selectedTranslationalChannels.includes('x') && (
                         <Line
@@ -3135,9 +3351,15 @@ export const PlotView: React.FC<PlotViewProps> = ({
                       data={chartData}
                       syncId="tracker-multi-stack"
                       margin={{ top: 6, right: 20, left: 0, bottom: 14 }}
+                      onMouseMove={(e: any) => {
+                        const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                        if (pt?.stepKey) setHoveredStepKey(pt.stepKey);
+                      }}
+                      onMouseLeave={() => setHoveredStepKey(null)}
                       onClick={(e: any) => {
-                        if (e?.activePayload?.[0]?.payload?.frame !== undefined) {
-                          onSelectFrame(e.activePayload[0].payload.frame);
+                        const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                        if (pt) {
+                          handleSelectPointOrFrame(pt);
                         }
                       }}
                     >
@@ -3174,7 +3396,26 @@ export const PlotView: React.FC<PlotViewProps> = ({
                         }}
                       />
                       <ReferenceLine y={0} stroke="#64748b" strokeDasharray="4 2" />
-                      <Tooltip />
+                      <Tooltip
+                        content={({ active, payload }) => {
+                          if (active && payload && payload.length) {
+                            const d = payload[0].payload as DerivedGraphPoint;
+                            return (
+                              <div className="bg-white border border-[#808080] rounded-[2px] p-1.5 text-[10px] font-mono tabular-nums text-black shadow-xs">
+                                <div className="font-bold text-slate-800 mb-0.5">
+                                  {formatPointTooltipHeader(d)}
+                                </div>
+                                {payload.map((entry: any) => (
+                                  <div key={entry.dataKey} style={{ color: entry.color }} className="font-semibold">
+                                    {entry.name}: {entry.value !== null && entry.value !== undefined ? Number(entry.value).toFixed(3) : 'GAP'}
+                                  </div>
+                                ))}
+                              </div>
+                            );
+                          }
+                          return null;
+                        }}
+                      />
                       <Legend verticalAlign="top" height={20} wrapperStyle={{ fontSize: '10px' }} />
                       {selectedRotationalChannels.includes('roll') && (
                         <Line
@@ -3229,7 +3470,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
               { key: 'pitchActive', ch: 'pitch' as SixDofChannel, title: 'Pitch (θ — About Y)', unit: angleUnit === 'rad' ? 'rad' : '°', color: CHANNEL_COLORS.pitch },
               { key: 'yawActive', ch: 'yaw' as SixDofChannel, title: 'Yaw (ψ — About Z)', unit: angleUnit === 'rad' ? 'rad' : '°', color: CHANNEL_COLORS.yaw },
             ].map((plot) => {
-              const curVal = chartData.find((d) => d.frame === currentFrame);
+              const curVal = inspectedPoint ?? activePoint;
               const activeVal = curVal ? (curVal as any)[plot.key] : null;
               const isNonNeg =
                 transformMode !== 'signed' &&
@@ -3266,9 +3507,15 @@ export const PlotView: React.FC<PlotViewProps> = ({
                         data={chartData}
                         syncId="tracker-6dof-grid"
                         margin={{ top: 5, right: 12, left: -12, bottom: 5 }}
+                        onMouseMove={(e: any) => {
+                          const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                          if (pt?.stepKey) setHoveredStepKey(pt.stepKey);
+                        }}
+                        onMouseLeave={() => setHoveredStepKey(null)}
                         onClick={(e: any) => {
-                          if (e?.activePayload?.[0]?.payload?.frame !== undefined) {
-                            onSelectFrame(e.activePayload[0].payload.frame);
+                          const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                          if (pt) {
+                            handleSelectPointOrFrame(pt);
                           }
                         }}
                       >
@@ -3289,7 +3536,25 @@ export const PlotView: React.FC<PlotViewProps> = ({
                           domain={isNonNeg ? [0, 'auto'] : ['auto', 'auto']}
                         />
                         <ReferenceLine y={0} stroke="#94a3b8" strokeDasharray="2 2" />
-                        <Tooltip />
+                        <Tooltip
+                          content={({ active, payload }) => {
+                            if (active && payload && payload.length) {
+                              const d = payload[0].payload as DerivedGraphPoint;
+                              const val = (d as any)[plot.key];
+                              return (
+                                <div className="bg-white border border-[#808080] rounded-[2px] p-1.5 text-[10px] font-mono tabular-nums text-black shadow-xs">
+                                  <div className="font-bold text-slate-800">
+                                    {formatPointTooltipHeader(d)}
+                                  </div>
+                                  <div style={{ color: plot.color }} className="font-bold">
+                                    {plot.title}: {val !== null && val !== undefined ? Number(val).toFixed(4) : 'GAP'} {plot.unit}
+                                  </div>
+                                </div>
+                              );
+                            }
+                            return null;
+                          }}
+                        />
                         <Line
                           type="linear"
                           dataKey={plot.key}
@@ -3326,14 +3591,16 @@ export const PlotView: React.FC<PlotViewProps> = ({
                   data={chartData}
                   margin={{ top: 12, right: 20, left: 0, bottom: 20 }}
                   onMouseMove={(e: any) => {
-                    if (e?.activePayload?.[0]?.payload?.frame !== undefined) {
-                      setHoveredFrame(e.activePayload[0].payload.frame);
+                    const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                    if (pt?.stepKey) {
+                      setHoveredStepKey(pt.stepKey);
                     }
                   }}
-                  onMouseLeave={() => setHoveredFrame(null)}
+                  onMouseLeave={() => setHoveredStepKey(null)}
                   onClick={(e: any) => {
-                    if (e?.activePayload?.[0]?.payload?.frame !== undefined) {
-                      onSelectFrame(e.activePayload[0].payload.frame);
+                    const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                    if (pt) {
+                      handleSelectPointOrFrame(pt);
                     }
                   }}
                 >
@@ -3386,7 +3653,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
                         return (
                           <div className="bg-white border border-[#808080] rounded-[2px] p-2 text-xs font-mono tabular-nums text-black shadow-xs">
                             <div className="text-[#333333] mb-1 font-semibold">
-                              Frame #{data.frame} (Δt: {data.relTime?.toFixed(3)}s)
+                              {formatPointTooltipHeader(data)}
                             </div>
                             <div className="text-black font-bold">
                               {xLabel}: <strong>{data.xVal}</strong>
@@ -3500,7 +3767,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
           panel1Report={panel1ErrorReport}
           panel2Report={panel2ErrorReport}
           initialPanel={localAuditModalPanel}
-          onSelectFrame={onSelectFrame}
+          onSelectFrame={handleSelectPointOrFrame}
           trackName={activeTrack?.name}
           fps={fps}
         />

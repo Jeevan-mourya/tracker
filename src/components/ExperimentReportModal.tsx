@@ -56,6 +56,7 @@ interface ExperimentReportModalProps {
   videoUrl?: string;
   analysisMode?: '2D' | '3D' | '6DOF';
   triangulation?: TriangulationConfig;
+  irigOriginIso?: string;
   onUpdateTriangulation?: (tri: TriangulationConfig) => void;
   currentFrame?: number;
   onSeekFrame?: (frame: number) => void;
@@ -75,6 +76,7 @@ export const ExperimentReportModal: React.FC<ExperimentReportModalProps> = ({
   videoSnapshotUrl: initialVideoSnapshotUrl,
   analysisMode = '2D',
   triangulation,
+  irigOriginIso,
   onUpdateTriangulation,
   currentFrame = 0,
   onSeekFrame,
@@ -274,6 +276,8 @@ export const ExperimentReportModal: React.FC<ExperimentReportModalProps> = ({
         camera1Fps: cam1Fps,
         camera2Fps: cam2Fps,
         include3DPlot: is3DActive,
+        irigOriginIso: irigOriginIso || triangulation?.syncConfig?.irigOriginIso,
+        irigResidualSec: triangulation?.syncConfig?.subFrameResidualSec,
       };
 
       const updatedTriConfig: TriangulationConfig = triangulation ? {

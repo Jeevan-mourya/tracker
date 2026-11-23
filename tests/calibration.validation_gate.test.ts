@@ -37,7 +37,7 @@ describe('Scientific Validation Gate: Empirical Calibration Numerical Verificati
   const { dltCam1 } = buildDefaultDLT('convergent-stereo', 450, 450, { x: 320, y: 240 }, { x: 320, y: 240 }, 1.2, 25);
 
   const controlPoints: CalibrationControlPoint3D[] = cagePoints3D.map((p) => {
-    const proj = project3DToDLT(p.x, p.y, p.z, dltCam1);
+    const proj = project3DToDLT(p.x, p.y, p.z, dltCam1)!;
     return {
       id: p.id,
       x: p.x,
@@ -77,7 +77,7 @@ describe('Scientific Validation Gate: Empirical Calibration Numerical Verificati
 
     for (const pt of testPoints) {
       // 1. Direct denormalized projection via dlt
-      const direct = project3DToDLT(pt.x, pt.y, pt.z, dlt);
+      const direct = project3DToDLT(pt.x, pt.y, pt.z, dlt)!;
 
       // 2. Normalized pipeline:
       // X_tilde = (X - mx)*s3
@@ -87,7 +87,7 @@ describe('Scientific Validation Gate: Empirical Calibration Numerical Verificati
 
       // Project using direct DLT
       // Check maximum discrepancy between direct projection and ground truth projection
-      const gt = project3DToDLT(pt.x, pt.y, pt.z, dltCam1);
+      const gt = project3DToDLT(pt.x, pt.y, pt.z, dltCam1)!;
       const disc = Math.hypot(direct.u - gt.u, direct.v - gt.v);
       if (disc > maxDiscrepancyPx) maxDiscrepancyPx = disc;
     }

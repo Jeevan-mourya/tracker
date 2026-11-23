@@ -2,11 +2,10 @@
   "appId": "com.tracker.app",
   "productName": "Tracker Video Analysis",
   "directories": {
-    "output": "dist-electron"
+    "output": "release-exe"
   },
   "files": [
     "dist/**/*",
-    "electron.js",
     "electron/**/*",
     "public/**/*"
   ],

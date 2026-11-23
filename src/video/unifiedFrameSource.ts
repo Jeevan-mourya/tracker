@@ -11,12 +11,40 @@
  * and release GPU textures via `bitmap.close()` on eviction and `dispose()`.
  */
 
+import type { BayerPattern, DisplayToneMapConfig, RawLumaFrame } from './rawToneMapper';
+
+export type { BayerPattern, DisplayToneMapConfig, RawLumaFrame };
+
 export type FrameSourceKind =
   | 'avi'
   | 'mov'
   | 'gif'
   | 'image-sequence'
-  | 'single-image';
+  | 'single-image'
+  | 'cine'
+  | 'mraw'
+  | 'tiff'
+  | 'tiff-sequence';
+
+export interface IrigTimingMetadata {
+  /** Source of IRIG timing ('phantom_time64_tagged' | 'phantom_time64_legacy' | 'phantom_trigger_synth' | 'photron_cih') */
+  source: string;
+  /** Trigger instant in seconds since Unix epoch (with sub-microsecond fraction) */
+  triggerEpochSec: number;
+  /** Formatted IRIG-B trigger timecode (DDD:HH:MM:SS.mmmmmm) */
+  triggerTimecode: string;
+  /** Per-frame absolute IRIG-B timestamps in seconds since epoch */
+  frameEpochSec: Float64Array;
+  /** Effective frame rate derived from camera setup / IRIG timestamps */
+  fps: number;
+}
+
+export interface PendingMrawDescriptor {
+  mrawFile: File;
+  fileName: string;
+  fileSizeBytes: number;
+  reason: string;
+}
 
 export interface UnifiedFrameMetadata {
   fileName: string;
@@ -31,12 +59,30 @@ export interface UnifiedFrameMetadata {
   totalFrames: number;
   durationSec: number;
   isOpenDML: boolean;
-  indexType: 'opendml_indx' | 'legacy_idx1' | 'movi_header_scan' | 'gif_frames' | 'image_sequence';
+  indexType:
+    | 'opendml_indx'
+    | 'legacy_idx1'
+    | 'movi_header_scan'
+    | 'gif_frames'
+    | 'image_sequence'
+    | 'cine_pimage'
+    | 'photron_mraw'
+    | 'tiff_ifd';
   indexMemoryBytes: number;
   palette?: Uint8Array;
   sourceKind?: FrameSourceKind;
   timestampsSec?: Float64Array;
   isSingleFrame?: boolean;
+  /** Native sensor bit depth (8, 10, 12, 14, 16) for raw scientific camera files */
+  bitDepth?: number;
+  /** Bayer CFA pattern if raw sensor requires demosaicing */
+  bayerPattern?: BayerPattern;
+  /** Active display tone-mapping configuration for >8-bit raw sensors */
+  toneMap?: DisplayToneMapConfig;
+  /** Extracted IRIG-B hardware timing table (Phantom TIME64 / Photron CIH) */
+  irigTiming?: IrigTimingMetadata;
+  /** True when file exceeded the 250 MB IndexedDB threshold and streams directly from disk */
+  diskBacked?: boolean;
 }
 
 export interface UnifiedFrameSource {
@@ -47,6 +93,7 @@ export interface UnifiedFrameSource {
   readonly fps: number;
   readonly durationSec: number;
   readonly sourceKind: FrameSourceKind;
+  readonly supportsToneMapping?: boolean;
   initialize(): Promise<UnifiedFrameMetadata>;
   /** Primary unified frame accessor returning an ImageBitmap (or null in headless/Node environments). */
   getFrame(frameIndex: number): Promise<ImageBitmap | null>;
@@ -54,6 +101,14 @@ export interface UnifiedFrameSource {
   getFrameBitmap(frameIndex: number): Promise<ImageBitmap | null>;
   /** RGBA ImageData accessor for pixel-exact ZNCC auto-tracking and headless verification. */
   getFrameImageData(frameIndex: number): Promise<ImageData | null>;
+  /** Raw linear luminance accessor (untouched by 16-to-8-bit display tone-mapping) for high-precision ZNCC. */
+  getRawLumaFrame?(frameIndex: number): Promise<RawLumaFrame | null>;
+  /** Returns current display tone-mapping settings for raw scientific cameras. */
+  getToneMap?(): DisplayToneMapConfig;
+  /** Updates display tone-mapping levels/gamma and clears display bitmap LRU cache. */
+  setToneMap?(updates: Partial<DisplayToneMapConfig>): DisplayToneMapConfig;
+  /** Computes and locks 1st–99th percentile Auto-Contrast on the given frame (default Frame 0). */
+  autoContrast?(frameIndex?: number): Promise<DisplayToneMapConfig>;
   /** Returns strictly monotonic presentation timestamp in seconds for frameIndex. */
   getFrameTimestampSec?(frameIndex: number): number;
   /** Synchronously releases all cached GPU ImageBitmaps (`bitmap.close()`) and buffers. */
@@ -81,6 +136,10 @@ export const SUPPORTED_IMAGE_EXTENSIONS = new Set([
   'webp',
 ]);
 
+export const SUPPORTED_TIFF_EXTENSIONS = new Set(['tif', 'tiff']);
+
+export const SUPPORTED_RAW_CAMERA_EXTENSIONS = new Set(['cine', 'mraw', 'cih', 'cihx']);
+
 export const SUPPORTED_IMAGE_MIME_TYPES = new Set([
   'image/png',
   'image/jpeg',
@@ -105,6 +164,26 @@ export function getFileBasename(filePath: string): string {
 export function isGifFile(file: { name: string; type?: string }): boolean {
   const ext = getFileExtension(file.name);
   return ext === 'gif' || file.type?.toLowerCase() === 'image/gif';
+}
+
+export function isTiffFile(file: { name: string; type?: string }): boolean {
+  const ext = getFileExtension(file.name);
+  if (SUPPORTED_TIFF_EXTENSIONS.has(ext)) return true;
+  const mime = file.type?.toLowerCase() || '';
+  return mime === 'image/tiff' || mime === 'image/tif';
+}
+
+export function isCineFile(file: { name: string }): boolean {
+  return getFileExtension(file.name) === 'cine';
+}
+
+export function isMrawFile(file: { name: string }): boolean {
+  return getFileExtension(file.name) === 'mraw';
+}
+
+export function isCihSidecarFile(file: { name: string }): boolean {
+  const ext = getFileExtension(file.name);
+  return ext === 'cih' || ext === 'cihx';
 }
 
 export function isImageFile(file: { name: string; type?: string }): boolean {
@@ -137,6 +216,27 @@ export function isValidSequenceImagePath(filePath: string): boolean {
 
   const ext = getFileExtension(basename);
   return SUPPORTED_IMAGE_EXTENSIONS.has(ext);
+}
+
+/**
+ * Validates whether a path inside a folder or ZIP archive is a valid `.tif` / `.tiff` frame.
+ */
+export function isValidSequenceTiffPath(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, '/');
+  if (!normalized || normalized.endsWith('/')) return false;
+  if (/(^|\/)__MACOSX(\/|$)/i.test(normalized)) return false;
+
+  const segments = normalized.split('/');
+  for (const seg of segments) {
+    if (!seg) continue;
+    if (seg.startsWith('.')) return false;
+  }
+
+  const basename = segments[segments.length - 1] || '';
+  if (!basename || basename.startsWith('.')) return false;
+
+  const ext = getFileExtension(basename);
+  return SUPPORTED_TIFF_EXTENSIONS.has(ext);
 }
 
 /**

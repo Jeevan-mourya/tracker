@@ -578,7 +578,7 @@ export function conditionStepsForGraphing(
 
   // Map steps through the selected relative reference frame and virtual point first
   const mapped = [...steps]
-    .sort((a, b) => a.frame - b.frame)
+    .sort(compareStepsChronologically)
     .map((s) => resolveStepForReferenceFrame(s, referenceFrameMode, activeVirtualPointId));
 
   if (!filterConfig || filterConfig.type === 'raw') {
@@ -597,7 +597,9 @@ export function conditionStepsForGraphing(
   let dtSum = 0;
   let dtCount = 0;
   for (let i = 1; i < validIndices.length; i++) {
-    const dt = mapped[validIndices[i]].time - mapped[validIndices[i - 1]].time;
+    const dt =
+      getStepEventTime(mapped[validIndices[i]]) -
+      getStepEventTime(mapped[validIndices[i - 1]]);
     if (dt > 1e-7) {
       dtSum += dt;
       dtCount++;
@@ -630,22 +632,40 @@ export function conditionStepsForGraphing(
   const unwrappedPitch = unwrapAngleSequenceDeg(validSteps, 'pitch');
   const unwrappedYaw = unwrapAngleSequenceDeg(validSteps, 'yaw');
 
+  const hasTriangulatedDepth = (s: PointStep): boolean =>
+    !s.isMonocularOnly &&
+    !s.rejected &&
+    s.valid !== false &&
+    s.z !== undefined &&
+    s.z !== null &&
+    Number.isFinite(s.z);
+
   const xs = filterSeries(validSteps.map((s) => s.x));
   const ys = filterSeries(validSteps.map((s) => s.y));
-  const zs = filterSeries(validSteps.map((s) => s.z ?? 0));
+
+  // Filter Z strictly across triangulated depth steps so monocular points never bleed into Z
+  const depthValidIndices = validIndices.filter((idx) => hasTriangulatedDepth(mapped[idx]));
+  const depthFilteredZ =
+    depthValidIndices.length >= 4
+      ? filterSeries(depthValidIndices.map((idx) => mapped[idx].z!))
+      : depthValidIndices.map((idx) => mapped[idx].z!);
+  const depthZByIdx = new Map<number, number>();
+  for (let d = 0; d < depthValidIndices.length; d++) {
+    depthZByIdx.set(depthValidIndices[d], depthFilteredZ[d]);
+  }
 
   const hasRoll = validSteps.every((s) => extractRawAngleDeg(s, 'roll') !== null);
   const hasPitch = validSteps.every((s) => extractRawAngleDeg(s, 'pitch') !== null);
   const hasYaw = validSteps.every((s) => extractRawAngleDeg(s, 'yaw') !== null);
 
   const rolls = hasRoll
-    ? filterSeries(validSteps.map((s) => unwrappedRoll.get(s.frame) ?? 0))
+    ? filterSeries(validSteps.map((s) => unwrappedRoll.get(getStepUniqueKey(s)) ?? 0))
     : null;
   const pitches = hasPitch
-    ? filterSeries(validSteps.map((s) => unwrappedPitch.get(s.frame) ?? 0))
+    ? filterSeries(validSteps.map((s) => unwrappedPitch.get(getStepUniqueKey(s)) ?? 0))
     : null;
   const yaws = hasYaw
-    ? filterSeries(validSteps.map((s) => unwrappedYaw.get(s.frame) ?? 0))
+    ? filterSeries(validSteps.map((s) => unwrappedYaw.get(getStepUniqueKey(s)) ?? 0))
     : null;
 
   const result = mapped.map((s) => ({ ...s }));
@@ -654,8 +674,8 @@ export function conditionStepsForGraphing(
     const idx = validIndices[k];
     result[idx].x = xs[k];
     result[idx].y = ys[k];
-    if (result[idx].z !== undefined) {
-      result[idx].z = zs[k];
+    if (depthZByIdx.has(idx)) {
+      result[idx].z = depthZByIdx.get(idx);
     }
     if (rolls) {
       result[idx].roll = rolls[k];
@@ -676,12 +696,38 @@ export function conditionStepsForGraphing(
     const idx = validIndices[k];
     const prevIdx = validIndices[Math.max(0, k - 1)];
     const nextIdx = validIndices[Math.min(validIndices.length - 1, k + 1)];
-    const dt = Math.max(1e-7, result[nextIdx].time - result[prevIdx].time);
+    const dt = Math.max(
+      1e-7,
+      getStepEventTime(result[nextIdx]) - getStepEventTime(result[prevIdx])
+    );
 
     result[idx].vx = (result[nextIdx].x - result[prevIdx].x) / dt;
     result[idx].vy = (result[nextIdx].y - result[prevIdx].y) / dt;
-    result[idx].vz = ((result[nextIdx].z ?? 0) - (result[prevIdx].z ?? 0)) / dt;
-    result[idx].v = Math.hypot(result[idx].vx!, result[idx].vy!, result[idx].vz!);
+
+    // Never differentiate Z across an isMonocularOnly boundary
+    let vzVal: number | null = null;
+    if (hasTriangulatedDepth(result[idx])) {
+      const prevZIdx = k > 0 && hasTriangulatedDepth(result[validIndices[k - 1]]) ? validIndices[k - 1] : -1;
+      const nextZIdx =
+        k < validIndices.length - 1 && hasTriangulatedDepth(result[validIndices[k + 1]])
+          ? validIndices[k + 1]
+          : -1;
+      if (prevZIdx >= 0 && nextZIdx >= 0) {
+        const dtZ = Math.max(1e-7, getStepEventTime(result[nextZIdx]) - getStepEventTime(result[prevZIdx]));
+        vzVal = (result[nextZIdx].z! - result[prevZIdx].z!) / dtZ;
+      } else if (nextZIdx >= 0) {
+        const dtZ = Math.max(1e-7, getStepEventTime(result[nextZIdx]) - getStepEventTime(result[idx]));
+        vzVal = (result[nextZIdx].z! - result[idx].z!) / dtZ;
+      } else if (prevZIdx >= 0) {
+        const dtZ = Math.max(1e-7, getStepEventTime(result[idx]) - getStepEventTime(result[prevZIdx]));
+        vzVal = (result[idx].z! - result[prevZIdx].z!) / dtZ;
+      }
+    }
+    result[idx].vz = vzVal;
+    result[idx].v =
+      vzVal !== null
+        ? Math.hypot(result[idx].vx!, result[idx].vy!, vzVal)
+        : Math.hypot(result[idx].vx!, result[idx].vy!);
     result[idx].machNumber = result[idx].v! / 343.0;
 
     if (rolls) {
@@ -700,12 +746,42 @@ export function conditionStepsForGraphing(
     const idx = validIndices[k];
     const prevIdx = validIndices[Math.max(0, k - 1)];
     const nextIdx = validIndices[Math.min(validIndices.length - 1, k + 1)];
-    const dt = Math.max(1e-7, result[nextIdx].time - result[prevIdx].time);
+    const dt = Math.max(
+      1e-7,
+      getStepEventTime(result[nextIdx]) - getStepEventTime(result[prevIdx])
+    );
 
     result[idx].ax = ((result[nextIdx].vx ?? 0) - (result[prevIdx].vx ?? 0)) / dt;
     result[idx].ay = ((result[nextIdx].vy ?? 0) - (result[prevIdx].vy ?? 0)) / dt;
-    result[idx].az = ((result[nextIdx].vz ?? 0) - (result[prevIdx].vz ?? 0)) / dt;
-    result[idx].a = Math.hypot(result[idx].ax!, result[idx].ay!, result[idx].az!);
+
+    let azVal: number | null = null;
+    if (hasTriangulatedDepth(result[idx]) && result[idx].vz !== null && result[idx].vz !== undefined) {
+      const prevVZIdx =
+        k > 0 && hasTriangulatedDepth(result[validIndices[k - 1]]) && result[validIndices[k - 1]].vz != null
+          ? validIndices[k - 1]
+          : -1;
+      const nextVZIdx =
+        k < validIndices.length - 1 &&
+        hasTriangulatedDepth(result[validIndices[k + 1]]) &&
+        result[validIndices[k + 1]].vz != null
+          ? validIndices[k + 1]
+          : -1;
+      if (prevVZIdx >= 0 && nextVZIdx >= 0) {
+        const dtZ = Math.max(1e-7, getStepEventTime(result[nextVZIdx]) - getStepEventTime(result[prevVZIdx]));
+        azVal = (result[nextVZIdx].vz! - result[prevVZIdx].vz!) / dtZ;
+      } else if (nextVZIdx >= 0) {
+        const dtZ = Math.max(1e-7, getStepEventTime(result[nextVZIdx]) - getStepEventTime(result[idx]));
+        azVal = (result[nextVZIdx].vz! - result[idx].vz!) / dtZ;
+      } else if (prevVZIdx >= 0) {
+        const dtZ = Math.max(1e-7, getStepEventTime(result[idx]) - getStepEventTime(result[prevVZIdx]));
+        azVal = (result[idx].vz! - result[prevVZIdx].vz!) / dtZ;
+      }
+    }
+    result[idx].az = azVal;
+    result[idx].a =
+      azVal !== null
+        ? Math.hypot(result[idx].ax!, result[idx].ay!, azVal)
+        : Math.hypot(result[idx].ax!, result[idx].ay!);
     result[idx].gForce = result[idx].a! / 9.80665;
   }
 
@@ -947,7 +1023,7 @@ export function extractRawAngleDeg(
   step: PointStep | null | undefined,
   channel: 'roll' | 'pitch' | 'yaw'
 ): number | null {
-  if (!step || step.rejected) return null;
+  if (!step || step.rejected || step.valid === false) return null;
   let val: number | null | undefined = null;
   if (channel === 'roll') {
     val = step.roll !== undefined && step.roll !== null ? step.roll : step.rollDeg;
@@ -963,15 +1039,60 @@ export function extractRawAngleDeg(
 }
 
 /**
+ * Returns the canonical chronological timestamp for a PointStep, prioritizing
+ * unified stereo `eventTimeSec` when present over legacy `time`.
+ */
+export function getStepEventTime(step: Pick<PointStep, 'time' | 'eventTimeSec'>): number {
+  return step.eventTimeSec !== undefined && Number.isFinite(step.eventTimeSec)
+    ? step.eventTimeSec
+    : step.time;
+}
+
+/**
+ * Returns a collision-free unique key for any PointStep (safe for multi-rate fused stereo
+ * steps that may share the same rounded integer `frame` index).
+ */
+export function getStepUniqueKey(step: PointStep, fallbackIdx?: number): string {
+  if (step.stepKey && step.stepKey.length > 0) return step.stepKey;
+  if (step.eventTimeSec !== undefined && Number.isFinite(step.eventTimeSec)) {
+    const c2 = step.sourceCam2Frame ?? step.cam2Frame ?? 'na';
+    return `tau:${step.eventTimeSec.toFixed(7)}:f${step.frame}:c2${c2}`;
+  }
+  return fallbackIdx !== undefined ? `f:${step.frame}:i${fallbackIdx}` : `f:${step.frame}`;
+}
+
+/**
+ * Chronological comparator that strictly orders event-time fused stereo steps by
+ * `eventTimeSec ?? time` (breaking ties by Cam 1 / Cam 2 source frame) and single-camera
+ * steps by frame index.
+ */
+export function compareStepsChronologically(a: PointStep, b: PointStep): number {
+  const hasEventTime =
+    (a.eventTimeSec !== undefined && Number.isFinite(a.eventTimeSec)) ||
+    (b.eventTimeSec !== undefined && Number.isFinite(b.eventTimeSec));
+  if (hasEventTime) {
+    const ta = getStepEventTime(a);
+    const tb = getStepEventTime(b);
+    if (Math.abs(ta - tb) > 1e-9) return ta - tb;
+    const c1Diff = (a.sourceCam1Frame ?? a.frame) - (b.sourceCam1Frame ?? b.frame);
+    if (c1Diff !== 0) return c1Diff;
+    const c2Diff =
+      (a.sourceCam2Frame ?? a.cam2Frame ?? 0) - (b.sourceCam2Frame ?? b.cam2Frame ?? 0);
+    if (c2Diff !== 0) return c2Diff;
+  }
+  return a.frame - b.frame;
+}
+
+/**
  * Unwraps a chronological sequence of rotational observations across ±180° branch cuts.
- * Returns a Map from frame number to continuous unwrapped angle in degrees.
+ * Returns a Map from unique stepKey to continuous unwrapped angle in degrees.
  */
 export function unwrapAngleSequenceDeg(
   steps: PointStep[],
   channel: 'roll' | 'pitch' | 'yaw'
-): Map<number, number> {
-  const unwrappedMap = new Map<number, number>();
-  const sorted = [...steps].sort((a, b) => a.frame - b.frame);
+): Map<string, number> {
+  const unwrappedMap = new Map<string, number>();
+  const sorted = [...steps].sort(compareStepsChronologically);
 
   let prevRaw: number | null = null;
   let accumulated = 0;
@@ -987,7 +1108,7 @@ export function unwrapAngleSequenceDeg(
       accumulated += delta;
     }
     prevRaw = raw;
-    unwrappedMap.set(step.frame, accumulated);
+    unwrappedMap.set(getStepUniqueKey(step), accumulated);
   }
 
   return unwrappedMap;
@@ -997,10 +1118,11 @@ export function unwrapAngleSequenceDeg(
  * Checks whether a PointStep has valid translational coordinates.
  */
 export function isStepValidObservation(step: PointStep | null | undefined): boolean {
-  if (!step || step.rejected) return false;
+  if (!step || step.rejected || step.valid === false) return false;
   if (step.x === null || step.x === undefined || !Number.isFinite(step.x)) return false;
   if (step.y === null || step.y === undefined || !Number.isFinite(step.y)) return false;
-  if (step.time === null || step.time === undefined || !Number.isFinite(step.time)) return false;
+  const t = getStepEventTime(step);
+  if (t === null || t === undefined || !Number.isFinite(t)) return false;
   return true;
 }
 
@@ -1013,7 +1135,7 @@ export function resolveReferenceStep(
 ): PointStep | null {
   const validSteps = [...steps]
     .filter((s) => isStepValidObservation(s))
-    .sort((a, b) => a.frame - b.frame);
+    .sort(compareStepsChronologically);
 
   if (validSteps.length === 0) return null;
 
@@ -1038,26 +1160,27 @@ export function resolveReferenceStep(
 
 /**
  * Precomputes cumulative 3D travelled path length L(t) for all valid observations,
- * anchored at L(t0) = 0.
+ * anchored at L(t0) = 0, keyed by unique stepKey.
  */
 export function computeCumulativePathLengthMap(
   steps: PointStep[],
   refFrame?: number | null
-): Map<number, number> {
-  const pathMap = new Map<number, number>();
+): Map<string, number> {
+  const pathMap = new Map<string, number>();
   const validSteps = [...steps]
     .filter((s) => isStepValidObservation(s))
-    .sort((a, b) => a.frame - b.frame);
+    .sort(compareStepsChronologically);
 
   if (validSteps.length === 0) return pathMap;
 
   const refStep = resolveReferenceStep(validSteps, refFrame);
   if (!refStep) return pathMap;
 
-  const refIdx = validSteps.findIndex((s) => s.frame === refStep.frame);
+  const refKey = getStepUniqueKey(refStep);
+  const refIdx = validSteps.findIndex((s) => getStepUniqueKey(s) === refKey);
   if (refIdx === -1) return pathMap;
 
-  pathMap.set(refStep.frame, 0);
+  pathMap.set(refKey, 0);
 
   // Forward accumulation from t0
   let forwardSum = 0;
@@ -1066,9 +1189,16 @@ export function computeCumulativePathLengthMap(
     const curr = validSteps[i];
     const dx = curr.x - prev.x;
     const dy = curr.y - prev.y;
-    const dz = (curr.z ?? 0) - (prev.z ?? 0);
+    const bothHaveZ =
+      !prev.isMonocularOnly &&
+      !curr.isMonocularOnly &&
+      prev.z !== undefined &&
+      curr.z !== undefined &&
+      Number.isFinite(prev.z) &&
+      Number.isFinite(curr.z);
+    const dz = bothHaveZ ? curr.z! - prev.z! : 0;
     forwardSum += Math.hypot(dx, dy, dz);
-    pathMap.set(curr.frame, forwardSum);
+    pathMap.set(getStepUniqueKey(curr), forwardSum);
   }
 
   // Backward accumulation prior to t0 (non-negative distance from t0)
@@ -1078,9 +1208,16 @@ export function computeCumulativePathLengthMap(
     const curr = validSteps[i];
     const dx = next.x - curr.x;
     const dy = next.y - curr.y;
-    const dz = (next.z ?? 0) - (curr.z ?? 0);
+    const bothHaveZ =
+      !next.isMonocularOnly &&
+      !curr.isMonocularOnly &&
+      next.z !== undefined &&
+      curr.z !== undefined &&
+      Number.isFinite(next.z) &&
+      Number.isFinite(curr.z);
+    const dz = bothHaveZ ? next.z! - curr.z! : 0;
     backwardSum += Math.hypot(dx, dy, dz);
-    pathMap.set(curr.frame, backwardSum);
+    pathMap.set(getStepUniqueKey(curr), backwardSum);
   }
 
   return pathMap;
@@ -1115,7 +1252,7 @@ export function evaluateSixChannelStepValue(
   transformMode: GraphTransformMode = 'signed',
   options: EvaluateChannelOptions = {}
 ): number | null {
-  if (!step || step.rejected) return null;
+  if (!step || step.rejected || step.valid === false) return null;
 
   const {
     referenceFrameT0 = null,
@@ -1136,13 +1273,14 @@ export function evaluateSixChannelStepValue(
   const shouldRectify =
     transformMode === 'abs' || isChannelRectifiedPositive(variable, channelSignConfig);
 
-  // Time channel
+  // Time channel (always prefer unified eventTimeSec when present)
   if (variable === 't') {
-    if (step.time === null || step.time === undefined || !Number.isFinite(step.time)) {
+    const stepTime = getStepEventTime(step);
+    if (stepTime === null || stepTime === undefined || !Number.isFinite(stepTime)) {
       return null;
     }
-    const t0 = useRelativeTime && refStep ? refStep.time : 0;
-    const dt = (step.time - t0) * (extraInvert ? -1 : 1);
+    const t0 = useRelativeTime && refStep ? getStepEventTime(refStep) : 0;
+    const dt = (stepTime - t0) * (extraInvert ? -1 : 1);
     const normDt = Object.is(dt, -0) ? 0 : dt;
     return transformMode === 'abs' ? Math.abs(normDt) : normDt;
   }
@@ -1179,11 +1317,12 @@ export function evaluateSixChannelStepValue(
     const rawDeg = extractRawAngleDeg(step, ch);
     if (rawDeg === null) return null;
 
+    const stepKey = getStepUniqueKey(step);
     let angleDeg: number;
     if (!relativeToOrigin || !refStep) {
       if (angleWrapMode === 'unwrapped') {
         const unwrappedMap = unwrapAngleSequenceDeg(allSteps, ch);
-        angleDeg = unwrappedMap.get(step.frame) ?? rawDeg;
+        angleDeg = unwrappedMap.get(stepKey) ?? rawDeg;
       } else {
         angleDeg = rawDeg;
       }
@@ -1191,8 +1330,8 @@ export function evaluateSixChannelStepValue(
       const refRawDeg = extractRawAngleDeg(refStep, ch) ?? 0;
       if (angleWrapMode === 'unwrapped') {
         const unwrappedMap = unwrapAngleSequenceDeg(allSteps, ch);
-        const curUnwrapped = unwrappedMap.get(step.frame);
-        const refUnwrapped = unwrappedMap.get(refStep.frame);
+        const curUnwrapped = unwrappedMap.get(stepKey);
+        const refUnwrapped = unwrappedMap.get(getStepUniqueKey(refStep));
         if (curUnwrapped !== undefined && refUnwrapped !== undefined) {
           angleDeg = curUnwrapped - refUnwrapped;
         } else {
@@ -1228,7 +1367,7 @@ export function evaluateSixChannelStepValue(
       return null;
     }
     const pathMap = computeCumulativePathLengthMap(allSteps, referenceFrameT0);
-    const val = pathMap.get(step.frame);
+    const val = pathMap.get(getStepUniqueKey(step));
     return val !== undefined ? val : null;
   }
 
@@ -1258,7 +1397,9 @@ export function evaluateSixChannelStepValue(
       raw = dy * polaritySign;
       break;
     case 'z':
-      if (step.z === undefined || step.z === null) {
+      if (step.isMonocularOnly && (step.z === undefined || step.z === null || step.monocularCamera === 'cam1')) {
+        raw = null;
+      } else if (step.z === undefined || step.z === null || !Number.isFinite(step.z)) {
         raw = relativeToOrigin ? 0 : null;
       } else {
         raw = dz * polaritySign;
@@ -1271,37 +1412,56 @@ export function evaluateSixChannelStepValue(
       raw = Math.abs(step.y - (refStep?.y ?? 0)) * (extraInvert ? -1 : 1);
       break;
     case 'distZ':
-      raw = Math.abs((step.z ?? 0) - (refStep?.z ?? 0)) * (extraInvert ? -1 : 1);
+      raw =
+        step.isMonocularOnly && (step.z === undefined || step.z === null || step.monocularCamera === 'cam1')
+          ? null
+          : Math.abs((step.z ?? 0) - (refStep?.z ?? 0)) * (extraInvert ? -1 : 1);
       break;
     case 'slantRange':
-      raw = Math.hypot(dx, dy, dz) * (extraInvert ? -1 : 1);
+      raw =
+        Math.hypot(
+          dx,
+          dy,
+          step.isMonocularOnly && (step.z === undefined || step.z === null) ? 0 : dz
+        ) * (extraInvert ? -1 : 1);
       break;
     case 'vx':
-      raw = step.vx != null ? step.vx * polaritySign : null;
+      raw = step.vx != null && Number.isFinite(step.vx) ? step.vx * polaritySign : null;
       break;
     case 'vy':
-      raw = step.vy != null ? step.vy * polaritySign : null;
+      raw = step.vy != null && Number.isFinite(step.vy) ? step.vy * polaritySign : null;
       break;
     case 'vz':
-      raw = step.vz != null ? step.vz * polaritySign : null;
+      raw =
+        step.isMonocularOnly
+          ? null
+          : step.vz != null && Number.isFinite(step.vz)
+          ? step.vz * polaritySign
+          : null;
       break;
     case 'v':
       raw =
         (step.v ??
           (step.vx != null && step.vy != null
-            ? Math.hypot(step.vx, step.vy, step.vz ?? 0)
+            ? Math.hypot(step.vx, step.vy, step.isMonocularOnly ? 0 : step.vz ?? 0)
             : null)) !== null
-          ? (step.v ?? Math.hypot(step.vx!, step.vy!, step.vz ?? 0)) * (extraInvert ? -1 : 1)
+          ? (step.v ?? Math.hypot(step.vx!, step.vy!, step.isMonocularOnly ? 0 : step.vz ?? 0)) *
+            (extraInvert ? -1 : 1)
           : null;
       break;
     case 'ax':
-      raw = step.ax != null ? step.ax * polaritySign : null;
+      raw = step.ax != null && Number.isFinite(step.ax) ? step.ax * polaritySign : null;
       break;
     case 'ay':
-      raw = step.ay != null ? step.ay * polaritySign : null;
+      raw = step.ay != null && Number.isFinite(step.ay) ? step.ay * polaritySign : null;
       break;
     case 'az':
-      raw = step.az != null ? step.az * polaritySign : null;
+      raw =
+        step.isMonocularOnly
+          ? null
+          : step.az != null && Number.isFinite(step.az)
+          ? step.az * polaritySign
+          : null;
       break;
     case 'a':
       raw =
@@ -1365,7 +1525,13 @@ export function evaluateSixChannelStepValue(
 }
 
 export interface DerivedGraphPoint {
+  stepKey: string;
   frame: number;
+  eventTimeSec?: number;
+  sourceCam1Frame?: number;
+  sourceCam2Frame?: number;
+  isMonocularOnly?: boolean;
+  monocularCamera?: 'cam1' | 'cam2';
   rawTime: number | null;
   relTime: number | null;
   plotTime: number | null;
@@ -1537,8 +1703,11 @@ export function deriveSixChannelSeries(
     config.referenceFrameMode ?? 'M_wrt_L',
     config.activeVirtualPointId
   );
-  const sorted = [...conditioned].sort((a, b) => a.frame - b.frame);
+  const sorted = [...conditioned].sort(compareStepsChronologically);
   const refStep = resolveReferenceStep(sorted, config.referenceFrameT0);
+  const hasEventTimeFusion = sorted.some(
+    (s) => s.eventTimeSec !== undefined || s.sourceCam2Frame !== undefined
+  );
 
   const evalOpts: EvaluateChannelOptions = {
     referenceFrameT0: config.referenceFrameT0 ?? null,
@@ -1551,34 +1720,45 @@ export function deriveSixChannelSeries(
     channelSignConfig: config.channelSignConfig,
   };
 
-  // Determine typical frame step size to detect missing frame gaps
+  // Determine typical frame step size to detect missing frame gaps (uniform single-camera series only)
   const frameDiffs: number[] = [];
-  for (let i = 1; i < sorted.length; i++) {
-    const diff = sorted[i].frame - sorted[i - 1].frame;
-    if (diff > 0) frameDiffs.push(diff);
+  if (!hasEventTimeFusion) {
+    for (let i = 1; i < sorted.length; i++) {
+      const diff = sorted[i].frame - sorted[i - 1].frame;
+      if (diff > 0) frameDiffs.push(diff);
+    }
   }
   const nominalStep = frameDiffs.length > 0 ? Math.min(...frameDiffs) : 1;
 
   const resultPoints: DerivedGraphPoint[] = [];
+  const refTimeSec = refStep ? getStepEventTime(refStep) : 0;
+  const refStepIdx = refStep ? sorted.indexOf(refStep) : -1;
+  const refStepKey = refStep
+    ? getStepUniqueKey(refStep, refStepIdx >= 0 ? refStepIdx : undefined)
+    : null;
 
   for (let i = 0; i < sorted.length; i++) {
     const step = sorted[i];
 
-    // If there is a frame gap > nominalStep and we are plotting against time, insert an explicit gap marker
+    // If there is a frame gap > nominalStep on a uniform single-camera series, insert an explicit gap marker.
+    // Never inject bogus integer-frame null gaps into multi-rate event-time fused stereo series.
     if (
       includeMissingFrameGaps &&
+      !hasEventTimeFusion &&
       i > 0 &&
       sorted[i].frame - sorted[i - 1].frame > nominalStep * 1.5
     ) {
       const gapFrame = sorted[i - 1].frame + nominalStep;
+      const prevT = getStepEventTime(sorted[i - 1]);
+      const currT = getStepEventTime(sorted[i]);
       const estDt =
-        (sorted[i].time - sorted[i - 1].time) /
-        Math.max(1, sorted[i].frame - sorted[i - 1].frame);
-      const gapRawTime = sorted[i - 1].time + estDt * nominalStep;
-      const gapRelTime = refStep ? gapRawTime - refStep.time : gapRawTime;
+        (currT - prevT) / Math.max(1, sorted[i].frame - sorted[i - 1].frame);
+      const gapRawTime = prevT + estDt * nominalStep;
+      const gapRelTime = refStep ? gapRawTime - refTimeSec : gapRawTime;
       const gapPlotTime = (config.useRelativeTime ?? true) ? gapRelTime : gapRawTime;
 
       resultPoints.push({
+        stepKey: `gap-${gapFrame}-${i}`,
         frame: gapFrame,
         rawTime: Number(gapRawTime.toFixed(5)),
         relTime: Number(gapRelTime.toFixed(5)),
@@ -1636,20 +1816,22 @@ export function deriveSixChannelSeries(
     }
 
     const isRejected = Boolean(step.rejected);
+    const isOccluded = step.valid === false;
     const isInterp = Boolean(
       step.isInterpolated || step.isInterpolatedCam1 || step.isInterpolatedCam2
     );
     const obsStatus: DerivedGraphPoint['observationStatus'] = isRejected
       ? 'rejected'
-      : !isStepValidObservation(step)
+      : isOccluded || !isStepValidObservation(step)
       ? 'missing'
       : isInterp
       ? 'interpolated'
       : 'observed';
 
-    const rawTime = step.time != null && Number.isFinite(step.time) ? step.time : null;
+    const stepEventT = getStepEventTime(step);
+    const rawTime = stepEventT != null && Number.isFinite(stepEventT) ? stepEventT : null;
     const relTime =
-      rawTime !== null && refStep ? rawTime - refStep.time : rawTime;
+      rawTime !== null && refStep ? rawTime - refTimeSec : rawTime;
     const plotTime = (config.useRelativeTime ?? true) ? relTime : rawTime;
 
     const dx = evaluateSixChannelStepValue(step, sorted, 'x', 'signed', evalOpts);
@@ -1745,13 +1927,22 @@ export function deriveSixChannelSeries(
     const roundOrNull = (v: number | null, digits = 5): number | null =>
       v !== null && Number.isFinite(v) ? Number(v.toFixed(digits)) : null;
 
+    const stepUniqueKey = getStepUniqueKey(step, i);
     resultPoints.push({
+      stepKey: stepUniqueKey,
       frame: step.frame,
+      eventTimeSec: step.eventTimeSec,
+      sourceCam1Frame: step.sourceCam1Frame,
+      sourceCam2Frame: step.sourceCam2Frame ?? step.cam2Frame,
+      isMonocularOnly: step.isMonocularOnly,
+      monocularCamera: step.monocularCamera,
       rawTime: roundOrNull(rawTime, 5),
       relTime: roundOrNull(relTime, 5),
       plotTime: roundOrNull(plotTime, 5),
       observationStatus: obsStatus,
-      isReferenceT0: Boolean(refStep && step.frame === refStep.frame),
+      isReferenceT0: Boolean(
+        refStep && (step === refStep || (refStepKey && stepUniqueKey === refStepKey))
+      ),
       xVal: roundOrNull(xVal, 5),
       ySigned: roundOrNull(ySigned, 5),
       yAbs: roundOrNull(yAbs, 5),
@@ -1815,6 +2006,7 @@ export function deriveSixChannelSeries(
   const panel1ErrorReport = computeSeriesErrorAnalysis({
     steps: sorted,
     frames: resultPoints.map((p) => p.frame),
+    stepKeys: resultPoints.map((p) => p.stepKey),
     yValues: signedBaselineY,
     xValues: resultPoints.map((p) => p.xVal),
     varY: baseEvalVarY,
@@ -1836,6 +2028,7 @@ export function deriveSixChannelSeries(
   const panel2ErrorReport = computeSeriesErrorAnalysis({
     steps: sorted,
     frames: resultPoints.map((p) => p.frame),
+    stepKeys: resultPoints.map((p) => p.stepKey),
     yValues: panel2SeriesVals,
     xValues: resultPoints.map((p) => p.xVal),
     varY: baseEvalVarY,

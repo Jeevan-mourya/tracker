@@ -789,6 +789,11 @@ export function calibrateDLTProjective(
 
   for (const pt of trainPoints) {
     const proj = project3DToDLT(pt.x, pt.y, pt.z, dlt);
+    if (!proj) {
+      throw new Error(
+        `Degenerate DLT calibration: training control point (${pt.x}, ${pt.y}, ${pt.z}) lies on the camera principal plane (projective denominator ≈ 0).`
+      );
+    }
     let uEst = proj.u;
     let vEst = proj.v;
 
@@ -825,6 +830,11 @@ export function calibrateDLTProjective(
 
     for (const pt of valPoints) {
       const proj = project3DToDLT(pt.x, pt.y, pt.z, dlt);
+      if (!proj) {
+        throw new Error(
+          `Degenerate DLT calibration: validation control point (${pt.x}, ${pt.y}, ${pt.z}) lies on the camera principal plane (projective denominator ≈ 0).`
+        );
+      }
       let uEst = proj.u;
       let vEst = proj.v;
 

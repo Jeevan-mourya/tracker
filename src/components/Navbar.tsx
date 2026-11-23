@@ -83,6 +83,7 @@ interface NavbarProps {
   onOpenCalibrationModal?: () => void;
   onOpenTriangulationModal?: () => void;
   onOpenMonocular6DoFModal?: () => void;
+  onOpenAutoTracker?: () => void;
   graphConfig?: GraphConfig;
   onUpdateGraphConfig?: (updates: Partial<GraphConfig>) => void;
   layout?: ViewLayout;
@@ -141,6 +142,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenCalibrationModal,
   onOpenTriangulationModal,
   onOpenMonocular6DoFModal,
+  onOpenAutoTracker,
   graphConfig,
   onUpdateGraphConfig,
   layout = 'split',
@@ -477,12 +479,13 @@ export const Navbar: React.FC<NavbarProps> = ({
             </button>
 
             <button
+              id="menu-btn-auto-tracker"
               type="button"
-              onClick={() => closeAndRun(onOpenMonocular6DoFModal)}
+              onClick={() => closeAndRun(onOpenAutoTracker)}
               className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white flex items-center justify-between transition-colors"
             >
               <span className="flex items-center gap-2">
-                <Compass className="w-3.5 h-3.5" />
+                <Crosshair className="w-3.5 h-3.5 text-[#60A5FA]" />
                 <span>Auto-Tracker (ZNCC Sub-Pixel Template)...</span>
               </span>
             </button>

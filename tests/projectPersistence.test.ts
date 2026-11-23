@@ -657,6 +657,7 @@ describe('Bulletproof Session Persistence & Universal .TRK / .ZIP Project Serial
       fpsCam2: 250,
       toleranceSec: 0.003,
       playbackMaster: 'cam1',
+      syncMode: 'exact-fps',
     });
     expect(restored.tracks[0].steps[1].cam1Time).toBeCloseTo(0.004, 6);
     expect(restored.tracks[0].steps[1].cam2Time).toBeCloseTo(0.004, 6);

@@ -11,10 +11,11 @@
  *   t_overlap_end   = min(t_end_1,   t_end_2)
  */
 
-import { ClipSettings, StereoSyncConfig, StereoSyncStatus, TriangulationConfig } from '../types';
+import { ClipSettings, StereoSyncConfig, StereoSyncMode, StereoSyncStatus, TriangulationConfig } from '../types';
 
 export const DEFAULT_SYNC_TOLERANCE_SEC = 0.005; // 5 milliseconds default tolerance
-export const DEFAULT_SEEK_WATCHDOG_MS = 500;
+export const DEFAULT_SEEK_WATCHDOG_MS = 450;
+export const DEFAULT_BARRIER_WATCHDOG_MS = 500;
 
 /**
  * One-way read migration from legacy mismatched syncConfig keys
@@ -64,6 +65,25 @@ export function normalizeStereoSyncConfig(
       ? raw.playbackMaster
       : 'both';
 
+  const subFrameResidualSec =
+    raw?.subFrameResidualSec !== undefined && Number.isFinite(Number(raw.subFrameResidualSec))
+      ? Number(raw.subFrameResidualSec)
+      : undefined;
+  const irigOriginIso =
+    typeof raw?.irigOriginIso === 'string' && raw.irigOriginIso.trim().length > 0
+      ? raw.irigOriginIso.trim()
+      : undefined;
+  const irigOriginEpochSec =
+    raw?.irigOriginEpochSec !== undefined && Number.isFinite(Number(raw.irigOriginEpochSec))
+      ? Number(raw.irigOriginEpochSec)
+      : undefined;
+  const irigSyncActive = Boolean(raw?.irigSyncActive);
+  const syncMode: StereoSyncMode =
+    raw?.syncMode === 'span-lock' || raw?.syncMode === 'exact-fps'
+      ? raw.syncMode
+      : 'exact-fps';
+  const useLocalCadenceRecovery = Boolean(raw?.useLocalCadenceRecovery);
+
   return {
     anchorFrameCam1: anchor1,
     anchorFrameCam2: anchor2,
@@ -71,20 +91,25 @@ export function normalizeStereoSyncConfig(
     fpsCam2: f2,
     toleranceSec,
     playbackMaster,
+    syncMode,
+    ...(useLocalCadenceRecovery ? { useLocalCadenceRecovery: true } : {}),
+    ...(subFrameResidualSec !== undefined ? { subFrameResidualSec } : {}),
+    ...(irigOriginIso ? { irigOriginIso } : {}),
+    ...(irigOriginEpochSec !== undefined ? { irigOriginEpochSec } : {}),
+    ...(irigSyncActive ? { irigSyncActive: true } : {}),
   };
 }
 
 /**
  * Resolves a complete, strictly typed `ClipSettings` object for Camera 2 from
- * `TriangulationConfig.clipCam2` with clean fallbacks when Camera 2 has not yet been trimmed.
+ * `TriangulationConfig.clipCam2` without ever cloning Camera 1's fps, totalFrames, or trim bounds.
  */
 export function resolveEffectiveClipCam2(
-  triangulation: TriangulationConfig | undefined,
-  clipCam1: ClipSettings
+  triangulation: Pick<TriangulationConfig, 'clipCam2' | 'fpsCam2'> | undefined,
+  _clipCam1?: ClipSettings
 ): ClipSettings {
-  const fps1 = Math.max(0.001, triangulation?.fpsCam1 || clipCam1.fps || 30);
   const existing = triangulation?.clipCam2;
-  const fps2 = Math.max(0.001, existing?.fps || triangulation?.fpsCam2 || fps1);
+  const fps2 = Math.max(0.001, existing?.fps || triangulation?.fpsCam2 || 30);
   const startFrame = Math.max(0, existing?.startFrame ?? 0);
 
   let totalFrames: number;
@@ -93,8 +118,7 @@ export function resolveEffectiveClipCam2(
   } else if (existing?.endFrame !== undefined && existing.endFrame >= 0) {
     totalFrames = Math.max(1, Math.round(existing.endFrame) + 1);
   } else {
-    const scaled = Math.round(Math.max(1, clipCam1.totalFrames) * (fps2 / fps1));
-    totalFrames = Math.max(1, scaled);
+    totalFrames = 10000;
   }
 
   const endFrame =
@@ -118,6 +142,34 @@ export function resolveEffectiveClipCam2(
     cameraModel: existing?.cameraModel,
     timeUnit: existing?.timeUnit,
     shutterSpeed: existing?.shutterSpeed,
+    ...(existing?.userTrimmed !== undefined ? { userTrimmed: existing.userTrimmed } : {}),
+    ...(existing?.initialized !== undefined ? { initialized: existing.initialized } : {}),
+    ...(existing?.frameTimestampsSec ? { frameTimestampsSec: existing.frameTimestampsSec } : {}),
+    ...(existing?.ptsSource ? { ptsSource: existing.ptsSource } : {}),
+  };
+}
+
+/**
+ * Creates a strictly independent default `ClipSettings` instance for Camera 2
+ * so Camera 2 never silently aliases or clones Camera 1's frame bounds.
+ */
+export function createIndependentDefaultClip(
+  fps = 30,
+  totalFrames = 100
+): ClipSettings {
+  const safeFps = Math.max(0.001, Number.isFinite(fps) ? fps : 30);
+  const safeTotal = Math.max(1, Math.round(Number.isFinite(totalFrames) ? totalFrames : 100));
+  const dt = 1 / safeFps;
+  return {
+    startFrame: 0,
+    endFrame: Math.max(0, safeTotal - 1),
+    stepSize: 1,
+    fps: safeFps,
+    startTime: 0,
+    frameDt: dt,
+    dt,
+    totalFrames: safeTotal,
+    playbackFps: safeFps > 240 ? 30 : safeFps,
   };
 }
 
@@ -402,9 +454,10 @@ export function evaluateStereoSync(
   const timeCam1 = frameCam1 / f1;
   const timeCam2 = frameCam2 / f2;
 
-  // Elapsed time relative to respective anchors
+  // Elapsed time relative to respective anchors (honoring signed subFrameResidualSec = t_cam2(m) - t_cam1(n))
+  const residualOffset = Number.isFinite(config.subFrameResidualSec) ? Number(config.subFrameResidualSec) : 0;
   const elapsed1 = (frameCam1 - n) / f1;
-  const elapsed2 = (frameCam2 - m) / f2;
+  const elapsed2 = (frameCam2 - m) / f2 + residualOffset;
 
   const deltaTimeSyncSec = Math.abs(elapsed2 - elapsed1);
   const deltaTimeSyncMs = deltaTimeSyncSec * 1000;
@@ -436,6 +489,171 @@ export function evaluateStereoSync(
   };
 }
 
+export interface IrigAutoSyncResult {
+  valid: boolean;
+  reason?: string;
+  anchorFrameCam1: number;
+  anchorFrameCam2: number;
+  fpsCam1: number;
+  fpsCam2: number;
+  /** Signed sub-frame residual (t_cam2(m) - t_cam1(n)) in seconds; applied to timeOffsetCam2Sec */
+  residualSec: number;
+  /** Absolute alignment residual |t_cam2(m) - t_cam1(n)| in seconds */
+  absResidualSec: number;
+  /** Overlapping physical duration in seconds */
+  overlapDurationSec: number;
+  /** IRIG-B epoch timestamp (seconds) at t = 0 (first overlapping timestamp, Cam 1 anchor) */
+  irigOriginEpochSec: number;
+  /** Formatted range-standard WinAnsi-safe ASCII timecode (DDD:HH:MM:SS.mmmmmm) */
+  irigOriginIso: string;
+}
+
+/**
+ * Formats an IRIG-B epoch timestamp (seconds since Unix epoch) into range-standard
+ * WinAnsi-safe ASCII `DDD:HH:MM:SS.mmmmmm`.
+ */
+export function formatIrigEpochTimecode(epochSec: number): string {
+  if (!Number.isFinite(epochSec)) return '001:00:00:00.000000';
+  const wholeSec = Math.floor(epochSec);
+  const fracSec = Math.max(0, epochSec - wholeSec);
+  const micros = Math.min(999999, Math.round(fracSec * 1_000_000));
+  const dt = new Date(wholeSec * 1000);
+  const yearStartUtc = Date.UTC(dt.getUTCFullYear(), 0, 1);
+  const dayOfYear = Math.max(
+    1,
+    Math.min(
+      366,
+      Math.floor(
+        (Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate()) - yearStartUtc) / 86400000
+      ) + 1
+    )
+  );
+  const ddd = dayOfYear.toString().padStart(3, '0');
+  const hh = dt.getUTCHours().toString().padStart(2, '0');
+  const mm = dt.getUTCMinutes().toString().padStart(2, '0');
+  const ss = dt.getUTCSeconds().toString().padStart(2, '0');
+  const us = micros.toString().padStart(6, '0');
+  return `${ddd}:${hh}:${mm}:${ss}.${us}`;
+}
+
+/**
+ * Computes exact sub-millisecond IRIG-B 3D Stereo synchronization between Cam 1 and Cam 2.
+ *
+ * Confirmed design decision: anchors `t = 0` on the **first overlapping IRIG-B timestamp**
+ * (`t_overlap = max(t_start_1, t_start_2)`), finding integer `(anchorFrameCam1, anchorFrameCam2)`
+ * minimizing `|t_1(n) - t_2(m)|`, and returns the exact signed sub-frame residual
+ * `residualSec = t_2(m) - t_1(n)` for cubic-spline triangulation (`timeOffsetCam2Sec`).
+ */
+export function computeIrigStereoAutoSync(
+  irigCam1: { frameEpochSec: Float64Array | number[]; fps?: number } | undefined | null,
+  irigCam2: { frameEpochSec: Float64Array | number[]; fps?: number } | undefined | null,
+  fallbackFpsCam1 = 30,
+  fallbackFpsCam2 = 30
+): IrigAutoSyncResult {
+  const f1 = Math.max(0.001, irigCam1?.fps || fallbackFpsCam1 || 30);
+  const f2 = Math.max(0.001, irigCam2?.fps || fallbackFpsCam2 || 30);
+
+  if (!irigCam1 || !irigCam2 || irigCam1.frameEpochSec.length === 0 || irigCam2.frameEpochSec.length === 0) {
+    return {
+      valid: false,
+      reason: 'Both Camera 1 and Camera 2 must have valid IRIG-B timestamp tables (.cine TIME64 or .cih/.cihx IRIG).',
+      anchorFrameCam1: 0,
+      anchorFrameCam2: 0,
+      fpsCam1: f1,
+      fpsCam2: f2,
+      residualSec: 0,
+      absResidualSec: 0,
+      overlapDurationSec: 0,
+      irigOriginEpochSec: 0,
+      irigOriginIso: '001:00:00:00.000000',
+    };
+  }
+
+  const t1 = irigCam1.frameEpochSec;
+  const t2 = irigCam2.frameEpochSec;
+  const n1 = t1.length;
+  const n2 = t2.length;
+
+  const tStart1 = t1[0];
+  const tEnd1 = t1[n1 - 1];
+  const tStart2 = t2[0];
+  const tEnd2 = t2[n2 - 1];
+
+  const halfFrameTol = 0.5 / Math.min(f1, f2);
+  const tOverlapStart = Math.max(tStart1, tStart2);
+  const tOverlapEnd = Math.min(tEnd1, tEnd2);
+
+  if (tOverlapStart > tOverlapEnd + halfFrameTol) {
+    const gapSec = tOverlapStart - tOverlapEnd;
+    return {
+      valid: false,
+      reason: `Disjoint IRIG-B capture windows (no temporal overlap; gap = ${gapSec.toFixed(6)} s). Cam 1 ends at ${formatIrigEpochTimecode(tEnd1)}, Cam 2 starts at ${formatIrigEpochTimecode(tStart2)}.`,
+      anchorFrameCam1: 0,
+      anchorFrameCam2: 0,
+      fpsCam1: f1,
+      fpsCam2: f2,
+      residualSec: 0,
+      absResidualSec: gapSec,
+      overlapDurationSec: 0,
+      irigOriginEpochSec: tOverlapStart,
+      irigOriginIso: formatIrigEpochTimecode(tOverlapStart),
+    };
+  }
+
+  // Binary search for first frame index at or near target epoch
+  const findNearestIndex = (arr: Float64Array | number[], target: number): number => {
+    let lo = 0;
+    let hi = arr.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (arr[mid] < target) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0 && Math.abs(arr[lo - 1] - target) < Math.abs(arr[lo] - target)) {
+      return lo - 1;
+    }
+    return lo;
+  };
+
+  // Start at first overlapping IRIG-B timestamp and refine locally (+/- 2 frames) to minimize |t1(n) - t2(m)|
+  const baseIdx1 = findNearestIndex(t1, tOverlapStart);
+  const baseIdx2 = findNearestIndex(t2, tOverlapStart);
+
+  let bestN = baseIdx1;
+  let bestM = baseIdx2;
+  let bestAbsErr = Math.abs(t2[bestM] - t1[bestN]);
+
+  const cand1Start = Math.max(0, baseIdx1 - 1);
+  const cand1End = Math.min(n1 - 1, baseIdx1 + 2);
+  for (let i = cand1Start; i <= cand1End; i++) {
+    if (t1[i] < tOverlapStart - halfFrameTol) continue;
+    const jNear = findNearestIndex(t2, t1[i]);
+    const err = Math.abs(t2[jNear] - t1[i]);
+    if (err < bestAbsErr - 1e-12) {
+      bestAbsErr = err;
+      bestN = i;
+      bestM = jNear;
+    }
+  }
+
+  const residualSec = t2[bestM] - t1[bestN];
+  const irigOriginEpochSec = t1[bestN];
+  const overlapDurationSec = Math.max(0, tOverlapEnd - tOverlapStart);
+
+  return {
+    valid: true,
+    anchorFrameCam1: bestN,
+    anchorFrameCam2: bestM,
+    fpsCam1: f1,
+    fpsCam2: f2,
+    residualSec,
+    absResidualSec: Math.abs(residualSec),
+    overlapDurationSec,
+    irigOriginEpochSec,
+    irigOriginIso: formatIrigEpochTimecode(irigOriginEpochSec),
+  };
+}
+
 /**
  * Minimal video-element contract required by `SeekController` (enables deterministic
  * Vitest unit testing alongside real `HTMLVideoElement` instances).
@@ -444,8 +662,11 @@ export interface SeekableVideoLike {
   currentTime: number;
   readonly readyState: number;
   readonly duration: number;
+  readonly seeking?: boolean;
   addEventListener(type: string, listener: () => void, options?: AddEventListenerOptions | boolean): void;
   removeEventListener(type: string, listener: () => void): void;
+  requestVideoFrameCallback?: (cb: (now: number, metadata?: { mediaTime?: number }) => void) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
 }
 
 export type SeekOutcome = 'seeked' | 'skipped' | 'coalesced' | 'watchdog' | 'cancelled' | 'error';
@@ -502,9 +723,6 @@ export class SeekController {
     if (this.disposed || !this.video) {
       return Promise.resolve('cancelled');
     }
-    if (this.video.readyState < 1) {
-      return Promise.resolve('skipped');
-    }
 
     const clampedTarget = this.clampTime(targetTimeSec);
 
@@ -521,6 +739,12 @@ export class SeekController {
       });
     }
 
+    // Require readyState >= 2 (HAVE_CURRENT_DATA): await loadeddata/canplay bounded by watchdog
+    // instead of returning 'skipped' in 0 ms and allowing the barrier to race ahead on a blank frame.
+    if (this.video.readyState < 2) {
+      return this.awaitCurrentDataAndSeek(targetTimeSec);
+    }
+
     // Skip redundant seeks when already within tolerance (except at exact 0 where initial decode may be needed)
     if (
       Math.abs(this.video.currentTime - clampedTarget) <= this.epsilonSec &&
@@ -530,6 +754,112 @@ export class SeekController {
     }
 
     return this.dispatchSeek(clampedTarget);
+  }
+
+  private awaitCurrentDataAndSeek(rawTargetSec: number): Promise<SeekOutcome> {
+    const video = this.video;
+    if (!video || this.disposed) {
+      return Promise.resolve('cancelled');
+    }
+
+    this.inFlight = true;
+
+    return new Promise<SeekOutcome>((resolve) => {
+      let settled = false;
+
+      const clearWait = () => {
+        if (this.activeTimer !== null) {
+          clearTimeout(this.activeTimer);
+          this.activeTimer = null;
+        }
+        if (this.activeCleanup) {
+          const fn = this.activeCleanup;
+          this.activeCleanup = null;
+          fn();
+        }
+        this.activeResolve = null;
+      };
+
+      const finish = (outcome: SeekOutcome) => {
+        if (settled) return;
+        settled = true;
+        clearWait();
+        this.inFlight = false;
+        resolve(outcome);
+        this.drainPendingSeek();
+      };
+
+      const onReady = () => {
+        if (settled) return;
+        if (video.readyState < 2) return;
+        settled = true;
+        clearWait();
+        this.inFlight = false;
+
+        if (this.disposed || this.video !== video) {
+          resolve('cancelled');
+          return;
+        }
+
+        const latestTarget =
+          this.pendingTargetSec !== null ? this.pendingTargetSec : this.clampTime(rawTargetSec);
+        if (this.pendingTargetSec !== null) {
+          const pendingRes = this.pendingResolve;
+          this.pendingTargetSec = null;
+          this.pendingResolve = null;
+          this.dispatchSeek(latestTarget).then((out) => {
+            resolve('coalesced');
+            pendingRes?.(out);
+          });
+          return;
+        }
+
+        if (
+          Math.abs(video.currentTime - latestTarget) <= this.epsilonSec &&
+          !(video.currentTime === 0 && latestTarget > 0)
+        ) {
+          resolve('skipped');
+          this.drainPendingSeek();
+          return;
+        }
+
+        this.dispatchSeek(latestTarget).then(resolve);
+      };
+
+      const onError = () => finish('error');
+
+      this.activeCleanup = () => {
+        try {
+          video.removeEventListener('loadeddata', onReady);
+          video.removeEventListener('canplay', onReady);
+          video.removeEventListener('error', onError);
+        } catch {
+          // ignore
+        }
+      };
+      this.activeResolve = finish;
+
+      video.addEventListener('loadeddata', onReady);
+      video.addEventListener('canplay', onReady);
+      video.addEventListener('error', onError, { once: true });
+
+      this.activeTimer = setTimeout(() => {
+        finish('watchdog');
+      }, this.watchdogMs);
+    });
+  }
+
+  private drainPendingSeek(): void {
+    if (!this.disposed && this.pendingTargetSec !== null) {
+      const nextTarget = this.pendingTargetSec;
+      const nextResolve = this.pendingResolve;
+      this.pendingTargetSec = null;
+      this.pendingResolve = null;
+
+      this.seek(nextTarget).then((nextOutcome) => {
+        nextResolve?.(nextOutcome);
+      });
+    }
   }
 
   private clampTime(rawSec: number): number {
@@ -551,6 +881,7 @@ export class SeekController {
 
     return new Promise<SeekOutcome>((resolve) => {
       let settled = false;
+      let rvfcHandle: number | null = null;
 
       const finish = (outcome: SeekOutcome) => {
         if (settled) return;
@@ -570,16 +901,7 @@ export class SeekController {
         resolve(outcome);
 
         // Immediately drain the latest coalesced request if one arrived while in flight
-        if (!this.disposed && this.pendingTargetSec !== null) {
-          const nextTarget = this.pendingTargetSec;
-          const nextResolve = this.pendingResolve;
-          this.pendingTargetSec = null;
-          this.pendingResolve = null;
-
-          this.seek(nextTarget).then((nextOutcome) => {
-            nextResolve?.(nextOutcome);
-          });
-        }
+        this.drainPendingSeek();
       };
 
       const onSeeked = () => finish('seeked');
@@ -589,9 +911,13 @@ export class SeekController {
         try {
           video.removeEventListener('seeked', onSeeked);
           video.removeEventListener('error', onError);
+          if (rvfcHandle !== null && typeof video.cancelVideoFrameCallback === 'function') {
+            video.cancelVideoFrameCallback(rvfcHandle);
+          }
         } catch {
           // ignore
         }
+        rvfcHandle = null;
       };
       this.activeResolve = finish;
 
@@ -602,10 +928,46 @@ export class SeekController {
         finish('watchdog');
       }, this.watchdogMs);
 
+      const beforeTime = video.currentTime;
       try {
         video.currentTime = targetSec;
       } catch {
         finish('error');
+        return;
+      }
+
+      // Sparse-GOP / VFR no-op snap detection: if Chromium snaps currentTime back to the
+      // identical media sample (or clamps at duration) and leaves seeking === false, Chromium
+      // will never dispatch 'seeked'; settle immediately instead of stalling until watchdog.
+      if (!settled && video.seeking === false) {
+        const afterTime = video.currentTime;
+        const didNotMove = Math.abs(afterTime - beforeTime) < 1e-6;
+        const alreadyAtTarget = Math.abs(afterTime - targetSec) <= this.epsilonSec;
+        if (didNotMove || alreadyAtTarget) {
+          finish('skipped');
+          return;
+        }
+      }
+
+      // When supported, register requestVideoFrameCallback so frame presentation confirms
+      // seek completion even if a sparse-GOP container skips or delays the 'seeked' event.
+      if (!settled && typeof video.requestVideoFrameCallback === 'function') {
+        try {
+          rvfcHandle = video.requestVideoFrameCallback((_now, metadata) => {
+            rvfcHandle = null;
+            if (settled) return;
+            const mt = metadata?.mediaTime;
+            if (
+              mt === undefined ||
+              Math.abs(mt - targetSec) <= Math.max(0.05, this.epsilonSec * 4) ||
+              video.seeking === false
+            ) {
+              finish('seeked');
+            }
+          });
+        } catch {
+          rvfcHandle = null;
+        }
       }
     });
   }
@@ -651,3 +1013,371 @@ export function formatStereoTime(seconds: number, fps?: number): string {
   }
   return formatted;
 }
+
+// ============================================================================
+// Master Event-Time Clock (tau) Mapping & Lockstep DualFrameDecodeBarrier
+// ============================================================================
+
+export interface EventTimeSpanInfo {
+  syncMode: StereoSyncMode;
+  durationCam1Sec: number;
+  durationCam2Sec: number;
+  /** Effective playback span [0, masterDurationSec] in Event-Time tau */
+  masterDurationSec: number;
+  /** Overlapping active duration min(T1, T2) in Exact FPS Lock mode */
+  overlapDurationSec: number;
+  startFrameCam1: number;
+  endFrameCam1: number;
+  startFrameCam2: number;
+  endFrameCam2: number;
+  fpsCam1: number;
+  fpsCam2: number;
+}
+
+export interface StereoSpanMismatchInfo {
+  hasMismatch: boolean;
+  durationCam1Sec: number;
+  durationCam2Sec: number;
+  diffSec: number;
+  thresholdSec: number;
+}
+
+/**
+ * Computes independent clip durations and the Master Event-Time span `[0, masterDurationSec]`
+ * anchored at `(cam1Clip.startFrame <-> cam2Clip.startFrame)` at `tau = 0`.
+ */
+export function computeEventTimeSpanInfo(
+  cam1Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
+  cam2Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
+  syncMode: StereoSyncMode = 'exact-fps'
+): EventTimeSpanInfo {
+  const fpsCam1 = Math.max(0.001, cam1Clip.fps || 30);
+  const fpsCam2 = Math.max(0.001, cam2Clip.fps || 30);
+
+  const s1 = Math.max(0, Math.round(cam1Clip.startFrame));
+  const max1 = cam1Clip.totalFrames > 0 ? Math.max(s1, Math.round(cam1Clip.totalFrames) - 1) : Math.max(s1, Math.round(cam1Clip.endFrame));
+  const e1 = Math.max(s1, Math.min(max1, Math.round(cam1Clip.endFrame)));
+
+  const s2 = Math.max(0, Math.round(cam2Clip.startFrame));
+  const max2 = cam2Clip.totalFrames > 0 ? Math.max(s2, Math.round(cam2Clip.totalFrames) - 1) : Math.max(s2, Math.round(cam2Clip.endFrame));
+  const e2 = Math.max(s2, Math.min(max2, Math.round(cam2Clip.endFrame)));
+
+  const durationCam1Sec = Math.max(0, (e1 - s1) / fpsCam1);
+  const durationCam2Sec = Math.max(0, (e2 - s2) / fpsCam2);
+  const overlapDurationSec = Math.min(durationCam1Sec, durationCam2Sec);
+  const masterDurationSec =
+    syncMode === 'span-lock'
+      ? Math.max(durationCam1Sec, durationCam2Sec)
+      : Math.max(durationCam1Sec, durationCam2Sec);
+
+  return {
+    syncMode,
+    durationCam1Sec,
+    durationCam2Sec,
+    masterDurationSec,
+    overlapDurationSec,
+    startFrameCam1: s1,
+    endFrameCam1: e1,
+    startFrameCam2: s2,
+    endFrameCam2: e2,
+    fpsCam1,
+    fpsCam2,
+  };
+}
+
+/**
+ * Revision #5: Detects when Camera 1 and Camera 2 trimmed physical clip durations
+ * differ by more than 1 frame of the slower camera under default `Exact FPS Lock`,
+ * so the UI can surface a subtle 1-click hint to toggle to `Event Span Lock`.
+ */
+export function detectStereoSpanMismatch(
+  cam1Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
+  cam2Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
+  syncMode: StereoSyncMode = 'exact-fps'
+): StereoSpanMismatchInfo {
+  const info = computeEventTimeSpanInfo(cam1Clip, cam2Clip, syncMode);
+  const diffSec = Math.abs(info.durationCam1Sec - info.durationCam2Sec);
+  const minFps = Math.min(info.fpsCam1, info.fpsCam2);
+  const thresholdSec = 1 / Math.max(0.001, minFps);
+  const hasMismatch =
+    syncMode === 'exact-fps' &&
+    info.durationCam1Sec > 0 &&
+    info.durationCam2Sec > 0 &&
+    diffSec > thresholdSec + 1e-9;
+
+  return {
+    hasMismatch,
+    durationCam1Sec: info.durationCam1Sec,
+    durationCam2Sec: info.durationCam2Sec,
+    diffSec,
+    thresholdSec,
+  };
+}
+
+export interface EventTimeFrameMapping {
+  tauSec: number;
+  normalizedProgress: number;
+  rawFrameCam1: number;
+  frameCam1: number;
+  inClipWindowCam1: boolean;
+  rawFrameCam2: number;
+  frameCam2: number;
+  inClipWindowCam2: boolean;
+  isEndOfEvent: boolean;
+}
+
+/**
+ * Deterministically maps Master Event-Time `tauSec` (anchored at `startFrameCam1 <-> startFrameCam2`
+ * at `tau = 0`) to both Camera 1 and Camera 2 frame indices.
+ *
+ * - `'exact-fps'` (default):
+ *     `f1(tau) = s1 + round(tau * fps1)`
+ *     `f2(tau) = s2 + round((tau + subFrameResidualSec) * fps2)`
+ * - `'span-lock'`:
+ *     `u = clamp(tau / masterDuration, 0, 1)`
+ *     `f1(u) = s1 + round(u * (e1 - s1))`
+ *     `f2(u) = s2 + round(u * (e2 - s2))`
+ */
+export function mapEventTimeToCameraFrames(
+  tauSec: number,
+  cam1Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
+  cam2Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
+  syncMode: StereoSyncMode = 'exact-fps',
+  subFrameResidualSec = 0
+): EventTimeFrameMapping {
+  const span = computeEventTimeSpanInfo(cam1Clip, cam2Clip, syncMode);
+  const safeTau = Math.max(0, Number.isFinite(tauSec) ? tauSec : 0);
+  const clampedTau = span.masterDurationSec > 0 ? Math.min(span.masterDurationSec, safeTau) : 0;
+  const normalizedProgress =
+    span.masterDurationSec > 1e-9 ? Math.max(0, Math.min(1, clampedTau / span.masterDurationSec)) : 0;
+
+  let rawFrameCam1: number;
+  let rawFrameCam2: number;
+
+  if (syncMode === 'span-lock') {
+    rawFrameCam1 = span.startFrameCam1 + Math.round(normalizedProgress * (span.endFrameCam1 - span.startFrameCam1));
+    rawFrameCam2 = span.startFrameCam2 + Math.round(normalizedProgress * (span.endFrameCam2 - span.startFrameCam2));
+  } else {
+    const residual = Number.isFinite(subFrameResidualSec) ? subFrameResidualSec : 0;
+    rawFrameCam1 = span.startFrameCam1 + Math.round(clampedTau * span.fpsCam1);
+    rawFrameCam2 = span.startFrameCam2 + Math.round((clampedTau + residual) * span.fpsCam2);
+  }
+
+  const inClipWindowCam1 = rawFrameCam1 >= span.startFrameCam1 && rawFrameCam1 <= span.endFrameCam1;
+  const inClipWindowCam2 = rawFrameCam2 >= span.startFrameCam2 && rawFrameCam2 <= span.endFrameCam2;
+
+  const frameCam1 = Math.max(span.startFrameCam1, Math.min(span.endFrameCam1, rawFrameCam1));
+  const frameCam2 = Math.max(span.startFrameCam2, Math.min(span.endFrameCam2, rawFrameCam2));
+
+  const isEndOfEvent =
+    span.masterDurationSec <= 1e-9 ||
+    clampedTau >= span.masterDurationSec - 1e-6 ||
+    (frameCam1 >= span.endFrameCam1 && frameCam2 >= span.endFrameCam2);
+
+  return {
+    tauSec: clampedTau,
+    normalizedProgress,
+    rawFrameCam1,
+    frameCam1,
+    inClipWindowCam1,
+    rawFrameCam2,
+    frameCam2,
+    inClipWindowCam2,
+    isEndOfEvent,
+  };
+}
+
+/**
+ * Inverse mapping from a single camera's frame index to Master Event-Time `tauSec`
+ * (anchored at `startFrameCam1 <-> startFrameCam2` at `tau = 0`).
+ */
+export function cameraFrameToEventTime(
+  camId: 'cam1' | 'cam2',
+  frame: number,
+  cam1Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
+  cam2Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
+  syncMode: StereoSyncMode = 'exact-fps',
+  subFrameResidualSec = 0
+): number {
+  const span = computeEventTimeSpanInfo(cam1Clip, cam2Clip, syncMode);
+  if (syncMode === 'span-lock') {
+    if (camId === 'cam1') {
+      const denom = Math.max(1, span.endFrameCam1 - span.startFrameCam1);
+      const u = Math.max(0, Math.min(1, (frame - span.startFrameCam1) / denom));
+      return u * span.masterDurationSec;
+    } else {
+      const denom = Math.max(1, span.endFrameCam2 - span.startFrameCam2);
+      const u = Math.max(0, Math.min(1, (frame - span.startFrameCam2) / denom));
+      return u * span.masterDurationSec;
+    }
+  }
+
+  if (camId === 'cam1') {
+    return Math.max(0, (frame - span.startFrameCam1) / span.fpsCam1);
+  }
+  const residual = Number.isFinite(subFrameResidualSec) ? subFrameResidualSec : 0;
+  return Math.max(0, (frame - span.startFrameCam2) / span.fpsCam2 - residual);
+}
+
+export interface DualDecodeBarrierResult {
+  aborted: boolean;
+  generation: number;
+  frameCam1: number;
+  frameCam2: number;
+  cam1Outcome: 'decoded' | 'watchdog' | 'skipped' | 'error';
+  cam2Outcome: 'decoded' | 'watchdog' | 'skipped' | 'error';
+  elapsedMs: number;
+}
+
+/**
+ * Lockstep Dual-Camera Frame Decode Barrier.
+ *
+ * Prevents Chromium's media decoder from freezing one camera during synchronized dual
+ * playback when Camera 1 and Camera 2 have different codecs, keyframe intervals, or
+ * container frame rates. The playback loop NEVER advances Master Event-Time `tau`
+ * until BOTH Camera 1 and Camera 2 settle (via `seeked` / `UnifiedFrameSource` decode
+ * or the per-frame watchdog). Calling `abort()` immediately invalidates any in-flight
+ * decode cycle (e.g., on Pause, Scrub, or Project Open).
+ */
+export class DualFrameDecodeBarrier {
+  private generation = 0;
+  private activeResolvers: Set<() => void> = new Set();
+  private readonly watchdogMs: number;
+  private seekControllerCam1: SeekController | null = null;
+  private seekControllerCam2: SeekController | null = null;
+
+  constructor(
+    watchdogMs = DEFAULT_BARRIER_WATCHDOG_MS,
+    seekControllersOrCam1?:
+      | SeekController
+      | null
+      | { cam1?: SeekController | null; cam2?: SeekController | null },
+    cam2Controller?: SeekController | null
+  ) {
+    this.watchdogMs = Math.max(20, watchdogMs);
+    if (seekControllersOrCam1 instanceof SeekController) {
+      this.seekControllerCam1 = seekControllersOrCam1;
+      this.seekControllerCam2 = cam2Controller ?? null;
+    } else if (seekControllersOrCam1 && typeof seekControllersOrCam1 === 'object') {
+      this.seekControllerCam1 = seekControllersOrCam1.cam1 ?? null;
+      this.seekControllerCam2 = seekControllersOrCam1.cam2 ?? null;
+    } else {
+      this.seekControllerCam1 = null;
+      this.seekControllerCam2 = cam2Controller ?? null;
+    }
+  }
+
+  public attachSeekControllers(
+    cam1: SeekController | null,
+    cam2: SeekController | null
+  ): void {
+    this.seekControllerCam1 = cam1;
+    this.seekControllerCam2 = cam2;
+  }
+
+  public get currentGeneration(): number {
+    return this.generation;
+  }
+
+  /**
+   * Immediately cancels any in-flight barrier wait, cancels both attached SeekControllers,
+   * and bumps the generation counter. Safe to call repeatedly on pause, scrub, or unmount.
+   */
+  public abort(): void {
+    this.generation += 1;
+    try {
+      this.seekControllerCam1?.cancel();
+    } catch {
+      // ignore
+    }
+    try {
+      this.seekControllerCam2?.cancel();
+    } catch {
+      // ignore
+    }
+    const resolvers = Array.from(this.activeResolvers);
+    this.activeResolvers.clear();
+    for (const resolve of resolvers) {
+      try {
+        resolve();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /**
+   * Awaits BOTH Camera 1 and Camera 2 decode promises under a single generation barrier
+   * with an independent per-camera watchdog timer so neither camera can freeze the other.
+   * On per-camera watchdog expiry, explicitly cancels the corresponding SeekController
+   * so in-flight seeks never leak into the next barrier cycle.
+   */
+  public async acquireAndDecode(
+    frameCam1: number,
+    frameCam2: number,
+    decodeCam1: ((frame: number) => Promise<'decoded' | 'skipped' | 'error'>) | null,
+    decodeCam2: ((frame: number) => Promise<'decoded' | 'skipped' | 'error'>) | null
+  ): Promise<DualDecodeBarrierResult> {
+    const myGen = this.generation;
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    const runWithWatchdog = (
+      fn: ((frame: number) => Promise<'decoded' | 'skipped' | 'error'>) | null,
+      frame: number,
+      onTimeoutCancel?: () => void
+    ): Promise<'decoded' | 'watchdog' | 'skipped' | 'error'> => {
+      if (!fn) return Promise.resolve('skipped');
+      return new Promise((resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+
+        const finish = (outcome: 'decoded' | 'watchdog' | 'skipped' | 'error') => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          this.activeResolvers.delete(onAbort);
+          resolve(outcome);
+        };
+
+        const onAbort = () => finish('skipped');
+        this.activeResolvers.add(onAbort);
+
+        timer = setTimeout(() => {
+          try {
+            onTimeoutCancel?.();
+          } catch {
+            // ignore
+          }
+          finish('watchdog');
+        }, this.watchdogMs);
+
+        Promise.resolve()
+          .then(() => fn(frame))
+          .then((res) => finish(res))
+          .catch(() => finish('error'));
+      });
+    };
+
+    const [cam1Outcome, cam2Outcome] = await Promise.all([
+      runWithWatchdog(decodeCam1, frameCam1, () => this.seekControllerCam1?.cancel()),
+      runWithWatchdog(decodeCam2, frameCam2, () => this.seekControllerCam2?.cancel()),
+    ]);
+
+    const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const aborted = myGen !== this.generation;
+
+    return {
+      aborted,
+      generation: myGen,
+      frameCam1,
+      frameCam2,
+      cam1Outcome,
+      cam2Outcome,
+      elapsedMs: Math.max(0, t1 - t0),
+    };
+  }
+}
+

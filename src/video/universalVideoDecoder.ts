@@ -22,11 +22,19 @@ import {
 } from './aviHighSpeedLoader';
 import { AnimatedGifLoader } from './animatedGifLoader';
 import { ImageSequenceLoader } from './imageSequenceLoader';
+import { PhantomCineDiagnosticError, PhantomCineLoader } from './phantomCineLoader';
+import { PhotronMrawLoader } from './photronMrawLoader';
+import { TiffDiagnosticError, TiffSequenceLoader } from './tiffSequenceLoader';
 import {
   buildFfmpegTranscodeCommand,
   CodecDiagnosticNotice,
+  isCihSidecarFile,
+  isCineFile,
   isGifFile,
   isImageFile,
+  isMrawFile,
+  isTiffFile,
+  PendingMrawDescriptor,
   UnifiedFrameSource,
 } from './unifiedFrameSource';
 
@@ -64,6 +72,9 @@ export type VideoContainerFormat =
   | 'GIF'
   | 'IMAGE'
   | 'IMAGE_SEQUENCE'
+  | 'CINE'
+  | 'MRAW'
+  | 'TIFF'
   | 'OTHER';
 
 export interface MagicByteInspection {
@@ -89,7 +100,7 @@ export interface UniversalVideoLoadResult {
   fps: number;
   totalFrames: number;
   durationSec: number;
-  /** Non-null when decoded via frame-indexed UnifiedFrameSource (.AVI, .MOV stbl, .GIF, image sequences, single images) */
+  /** Non-null when decoded via frame-indexed UnifiedFrameSource (.AVI, .MOV stbl, .GIF, .CINE, .MRAW, .TIFF, image sequences) */
   frameLoader: UnifiedFrameSource | null;
   /** Object URL for native <video> playback (or transcoded all-intra H.264 MP4 stream); empty when rejected */
   videoUrl: string;
@@ -99,6 +110,8 @@ export interface UniversalVideoLoadResult {
   requiresDesktopFfmpegBridge?: boolean;
   /** Structured inline diagnostic notice for unsupported browser codecs (never fake pixels) */
   diagnostic?: CodecDiagnosticNotice;
+  /** Non-null when a standalone Photron .mraw was dropped without its .cih/.cihx sidecar */
+  pendingMraw?: PendingMrawDescriptor;
   diagnosticsSummary: string;
 }
 
@@ -148,6 +161,71 @@ export async function inspectVideoMagicHeader(
   const bytes = new Uint8Array(headBuf);
   const view = new DataView(headBuf);
   const signatureHex = toHexBytes(bytes, 16);
+
+  // 00A. Phantom Raw .CINE ('CI' = 0x43 0x49)
+  if (
+    (bytes.byteLength >= 44 && bytes[0] === 0x43 && bytes[1] === 0x49) ||
+    ext === 'cine'
+  ) {
+    const imageCount = bytes.byteLength >= 24 ? view.getUint32(20, true) : 1;
+    const compression = bytes.byteLength >= 6 ? view.getUint16(4, true) : 0;
+    return {
+      container: 'CINE',
+      signatureHex,
+      detectedFourCC: compression === 1 ? 'CINE-JPEG' : compression === 2 ? 'CINE-CFA' : 'CINE-RAW',
+      width: 640,
+      height: 480,
+      fps: 1000,
+      totalFrames: Math.max(1, imageCount),
+      durationSec: Math.max(1, imageCount) / 1000,
+      isInterFrameCompressed: compression === 1,
+      requiresCodecBridge: false,
+    };
+  }
+
+  // 00B. Scientific TIFF ('II*\0' LE, 'MM\0*' BE, or BigTIFF 'II+\0'/'MM\0+')
+  const isTiffLE =
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x49 &&
+    bytes[1] === 0x49 &&
+    ((bytes[2] === 0x2a && bytes[3] === 0x00) || (bytes[2] === 0x2b && bytes[3] === 0x00));
+  const isTiffBE =
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x4d &&
+    bytes[1] === 0x4d &&
+    ((bytes[2] === 0x00 && bytes[3] === 0x2a) || (bytes[2] === 0x00 && bytes[3] === 0x2b));
+  if (isTiffLE || isTiffBE || ext === 'tif' || ext === 'tiff') {
+    const isBigTiff =
+      (isTiffLE && bytes[2] === 0x2b) || (isTiffBE && bytes[3] === 0x2b);
+    return {
+      container: 'TIFF',
+      signatureHex,
+      detectedFourCC: isBigTiff ? 'BIGTIFF-v43' : isTiffBE ? 'TIFF-BE' : 'TIFF-LE',
+      width: 640,
+      height: 480,
+      fps: 30,
+      totalFrames: 1,
+      durationSec: 1 / 30,
+      isInterFrameCompressed: false,
+      requiresCodecBridge: false,
+    };
+  }
+
+  // 00C. Photron Raw .MRAW
+  if (ext === 'mraw') {
+    return {
+      container: 'MRAW',
+      signatureHex,
+      detectedFourCC: 'MRAW',
+      width: 640,
+      height: 480,
+      fps: 1000,
+      totalFrames: 1,
+      durationSec: 0.001,
+      isInterFrameCompressed: false,
+      requiresCodecBridge: false,
+    };
+  }
 
   // 0A. Animated GIF ('GIF87a' / 'GIF89a')
   if (
@@ -282,6 +360,8 @@ export async function inspectVideoMagicHeader(
         isInterFrameCompressed: true,
         requiresCodecBridge: true,
       };
+    } finally {
+      aviLoader.dispose();
     }
   }
 
@@ -1098,6 +1178,128 @@ export async function loadUniversalVideoFile(
   const magic = await inspectVideoMagicHeader(file, file.name);
 
   // =========================================================================
+  // TIER 1E: Phantom Raw .CINE Zero-Copy Demuxer + IRIG-B TIME64
+  // =========================================================================
+  if (magic.container === 'CINE' || isCineFile(file)) {
+    const cineLoader = new PhantomCineLoader(file, file.name);
+    try {
+      const meta = await cineLoader.initialize();
+      return {
+        tier: 1,
+        tierDescription: `Tier 1 Zero-Copy Phantom .CINE Demuxer (${meta.compressionFourCC}, ${meta.totalFrames} frames @ ${meta.fps} fps)`,
+        container: 'CINE',
+        codecFourCC: meta.compressionFourCC,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+        totalFrames: meta.totalFrames,
+        durationSec: meta.durationSec,
+        frameLoader: cineLoader,
+        videoUrl: '',
+        usedCodecBridge: false,
+        diagnosticsSummary: `Phantom .CINE [${meta.compressionFourCC}] ${meta.width}×${meta.height} @ ${meta.fps} fps (${meta.totalFrames} frames)${meta.irigTiming ? ` • IRIG-B ${meta.irigTiming.triggerTimecode}` : ''}`,
+      };
+    } catch (err) {
+      cineLoader.dispose();
+      if (err instanceof PhantomCineDiagnosticError) {
+        return {
+          tier: 3,
+          tierDescription: `Tier 3 Phantom .CINE Diagnostic (${err.diagnostic.codecFourCC})`,
+          container: 'CINE',
+          codecFourCC: err.diagnostic.codecFourCC,
+          width: magic.width,
+          height: magic.height,
+          fps: magic.fps,
+          totalFrames: magic.totalFrames,
+          durationSec: magic.durationSec,
+          frameLoader: null,
+          videoUrl: '',
+          usedCodecBridge: false,
+          requiresDesktopFfmpegBridge: true,
+          diagnostic: err.diagnostic,
+          diagnosticsSummary: err.diagnostic.reason,
+        };
+      }
+      throw err;
+    }
+  }
+
+  // =========================================================================
+  // TIER 1F: Scientific 8/12/16-Bit .TIFF / Multi-Page .TIFF Loader
+  // =========================================================================
+  if (magic.container === 'TIFF' || isTiffFile(file)) {
+    const tiffLoader = TiffSequenceLoader.fromSingleOrMultipageFile(file, file.name, 30);
+    try {
+      const meta = await tiffLoader.initialize();
+      return {
+        tier: 1,
+        tierDescription: `Tier 1 Scientific ${meta.bitDepth || 8}-Bit .TIFF Decoder (${meta.totalFrames} page${meta.totalFrames === 1 ? '' : 's'})`,
+        container: 'TIFF',
+        codecFourCC: meta.compressionFourCC,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+        totalFrames: meta.totalFrames,
+        durationSec: meta.durationSec,
+        frameLoader: tiffLoader,
+        videoUrl: '',
+        usedCodecBridge: false,
+        diagnosticsSummary: `Scientific TIFF [${meta.compressionFourCC}] ${meta.width}×${meta.height} (${meta.totalFrames} frame${meta.totalFrames === 1 ? '' : 's'})`,
+      };
+    } catch (err) {
+      tiffLoader.dispose();
+      if (err instanceof TiffDiagnosticError) {
+        return {
+          tier: 3,
+          tierDescription: `Tier 3 Scientific TIFF Diagnostic (${err.diagnostic.codecFourCC})`,
+          container: 'TIFF',
+          codecFourCC: err.diagnostic.codecFourCC,
+          width: err.diagnostic.width || magic.width,
+          height: err.diagnostic.height || magic.height,
+          fps: 30,
+          totalFrames: 1,
+          durationSec: 1 / 30,
+          frameLoader: null,
+          videoUrl: '',
+          usedCodecBridge: false,
+          requiresDesktopFfmpegBridge: true,
+          diagnostic: err.diagnostic,
+          diagnosticsSummary: err.diagnostic.reason,
+        };
+      }
+      throw err;
+    }
+  }
+
+  // =========================================================================
+  // TIER 1G: Standalone Photron .MRAW (missing .CIH / .CIHX sidecar -> inline MIL-STD card)
+  // =========================================================================
+  if (magic.container === 'MRAW' || isMrawFile(file)) {
+    return {
+      tier: 1,
+      tierDescription: 'Photron .MRAW awaiting .CIH / .CIHX sidecar or manual sensor specs',
+      container: 'MRAW',
+      codecFourCC: 'MRAW-PENDING',
+      width: 640,
+      height: 480,
+      fps: 1000,
+      totalFrames: 1,
+      durationSec: 0.001,
+      frameLoader: null,
+      videoUrl: '',
+      usedCodecBridge: false,
+      pendingMraw: {
+        mrawFile: file,
+        fileName: file.name,
+        fileSizeBytes: file.size,
+        reason:
+          'Standalone Photron .mraw file detected without a paired .cih or .cihx header sidecar. Attach the matching .cih/.cihx file or enter sensor dimensions and bit depth below.',
+      },
+      diagnosticsSummary: `Standalone Photron .MRAW (${file.name}) awaiting .CIH/.CIHX sidecar`,
+    };
+  }
+
+  // =========================================================================
   // TIER 1C: Frame-Accurate Animated GIF89a Loader
   // =========================================================================
   if (magic.container === 'GIF' || isGifFile(file)) {
@@ -1329,6 +1531,76 @@ export async function loadUnifiedMediaFiles(
     throw new Error('No media files were selected.');
   }
 
+  // 1. Paired Photron .MRAW + .CIH / .CIHX drop or multi-file upload
+  const mrawFile = files.find((f) => isMrawFile(f));
+  const cihFile = files.find((f) => isCihSidecarFile(f));
+  if (mrawFile && cihFile) {
+    const mrawLoader = new PhotronMrawLoader(mrawFile, cihFile, mrawFile.name);
+    const meta = await mrawLoader.initialize();
+    return {
+      tier: 1,
+      tierDescription: `Tier 1 Zero-Copy Photron .MRAW Demuxer (${meta.compressionFourCC}, ${meta.totalFrames} frames @ ${meta.fps} fps)`,
+      container: 'MRAW',
+      codecFourCC: meta.compressionFourCC,
+      width: meta.width,
+      height: meta.height,
+      fps: meta.fps,
+      totalFrames: meta.totalFrames,
+      durationSec: meta.durationSec,
+      frameLoader: mrawLoader,
+      videoUrl: '',
+      usedCodecBridge: false,
+      diagnosticsSummary: `Photron .MRAW + ${cihFile.name} [${meta.compressionFourCC}] ${meta.width}×${meta.height} @ ${meta.fps} fps (${meta.totalFrames} frames)`,
+    };
+  }
+
+  // 2. Multi-file scientific .TIFF sequence (naturally sorted)
+  const tiffFiles = files.filter((f) => isTiffFile(f));
+  if (tiffFiles.length > 1) {
+    const tiffLoader = TiffSequenceLoader.fromFiles(tiffFiles, defaultSequenceFps);
+    try {
+      const meta = await tiffLoader.initialize();
+      return {
+        tier: 1,
+        tierDescription: `Tier 1 Scientific ${meta.bitDepth || 8}-Bit .TIFF Sequence (${meta.totalFrames} frames @ ${meta.fps} fps)`,
+        container: 'TIFF',
+        codecFourCC: meta.compressionFourCC,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+        totalFrames: meta.totalFrames,
+        durationSec: meta.durationSec,
+        frameLoader: tiffLoader,
+        videoUrl: '',
+        usedCodecBridge: false,
+        diagnosticsSummary: `Scientific TIFF Sequence [${meta.compressionFourCC}] ${meta.width}×${meta.height} • ${meta.totalFrames} frames @ ${meta.fps} fps`,
+      };
+    } catch (err) {
+      tiffLoader.dispose();
+      if (err instanceof TiffDiagnosticError) {
+        return {
+          tier: 3,
+          tierDescription: `Tier 3 Scientific TIFF Diagnostic (${err.diagnostic.codecFourCC})`,
+          container: 'TIFF',
+          codecFourCC: err.diagnostic.codecFourCC,
+          width: err.diagnostic.width || 640,
+          height: err.diagnostic.height || 480,
+          fps: defaultSequenceFps,
+          totalFrames: tiffFiles.length,
+          durationSec: tiffFiles.length / defaultSequenceFps,
+          frameLoader: null,
+          videoUrl: '',
+          usedCodecBridge: false,
+          requiresDesktopFfmpegBridge: true,
+          diagnostic: err.diagnostic,
+          diagnosticsSummary: err.diagnostic.reason,
+        };
+      }
+      throw err;
+    }
+  }
+
+  // 3. Multi-file standard image sequence (PNG, JPG, BMP, WebP)
   const imageFiles = files.filter((f) => isImageFile(f));
   if (files.length > 1 && imageFiles.length > 0) {
     const seqLoader = ImageSequenceLoader.fromFiles(imageFiles, defaultSequenceFps);

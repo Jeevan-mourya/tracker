@@ -15,16 +15,28 @@ import { SupportedFormatsModal, FormatsModalTab } from './components/SupportedFo
 import { FormatWarningToast } from './components/FormatWarningToast';
 import { DownloadExeModal } from './components/DownloadExeModal';
 import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
-import { ExperimentReportModal } from './components/ExperimentReportModal';
+import { DefenseReportBuilderModal } from './components/DefenseReportBuilderModal';
+import type {
+  ReportMediaSummary,
+  ReportSnapshotItem,
+  ReportSnapshotLayout,
+} from './utils/reportNarrativeBuilder';
 import { Monocular6DoFModal } from './components/Monocular6DoFModal';
+import { AutoTrackerModal, AutoTrackerCommitPayload } from './components/AutoTrackerModal';
 import { MetrologyAuditModal } from './components/MetrologyAuditModal';
-import type { UnifiedFrameSource, CodecDiagnosticNotice } from './video/unifiedFrameSource';
+import type {
+  UnifiedFrameSource,
+  CodecDiagnosticNotice,
+  PendingMrawDescriptor,
+} from './video/unifiedFrameSource';
 import {
   loadUniversalVideoFile,
   loadUnifiedMediaFiles,
   UniversalVideoLoadResult,
 } from './video/universalVideoDecoder';
 import { ImageSequenceLoader } from './video/imageSequenceLoader';
+import { PhotronMrawLoader, PhotronHeaderSpec } from './video/photronMrawLoader';
+import { TiffSequenceLoader } from './video/tiffSequenceLoader';
 import { SAMPLE_EXPERIMENTS } from './data/samples';
 import {
   Track,
@@ -32,6 +44,9 @@ import {
   CoordinateAxes,
   ClipSettings,
   PointStep,
+  CameraObservationStep,
+  CameraMetricCalibration,
+  LayoutSplitRatios,
   SampleExperiment,
   TriangulationConfig,
   GraphConfig,
@@ -41,15 +56,25 @@ import { DEFAULT_GRAPH_CONFIG, deriveSixChannelSeries } from './utils/sixChannel
 import { computeKinematics, pixelToWorld } from './utils/physics';
 import {
   computeKinematics3D,
-  buildDefaultDLT,
+  resolveCalibratedDLTMatrices,
   triangulateDLT,
 } from './utils/triangulation';
 import {
+  createIndependentDefaultClip,
   normalizeStereoSyncConfig,
   resolveEffectiveClipCam2,
   frameToPhysicalTestTime,
   mapCam1ToCam2,
 } from './utils/stereoSync';
+import {
+  fuseStereoCameraStreams,
+  autoAlignCam2OriginToCam1AtTau0,
+  buildCameraMetricFromLegacy,
+} from './utils/stereoTemporalFusion';
+import {
+  extractPtsFromUnifiedSource,
+  extractMp4PtsFromFile,
+} from './utils/videoPtsExtractor';
 import {
   ACCEPTED_VIDEO_ACCEPT_STRING,
   extractVideoFromArchive,
@@ -70,6 +95,7 @@ import {
   saveWorkspaceMediaToIndexedDB,
   findCachedVideoForProject,
   clearSavedWorkspaceSession,
+  shouldBypassIndexedDBCache,
 } from './utils/projectPersistence';
 import { mediaDiagnostics } from './utils/mediaDiagnostics';
 import {
@@ -172,8 +198,20 @@ export const App: React.FC = () => {
   const aviLoaderCam2Ref = useRef<UnifiedFrameSource | null>(null);
   const [codecDiagnosticCam1, setCodecDiagnosticCam1] = useState<CodecDiagnosticNotice | null>(null);
   const [codecDiagnosticCam2, setCodecDiagnosticCam2] = useState<CodecDiagnosticNotice | null>(null);
+  const [pendingMrawCam1, setPendingMrawCam1] = useState<PendingMrawDescriptor | null>(null);
+  const [pendingMrawCam2, setPendingMrawCam2] = useState<PendingMrawDescriptor | null>(null);
   const [active3DPasteCam, setActive3DPasteCam] = useState<'cam1' | 'cam2'>('cam1');
   const [transcodeProgress, setTranscodeProgress] = useState<{ percent: number; text: string } | null>(null);
+  // Revision #4: Abort handle for any active DualFrameDecodeBarrier playback loop before loading a new project
+  const activeDualPlaybackAbortRef = useRef<(() => void) | null>(null);
+  // Revision #2: Unified event-time seek request dispatched from PlotView / TableView to DualVideoPlayerView
+  const stereoSeekSeqRef = useRef<number>(1);
+  const [stereoSeekRequest, setStereoSeekRequest] = useState<{
+    id: number;
+    tauSec: number;
+    cam1Frame?: number;
+    cam2Frame?: number;
+  } | null>(null);
 
   const replaceFrameLoader = useCallback(
     (slot: 'cam1' | 'cam2', next: UnifiedFrameSource | null) => {
@@ -231,9 +269,17 @@ export const App: React.FC = () => {
   );
   const [sixDofHydrationRevision, setSixDofHydrationRevision] = useState<number>(0);
 
-  // Playback / scrubber frame
+  // Playback / scrubber frame (Cam 1 & persisted Cam 2)
   const [currentFrame, setCurrentFrame] = useState<number>(
     initialSession?.currentFrame ?? initialSession?.clip?.startFrame ?? 0
+  );
+  const [currentFrameCam2, setCurrentFrameCam2] = useState<number>(
+    initialSession?.currentFrameCam2 ?? initialSession?.triangulation?.clipCam2?.startFrame ?? 0
+  );
+  const [restoredFrameCam2, setRestoredFrameCam2] = useState<{ id: number; frame: number } | null>(
+    initialSession?.currentFrameCam2 !== undefined
+      ? { id: 0, frame: initialSession.currentFrameCam2 }
+      : null
   );
 
   // Tracks / Point Masses
@@ -519,10 +565,15 @@ export const App: React.FC = () => {
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
   const [isReportModalOpen, setIsReportModalOpen] = useState(false);
   const [isMonocular6DoFOpen, setIsMonocular6DoFOpen] = useState(false);
+  const [isAutoTrackerOpen, setIsAutoTrackerOpen] = useState(false);
   const [isMetrologyAuditOpen, setIsMetrologyAuditOpen] = useState(false);
   const [metrologyAuditPanel, setMetrologyAuditPanel] = useState<'panel1' | 'panel2'>('panel1');
   const [videoSnapshotUrl, setVideoSnapshotUrl] = useState<string | null>(null);
   const snapshotGetterRef = useRef<(() => string | null) | null>(null);
+  const batchFrameExtractorRef = useRef<((frameIndex: number) => Promise<string | null>) | null>(null);
+  const graphSnapshotGetterRef = useRef<(() => Promise<ReportSnapshotItem[]>) | null>(null);
+  const spatial3DSnapshotGetterRef = useRef<(() => Promise<ReportSnapshotItem | null>) | null>(null);
+  const [reportSnapshots, setReportSnapshots] = useState<ReportSnapshotItem[]>([]);
 
   // Save / project notification toast
   const [saveToast, setSaveToast] = useState<{
@@ -608,6 +659,99 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  const handleAddReportSnapshots = useCallback(
+    (items: ReportSnapshotItem[]) => {
+      if (!items || items.length === 0) return;
+      setReportSnapshots((prev) => [...prev, ...items]);
+    },
+    []
+  );
+
+  const handleSnapToReport = useCallback(
+    (snap: Omit<ReportSnapshotItem, 'id' | 'included' | 'layout'>) => {
+      const item: ReportSnapshotItem = {
+        ...snap,
+        id: `snap-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        included: true,
+        layout:
+          snap.kind === 'trajectory-graph' || snap.kind === 'spatial-3d'
+            ? 'full-1up'
+            : 'pair-2up',
+      };
+      setReportSnapshots((prev) => [...prev, item]);
+      showToast(
+        `Queued Snapshot: ${item.title}`,
+        `Open PDF Report Builder to curate & export (${item.kind}).`
+      );
+    },
+    [showToast]
+  );
+
+  const handleUpdateReportSnapshot = useCallback(
+    (id: string, patch: Partial<ReportSnapshotItem>) => {
+      setReportSnapshots((prev) =>
+        prev.map((s) => (s.id === id ? { ...s, ...patch } : s))
+      );
+    },
+    []
+  );
+
+  const handleRemoveReportSnapshot = useCallback((id: string) => {
+    setReportSnapshots((prev) => prev.filter((s) => s.id !== id));
+  }, []);
+
+  const handleReorderReportSnapshot = useCallback(
+    (id: string, direction: 'up' | 'down') => {
+      setReportSnapshots((prev) => {
+        const idx = prev.findIndex((s) => s.id === id);
+        if (idx < 0) return prev;
+        const target = direction === 'up' ? idx - 1 : idx + 1;
+        if (target < 0 || target >= prev.length) return prev;
+        const copy = [...prev];
+        const [moved] = copy.splice(idx, 1);
+        copy.splice(target, 0, moved);
+        return copy;
+      });
+    },
+    []
+  );
+
+  const handleClearReportSnapshots = useCallback(() => {
+    setReportSnapshots([]);
+  }, []);
+
+  const handleApplyLayoutToAllSnapshots = useCallback(
+    (layoutVal: ReportSnapshotLayout) => {
+      setReportSnapshots((prev) => prev.map((s) => ({ ...s, layout: layoutVal })));
+    },
+    []
+  );
+
+  const handleCaptureCurrentVideoSnapshotItem = useCallback(async (): Promise<ReportSnapshotItem | null> => {
+    const dataUrl = snapshotGetterRef.current ? snapshotGetterRef.current() : null;
+    if (!dataUrl) return null;
+    const tSec =
+      Math.max(0, currentFrame - (clip.startFrame || 0)) /
+      Math.max(0.001, clip.fps || 30);
+    return {
+      id: `video-snap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      dataUrl,
+      mimeType: dataUrl.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png',
+      kind: analysisMode === '3D' ? 'stereo-pair' : 'video-keyframe',
+      title:
+        analysisMode === '3D'
+          ? `Stereo Pair Frame ${currentFrame}`
+          : `Annotated Frame ${currentFrame}`,
+      caption: `Captured live ${
+        analysisMode === '3D' ? 'synchronized stereo' : 'optical'
+      } viewport at Frame ${currentFrame} (t = ${tSec.toFixed(4)} s).`,
+      frameIndex: currentFrame,
+      timestampSec: tSec,
+      included: true,
+      layout: 'pair-2up',
+    };
+  }, [analysisMode, clip.fps, clip.startFrame, currentFrame]);
+
   const handleOpenReportModal = () => {
     if (snapshotGetterRef.current) {
       const snap = snapshotGetterRef.current();
@@ -683,6 +827,10 @@ export const App: React.FC = () => {
     } else {
       setAnalysisMode('2D');
       setLayout('split');
+      setTriangulation((prev) => ({
+        ...prev,
+        clipCam2: undefined,
+      }));
     }
 
     const initialSteps: PointStep[] = (exp.samplePoints || []).map((pt) => {
@@ -758,16 +906,33 @@ export const App: React.FC = () => {
     preserveExistingTracks: boolean,
     preserveClipTrims = false
   ) => {
+    if (result.pendingMraw) {
+      replaceFrameLoader('cam1', null);
+      registerBlobUrl('', 'cam1');
+      setVideoUrl('');
+      setIsSynthetic(false);
+      setFormatWarningProbe(null);
+      setCodecDiagnosticCam1(null);
+      setPendingMrawCam1(result.pendingMraw);
+      showToast(
+        `Photron .MRAW Awaiting Header (${displayName})`,
+        'Attach the matching .cih / .cihx sidecar or enter dimensions in the viewport card.',
+        'warning'
+      );
+      return;
+    }
+
     if (result.requiresDesktopFfmpegBridge && result.diagnostic) {
       replaceFrameLoader('cam1', null);
       registerBlobUrl('', 'cam1');
       setVideoUrl('');
       setIsSynthetic(false);
       setFormatWarningProbe(null);
+      setPendingMrawCam1(null);
       setCodecDiagnosticCam1(result.diagnostic);
       showToast(
         `${result.container} (${result.diagnostic.codecFourCC}) Requires FFmpeg`,
-        'Browser cannot decode this codec — use the inline FFmpeg command or TrackEye Desktop.',
+        'Browser cannot decode this codec — use the inline FFmpeg command to transcode locally.',
         'warning'
       );
       return;
@@ -802,6 +967,7 @@ export const App: React.FC = () => {
         };
 
     setPendingRelinkCam1Name(null);
+    setPendingMrawCam1(null);
     setCodecDiagnosticCam1(null);
     replaceFrameLoader('cam1', result.frameLoader);
     setFormatWarningProbe(null);
@@ -868,26 +1034,32 @@ export const App: React.FC = () => {
       ];
     });
 
+    const diskBackedSuffix =
+      result.frameLoader?.metadata?.diskBacked ||
+      shouldBypassIndexedDBCache(activeVideoFileCam1Ref.current)
+        ? ' • Large raw file streaming directly from disk (>250 MB — not copied into browser cache)'
+        : '';
+
     if (result.container === 'IMAGE_SEQUENCE') {
       showToast(
         preserveExistingTracks
           ? `Sequence Relinked: ${displayName} (${totalFramesVal} frames @ ${universalClip.fps} fps)`
           : `Image Sequence Loaded (${totalFramesVal} frames @ ${fpsVal} fps)`,
-        `Default 30 fps — customize frame rate in Clip Settings • ${result.width}×${result.height}`
+        `Default 30 fps — customize frame rate in Clip Settings • ${result.width}×${result.height}${diskBackedSuffix}`
       );
     } else if (result.container === 'IMAGE') {
       showToast(
         preserveExistingTracks
           ? `Image Relinked: ${displayName}`
           : `Static Image Loaded (${result.width}×${result.height})`,
-        'Single-frame calibration & measurement mode (1 frame)'
+        `Single-frame calibration & measurement mode (1 frame)${diskBackedSuffix}`
       );
     } else {
       showToast(
         preserveExistingTracks
           ? `Video Relinked: ${displayName} (${totalFramesVal} frames @ ${universalClip.fps} fps)`
           : `${result.container} Loaded (${totalFramesVal} frames @ ${fpsVal} fps)`,
-        `${result.tierDescription} • ${result.width}×${result.height}`
+        `${result.tierDescription} • ${result.width}×${result.height}${diskBackedSuffix}`
       );
     }
   };
@@ -988,6 +1160,90 @@ export const App: React.FC = () => {
       } catch (err: any) {
         setTranscodeProgress(null);
         showToast('Image Sequence Error', err?.message || 'Failed to index zipped image sequence.', 'warning');
+      }
+      return;
+    }
+
+    if (routed.kind === 'tiff-sequence' && routed.zipTiffEntries && routed.zipTiffEntries.length > 0) {
+      replaceFrameLoader('cam1', null);
+      setCodecDiagnosticCam1(null);
+      setPendingMrawCam1(null);
+      activeVideoFileCam1Ref.current = rawFile;
+      void saveWorkspaceMediaToIndexedDB('cam1', rawFile, rawFile.name);
+      try {
+        setTranscodeProgress({ percent: 25, text: `Indexing ${routed.zipTiffEntries.length} zipped TIFF frames...` });
+        const tiffLoader = TiffSequenceLoader.fromZipEntries(
+          routed.zipTiffEntries,
+          routed.archiveFileName || rawFile.name,
+          preserveClipTrims ? clip.fps || 30 : 30
+        );
+        const meta = await tiffLoader.initialize();
+        setTranscodeProgress(null);
+        commitUnifiedResultToPrimary(
+          {
+            tier: 1,
+            tierDescription: `Tier 1E Scientific TIFF ZIP Sequence (${meta.totalFrames} frames @ ${meta.fps} fps, ${meta.bitDepth ?? 16}-bit)`,
+            container: 'TIFF',
+            codecFourCC: `TIFF${meta.bitDepth ?? 16}`,
+            videoUrl: '',
+            frameLoader: tiffLoader,
+            usedCodecBridge: false,
+            width: meta.width,
+            height: meta.height,
+            fps: meta.fps,
+            totalFrames: meta.totalFrames,
+            durationSec: meta.durationSec,
+            diagnosticsSummary: `ZIP TIFF sequence (${meta.totalFrames} frames, ${meta.width}×${meta.height}, ${meta.bitDepth ?? 16}-bit)`,
+          },
+          rawFile.name,
+          preserveExistingTracks,
+          preserveClipTrims
+        );
+      } catch (err: any) {
+        setTranscodeProgress(null);
+        showToast('TIFF Sequence Error', err?.message || 'Failed to index zipped TIFF sequence.', 'warning');
+      }
+      return;
+    }
+
+    if (routed.kind === 'photron-pair' && routed.photronPair) {
+      replaceFrameLoader('cam1', null);
+      setCodecDiagnosticCam1(null);
+      setPendingMrawCam1(null);
+      activeVideoFileCam1Ref.current = routed.photronPair.mrawFile;
+      void saveWorkspaceMediaToIndexedDB('cam1', routed.photronPair.mrawFile, routed.photronPair.mrawFile.name);
+      try {
+        setTranscodeProgress({ percent: 25, text: `Parsing Photron .CIH & .MRAW (${routed.photronPair.mrawFile.name})...` });
+        const mrawLoader = new PhotronMrawLoader(
+          routed.photronPair.mrawFile,
+          routed.photronPair.cihFile,
+          routed.photronPair.mrawFile.name
+        );
+        const meta = await mrawLoader.initialize();
+        setTranscodeProgress(null);
+        commitUnifiedResultToPrimary(
+          {
+            tier: 1,
+            tierDescription: `Tier 1F Photron FASTCAM .MRAW (${meta.totalFrames} frames @ ${meta.fps} fps, ${meta.bitDepth ?? 12}-bit)`,
+            container: 'MRAW',
+            codecFourCC: `MRAW${meta.bitDepth ?? 12}`,
+            videoUrl: '',
+            frameLoader: mrawLoader,
+            usedCodecBridge: false,
+            width: meta.width,
+            height: meta.height,
+            fps: meta.fps,
+            totalFrames: meta.totalFrames,
+            durationSec: meta.durationSec,
+            diagnosticsSummary: `Photron .MRAW + sidecar (${meta.totalFrames} frames, ${meta.width}×${meta.height}, ${meta.fps} fps)`,
+          },
+          routed.photronPair.mrawFile.name,
+          preserveExistingTracks,
+          preserveClipTrims
+        );
+      } catch (err: any) {
+        setTranscodeProgress(null);
+        showToast('Photron MRAW Error', err?.message || 'Failed to parse Photron .mraw/.cih pair.', 'warning');
       }
       return;
     }
@@ -1167,21 +1423,40 @@ export const App: React.FC = () => {
     const setDiag = slot === 'cam1' ? setCodecDiagnosticCam1 : setCodecDiagnosticCam2;
     const setUrl = slot === 'cam1' ? setVideoUrl : setVideoUrlCam2;
 
+    const setPendingMraw = slot === 'cam1' ? setPendingMrawCam1 : setPendingMrawCam2;
+
+    if (result.pendingMraw) {
+      replaceFrameLoader(slot, null);
+      registerBlobUrl('', slot);
+      setUrl('');
+      setIsSynthetic(false);
+      setDiag(null);
+      setPendingMraw(result.pendingMraw);
+      showToast(
+        `${camLabel}: Photron .MRAW Awaiting Header`,
+        'Attach the matching .cih / .cihx sidecar or enter dimensions in the camera viewport.',
+        'warning'
+      );
+      return;
+    }
+
     if (result.requiresDesktopFfmpegBridge && result.diagnostic) {
       replaceFrameLoader(slot, null);
       registerBlobUrl('', slot);
       setUrl('');
       setIsSynthetic(false);
+      setPendingMraw(null);
       setDiag(result.diagnostic);
       showToast(
         `${camLabel}: ${result.container} (${result.diagnostic.codecFourCC}) Requires FFmpeg`,
-        'Browser cannot decode this codec — use the inline FFmpeg command or TrackEye Desktop.',
+        'Browser cannot decode this codec — use the inline FFmpeg command to transcode locally.',
         'warning'
       );
       return;
     }
 
     setDiag(null);
+    setPendingMraw(null);
     replaceFrameLoader(slot, result.frameLoader);
     setFormatWarningProbe(null);
     registerBlobUrl(result.videoUrl, slot);
@@ -1294,26 +1569,89 @@ export const App: React.FC = () => {
       }));
     }
 
+    const activeSlotFile =
+      slot === 'cam1' ? activeVideoFileCam1Ref.current : activeVideoFileCam2Ref.current;
+
+    // Extract hardware IRIG-B / TIME64 PTS synchronously if available, or ISO BMFF MP4/MOV stts PTS asynchronously
+    const hardwarePts = extractPtsFromUnifiedSource(result.frameLoader);
+    if (hardwarePts && hardwarePts.timestampsSec.length >= 2) {
+      if (slot === 'cam1') {
+        setClip((prev) => ({
+          ...prev,
+          frameTimestampsSec: hardwarePts.timestampsSec,
+          ptsSource: hardwarePts.source,
+        }));
+      } else {
+        setTriangulation((prev) => {
+          const baseClip2 = resolveEffectiveClipCam2(prev);
+          return {
+            ...prev,
+            clipCam2: {
+              ...baseClip2,
+              frameTimestampsSec: hardwarePts.timestampsSec,
+              ptsSource: hardwarePts.source,
+            },
+          };
+        });
+      }
+    } else if (
+      activeSlotFile &&
+      /\.(mp4|m4v|mov)$/i.test(activeSlotFile.name) &&
+      !result.frameLoader
+    ) {
+      const targetFile = activeSlotFile;
+      void extractMp4PtsFromFile(targetFile).then((mp4Pts) => {
+        if (!mp4Pts || mp4Pts.timestampsSec.length < 2) return;
+        if (slot === 'cam1') {
+          if (activeVideoFileCam1Ref.current !== targetFile) return;
+          setClip((prev) => ({
+            ...prev,
+            frameTimestampsSec: mp4Pts.timestampsSec,
+            ptsSource: mp4Pts.source,
+          }));
+        } else {
+          if (activeVideoFileCam2Ref.current !== targetFile) return;
+          setTriangulation((prev) => {
+            const baseClip2 = prev.clipCam2;
+            if (!baseClip2) return prev;
+            return {
+              ...prev,
+              clipCam2: {
+                ...baseClip2,
+                frameTimestampsSec: mp4Pts.timestampsSec,
+                ptsSource: mp4Pts.source,
+              },
+            };
+          });
+        }
+      });
+    }
+
+    const diskBackedSuffix =
+      result.frameLoader?.metadata?.diskBacked || shouldBypassIndexedDBCache(activeSlotFile)
+        ? ' • Large raw file streaming directly from disk (>250 MB — not copied into browser cache)'
+        : '';
+
     if (result.container === 'IMAGE_SEQUENCE') {
       showToast(
         preserveExistingTracks
           ? `${camLabel} Sequence Relinked: ${displayName} (${calculatedFrames} frames)`
           : `${camLabel} Image Sequence Loaded (${calculatedFrames} frames @ ${fpsVal} fps)`,
-        `Default 30 fps — adjust in Clip Settings • ${result.width}×${result.height}`
+        `Default 30 fps — adjust in Clip Settings • ${result.width}×${result.height}${diskBackedSuffix}`
       );
     } else if (result.container === 'IMAGE') {
       showToast(
         preserveExistingTracks
           ? `${camLabel} Image Relinked: ${displayName}`
           : `${camLabel} Image Loaded (${result.width}×${result.height})`,
-        'Single-frame calibration / stereo reference'
+        `Single-frame calibration / stereo reference${diskBackedSuffix}`
       );
     } else {
       showToast(
         preserveExistingTracks
           ? `${camLabel} Relinked: ${displayName} (${calculatedFrames} frames)`
           : `${camLabel} ${result.container} Loaded (${calculatedFrames} frames @ ${fpsVal} fps)`,
-        `${result.tierDescription} • ${result.width}×${result.height}`
+        `${result.tierDescription} • ${result.width}×${result.height}${diskBackedSuffix}`
       );
     }
   };
@@ -1423,6 +1761,102 @@ export const App: React.FC = () => {
       return;
     }
 
+    if (routed.kind === 'tiff-sequence' && routed.zipTiffEntries && routed.zipTiffEntries.length > 0) {
+      replaceFrameLoader(slot, null);
+      setDiag(null);
+      if (slot === 'cam1') {
+        setPendingMrawCam1(null);
+        activeVideoFileCam1Ref.current = rawFile;
+      } else {
+        setPendingMrawCam2(null);
+        activeVideoFileCam2Ref.current = rawFile;
+      }
+      void saveWorkspaceMediaToIndexedDB(slot, rawFile, rawFile.name);
+      try {
+        setTranscodeProgress({ percent: 25, text: `${camLabel}: Indexing ${routed.zipTiffEntries.length} zipped TIFF frames...` });
+        const tiffLoader = TiffSequenceLoader.fromZipEntries(
+          routed.zipTiffEntries,
+          routed.archiveFileName || rawFile.name,
+          30
+        );
+        const meta = await tiffLoader.initialize();
+        setTranscodeProgress(null);
+        commitUnifiedResultToStereoSlot(
+          slot,
+          {
+            tier: 1,
+            tierDescription: `Tier 1E Scientific TIFF ZIP Sequence (${meta.totalFrames} frames @ ${meta.fps} fps, ${meta.bitDepth ?? 16}-bit)`,
+            container: 'TIFF',
+            codecFourCC: `TIFF${meta.bitDepth ?? 16}`,
+            videoUrl: '',
+            frameLoader: tiffLoader,
+            usedCodecBridge: false,
+            width: meta.width,
+            height: meta.height,
+            fps: meta.fps,
+            totalFrames: meta.totalFrames,
+            durationSec: meta.durationSec,
+            diagnosticsSummary: `ZIP TIFF sequence (${meta.totalFrames} frames, ${meta.width}×${meta.height}, ${meta.bitDepth ?? 16}-bit)`,
+          },
+          rawFile.name,
+          preserveExistingTracks,
+          preserveClipTrims
+        );
+      } catch (err: any) {
+        setTranscodeProgress(null);
+        showToast(`${camLabel} TIFF Sequence Error`, err?.message || 'Failed to index zipped TIFF sequence.', 'warning');
+      }
+      return;
+    }
+
+    if (routed.kind === 'photron-pair' && routed.photronPair) {
+      replaceFrameLoader(slot, null);
+      setDiag(null);
+      if (slot === 'cam1') {
+        setPendingMrawCam1(null);
+        activeVideoFileCam1Ref.current = routed.photronPair.mrawFile;
+      } else {
+        setPendingMrawCam2(null);
+        activeVideoFileCam2Ref.current = routed.photronPair.mrawFile;
+      }
+      void saveWorkspaceMediaToIndexedDB(slot, routed.photronPair.mrawFile, routed.photronPair.mrawFile.name);
+      try {
+        setTranscodeProgress({ percent: 25, text: `${camLabel}: Parsing Photron .CIH & .MRAW...` });
+        const mrawLoader = new PhotronMrawLoader(
+          routed.photronPair.mrawFile,
+          routed.photronPair.cihFile,
+          routed.photronPair.mrawFile.name
+        );
+        const meta = await mrawLoader.initialize();
+        setTranscodeProgress(null);
+        commitUnifiedResultToStereoSlot(
+          slot,
+          {
+            tier: 1,
+            tierDescription: `Tier 1F Photron FASTCAM .MRAW (${meta.totalFrames} frames @ ${meta.fps} fps, ${meta.bitDepth ?? 12}-bit)`,
+            container: 'MRAW',
+            codecFourCC: `MRAW${meta.bitDepth ?? 12}`,
+            videoUrl: '',
+            frameLoader: mrawLoader,
+            usedCodecBridge: false,
+            width: meta.width,
+            height: meta.height,
+            fps: meta.fps,
+            totalFrames: meta.totalFrames,
+            durationSec: meta.durationSec,
+            diagnosticsSummary: `Photron .MRAW + sidecar (${meta.totalFrames} frames, ${meta.width}×${meta.height}, ${meta.fps} fps)`,
+          },
+          routed.photronPair.mrawFile.name,
+          preserveExistingTracks,
+          preserveClipTrims
+        );
+      } catch (err: any) {
+        setTranscodeProgress(null);
+        showToast(`${camLabel} Photron MRAW Error`, err?.message || 'Failed to parse Photron .mraw/.cih pair.', 'warning');
+      }
+      return;
+    }
+
     const file = await resolveUploadedFile(rawFile);
     if (slot === 'cam1') {
       activeVideoFileCam1Ref.current = file;
@@ -1485,6 +1919,55 @@ export const App: React.FC = () => {
     await handleUploadStereoSlot('cam2', rawInput);
   };
 
+  // Resolve standalone Photron .mraw via attached .cih/.cihx sidecar or manual sensor specs
+  const resolvePendingMraw = async (
+    slot: 'cam1' | 'cam2',
+    sidecarFile: File | null,
+    manualSpecs?: PhotronHeaderSpec
+  ) => {
+    const pending = slot === 'cam1' ? pendingMrawCam1 : pendingMrawCam2;
+    if (!pending) return;
+    const camLabel = slot === 'cam1' ? 'Camera 1' : 'Camera 2';
+    try {
+      setTranscodeProgress({
+        percent: 30,
+        text: `${camLabel}: Initializing Photron .MRAW (${pending.fileName})...`,
+      });
+      const loader = sidecarFile
+        ? new PhotronMrawLoader(pending.mrawFile, sidecarFile, pending.fileName)
+        : PhotronMrawLoader.fromManualSpecs(pending.mrawFile, manualSpecs!);
+      const meta = await loader.initialize();
+      setTranscodeProgress(null);
+      const loadResult: UniversalVideoLoadResult = {
+        tier: 1,
+        tierDescription: `Tier 1F Photron FASTCAM .MRAW (${meta.totalFrames} frames @ ${meta.fps} fps, ${meta.bitDepth ?? 12}-bit)`,
+        container: 'MRAW',
+        codecFourCC: `MRAW${meta.bitDepth ?? 12}`,
+        videoUrl: '',
+        frameLoader: loader,
+        usedCodecBridge: false,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+        totalFrames: meta.totalFrames,
+        durationSec: meta.durationSec,
+        diagnosticsSummary: `Photron .MRAW (${meta.totalFrames} frames, ${meta.width}×${meta.height}, ${meta.fps} fps)`,
+      };
+      if (analysisMode === '3D') {
+        commitUnifiedResultToStereoSlot(slot, loadResult, pending.fileName);
+      } else {
+        commitUnifiedResultToPrimary(loadResult, pending.fileName, false);
+      }
+    } catch (err: any) {
+      setTranscodeProgress(null);
+      showToast(
+        `${camLabel} Photron .MRAW Error`,
+        err?.message || 'Could not initialize Photron .mraw with the supplied header parameters.',
+        'warning'
+      );
+    }
+  };
+
   // ======================== COMPLETE UNDO / REDO HISTORY ENGINE (DEPTH 100) ========================
   interface HistorySnapshot {
     tracks: Track[];
@@ -1538,7 +2021,462 @@ export const App: React.FC = () => {
     [cloneHistorySnapshot]
   );
 
-  // 3D Point addition from Dual Video Player
+  // Resolve independent per-camera metric calibrations for Cam 1 & Cam 2
+  const resolveCameraMetricsForTri = useCallback(
+    (triCfg: TriangulationConfig): {
+      cam1Metric: CameraMetricCalibration;
+      cam2Metric: CameraMetricCalibration;
+    } => {
+      const cam1Metric: CameraMetricCalibration = triCfg.cam1Metric
+        ? {
+            ...triCfg.cam1Metric,
+            originPx: triCfg.originCam1 || triCfg.cam1Metric.originPx,
+            pxPerMeter: triCfg.pixelsPerMeterCam1 || triCfg.cam1Metric.pxPerMeter || 240,
+          }
+        : buildCameraMetricFromLegacy(
+            triCfg.calibrationCam1,
+            triCfg.originCam1,
+            triCfg.pixelsPerMeterCam1 || 240,
+            0
+          );
+      const cam2Metric: CameraMetricCalibration = triCfg.cam2Metric
+        ? {
+            ...triCfg.cam2Metric,
+            originPx: triCfg.originCam2 || triCfg.cam2Metric.originPx,
+            pxPerMeter: triCfg.pixelsPerMeterCam2 || triCfg.cam2Metric.pxPerMeter || 240,
+          }
+        : buildCameraMetricFromLegacy(
+            triCfg.calibrationCam2,
+            triCfg.originCam2,
+            triCfg.pixelsPerMeterCam2 || 240,
+            0
+          );
+      return { cam1Metric, cam2Metric };
+    },
+    []
+  );
+
+  // Unified Event-Time Fusion across separated stepsCam1 & stepsCam2 streams
+  const fuseTrackStereoStreams = useCallback(
+    (trk: Track, clipCam1: ClipSettings, triCfg: TriangulationConfig) => {
+      const cam2Clip = resolveEffectiveClipCam2(triCfg, clipCam1);
+      const { cam1Metric, cam2Metric } = resolveCameraMetricsForTri(triCfg);
+      const stepsCam1 = trk.stepsCam1 || [];
+      const stepsCam2 = trk.stepsCam2 || [];
+      return fuseStereoCameraStreams({
+        stepsCam1,
+        stepsCam2,
+        cam1Clip: clipCam1,
+        cam2Clip,
+        cam1Metric,
+        cam2Metric,
+        triangulation: triCfg,
+        syncConfig: triCfg.syncConfig,
+        massKg: trk.mass,
+      });
+    },
+    [resolveCameraMetricsForTri]
+  );
+
+  // Strict per-camera 2D observation recorder -> triggers monotonic event-time fusion (no Frame 19 -> 71 jump)
+  const handleRecordStereoObservation = useCallback(
+    (camId: 'cam1' | 'cam2', obs: CameraObservationStep) => {
+      pushHistorySnapshot(`Mark ${camId === 'cam1' ? 'Cam 1' : 'Cam 2'} Point (F:${obs.frame})`);
+      const currentTracks = historyStateRef.current.tracks;
+      const diagBox: {
+        current: {
+          metricParity: TriangulationConfig['metricParity'];
+          cadenceCam1: TriangulationConfig['cadenceCam1'];
+          cadenceCam2: TriangulationConfig['cadenceCam2'];
+        } | null;
+      } = { current: null };
+
+      const nextTracks = currentTracks.map((trk) => {
+        if (trk.id !== activeTrackId) return trk;
+
+        // Seed separated streams lazily from legacy steps if this track hasn't been split yet
+        let existingCam1: CameraObservationStep[] = trk.stepsCam1 ? [...trk.stepsCam1] : [];
+        let existingCam2: CameraObservationStep[] = trk.stepsCam2 ? [...trk.stepsCam2] : [];
+        if (!trk.stepsCam1 && !trk.stepsCam2 && trk.steps.length > 0) {
+          for (const s of trk.steps) {
+            const c1Px = s.cam1?.px ?? s.cam1Px;
+            const c1Py = s.cam1?.py ?? s.cam1Py;
+            if (c1Px !== undefined && c1Py !== undefined && !s.isInterpolated) {
+              existingCam1.push({
+                frame: s.sourceCam1Frame ?? s.frame,
+                px: c1Px,
+                py: c1Py,
+                ptsSec: s.cam1Time,
+              });
+            }
+            const c2Px = s.cam2?.px ?? s.cam2Px;
+            const c2Py = s.cam2?.py ?? s.cam2Py;
+            const f2 = s.sourceCam2Frame ?? s.cam2Frame;
+            if (c2Px !== undefined && c2Py !== undefined && f2 !== undefined && !s.isInterpolated) {
+              existingCam2.push({
+                frame: f2,
+                px: c2Px,
+                py: c2Py,
+                ptsSec: s.cam2Time,
+              });
+            }
+          }
+        }
+
+        if (camId === 'cam1') {
+          existingCam1 = [...existingCam1.filter((o) => o.frame !== obs.frame), obs].sort(
+            (a, b) => a.frame - b.frame
+          );
+        } else {
+          existingCam2 = [...existingCam2.filter((o) => o.frame !== obs.frame), obs].sort(
+            (a, b) => a.frame - b.frame
+          );
+        }
+
+        const nextTrack: Track = {
+          ...trk,
+          stepsCam1: existingCam1,
+          stepsCam2: existingCam2,
+        };
+        const fused = fuseTrackStereoStreams(nextTrack, clip, triangulation);
+        diagBox.current = {
+          metricParity: fused.metricParity,
+          cadenceCam1: fused.cadenceCam1,
+          cadenceCam2: fused.cadenceCam2,
+        };
+
+        return {
+          ...nextTrack,
+          steps: fused.steps,
+        };
+      });
+
+      setTracks(nextTracks);
+
+      if (diagBox.current) {
+        const diag = diagBox.current;
+        setTriangulation((prev) => ({
+          ...prev,
+          metricParity: diag.metricParity,
+          cadenceCam1: diag.cadenceCam1,
+          cadenceCam2: diag.cadenceCam2,
+        }));
+      }
+    },
+    [activeTrackId, clip, fuseTrackStereoStreams, pushHistorySnapshot, triangulation]
+  );
+
+  // Batch 3 (C10): Commit ZNCC Sub-Pixel Auto-Tracked sequence to 2D/6-DOF or 3D stereo streams
+  const handleCommitAutoTrackedPoints = useCallback(
+    (payload: AutoTrackerCommitPayload) => {
+      if (!payload.points || payload.points.length === 0) return;
+
+      const targetTrack = historyStateRef.current.tracks.find((t) => t.id === payload.trackId);
+      if (!targetTrack) return;
+
+      pushHistorySnapshot(
+        `Auto-Track ZNCC (${payload.points.length} pts${
+          analysisMode === '3D' ? ` · ${payload.camera === 'cam1' ? 'Cam 1' : 'Cam 2'}` : ''
+        })`
+      );
+
+      const minF = Math.min(...payload.points.map((p) => p.frame));
+      const maxF = Math.max(...payload.points.map((p) => p.frame));
+      const trackedFrameSet = new Set(payload.points.map((p) => p.frame));
+
+      if (analysisMode === '3D') {
+        let activeDiag: {
+          metricParity: TriangulationConfig['metricParity'];
+          cadenceCam1: TriangulationConfig['cadenceCam1'];
+          cadenceCam2: TriangulationConfig['cadenceCam2'];
+          calibrationWarning?: string;
+        } | null = null;
+
+        const effectiveCam2Clip = resolveEffectiveClipCam2(triangulation, clip);
+        const ptsTable =
+          payload.camera === 'cam1' ? clip.frameTimestampsSec : effectiveCam2Clip.frameTimestampsSec;
+
+        const nextTracks = historyStateRef.current.tracks.map((trk) => {
+          if (trk.id !== payload.trackId) return trk;
+
+          let existingCam1: CameraObservationStep[] = trk.stepsCam1 ? [...trk.stepsCam1] : [];
+          let existingCam2: CameraObservationStep[] = trk.stepsCam2 ? [...trk.stepsCam2] : [];
+          if (!trk.stepsCam1 && !trk.stepsCam2 && trk.steps.length > 0) {
+            for (const s of trk.steps) {
+              const c1Px = s.cam1?.px ?? s.cam1Px;
+              const c1Py = s.cam1?.py ?? s.cam1Py;
+              if (c1Px !== undefined && c1Py !== undefined && !s.isInterpolated) {
+                existingCam1.push({
+                  frame: s.sourceCam1Frame ?? s.frame,
+                  px: c1Px,
+                  py: c1Py,
+                  ptsSec: s.cam1Time,
+                });
+              }
+              const c2Px = s.cam2?.px ?? s.cam2Px;
+              const c2Py = s.cam2?.py ?? s.cam2Py;
+              const f2 = s.sourceCam2Frame ?? s.cam2Frame;
+              if (c2Px !== undefined && c2Py !== undefined && f2 !== undefined && !s.isInterpolated) {
+                existingCam2.push({
+                  frame: f2,
+                  px: c2Px,
+                  py: c2Py,
+                  ptsSec: s.cam2Time,
+                });
+              }
+            }
+          }
+
+          const newObs: CameraObservationStep[] = payload.points.map((pt) => ({
+            frame: pt.frame,
+            px: pt.u,
+            py: pt.v,
+            ptsSec:
+              ptsTable && pt.frame >= 0 && pt.frame < ptsTable.length
+                ? ptsTable[pt.frame]
+                : undefined,
+          }));
+
+          const filterExisting = (list: CameraObservationStep[]) =>
+            list.filter((o) =>
+              payload.replaceExistingInRange
+                ? o.frame < minF || o.frame > maxF
+                : !trackedFrameSet.has(o.frame)
+            );
+
+          if (payload.camera === 'cam1') {
+            existingCam1 = [...filterExisting(existingCam1), ...newObs].sort(
+              (a, b) => a.frame - b.frame
+            );
+          } else {
+            existingCam2 = [...filterExisting(existingCam2), ...newObs].sort(
+              (a, b) => a.frame - b.frame
+            );
+          }
+
+          const nextTrack: Track = {
+            ...trk,
+            stepsCam1: existingCam1,
+            stepsCam2: existingCam2,
+          };
+          const fused = fuseTrackStereoStreams(nextTrack, clip, triangulation);
+          activeDiag = {
+            metricParity: fused.metricParity,
+            cadenceCam1: fused.cadenceCam1,
+            cadenceCam2: fused.cadenceCam2,
+            calibrationWarning: fused.calibrationWarning,
+          };
+          return {
+            ...nextTrack,
+            steps: fused.steps,
+          };
+        });
+
+        setTracks(nextTracks);
+        if (activeDiag) {
+          const diag = activeDiag as {
+            metricParity: TriangulationConfig['metricParity'];
+            cadenceCam1: TriangulationConfig['cadenceCam1'];
+            cadenceCam2: TriangulationConfig['cadenceCam2'];
+            calibrationWarning?: string;
+          };
+          setTriangulation((prev) => ({
+            ...prev,
+            metricParity: diag.metricParity,
+            cadenceCam1: diag.cadenceCam1,
+            cadenceCam2: diag.cadenceCam2,
+          }));
+          if (diag.calibrationWarning) {
+            showToast('3D Calibration Required', diag.calibrationWarning, 'warning');
+          } else {
+            showToast(
+              `ZNCC Auto-Tracker Applied (${payload.points.length} pts)`,
+              `${targetTrack.name} · ${payload.camera === 'cam1' ? 'Camera 1' : 'Camera 2'} stream fused`
+            );
+          }
+        }
+        return;
+      }
+
+      // 2D / 6-DOF track commit
+      const fpsSafe = Math.max(1, clip.fps || 30);
+      const startTimeOffset = clip.startTime || 0;
+      const ptsTable = clip.frameTimestampsSec;
+      const basePts =
+        ptsTable && clip.startFrame >= 0 && clip.startFrame < ptsTable.length
+          ? ptsTable[clip.startFrame]
+          : null;
+
+      const nextTracks = historyStateRef.current.tracks.map((trk) => {
+        if (trk.id !== payload.trackId) return trk;
+
+        const preserved = trk.steps.filter((s) =>
+          payload.replaceExistingInRange
+            ? s.frame < minF || s.frame > maxF
+            : !trackedFrameSet.has(s.frame)
+        );
+
+        const newSteps: PointStep[] = payload.points.map((pt) => {
+          const world = pixelToWorld(pt.u, pt.v, axes, calibration);
+          const time =
+            ptsTable &&
+            basePts !== null &&
+            pt.frame >= 0 &&
+            pt.frame < ptsTable.length &&
+            Number.isFinite(ptsTable[pt.frame])
+              ? ptsTable[pt.frame] - basePts + startTimeOffset
+              : (pt.frame - clip.startFrame) / fpsSafe + startTimeOffset;
+          return {
+            frame: pt.frame,
+            time,
+            px: pt.u,
+            py: pt.v,
+            x: world.x,
+            y: world.y,
+          };
+        });
+
+        const merged = [...preserved, ...newSteps].sort((a, b) => a.frame - b.frame);
+        return {
+          ...trk,
+          steps: computeKinematics(merged, trk.mass),
+        };
+      });
+
+      setTracks(nextTracks);
+      showToast(
+        `ZNCC Auto-Tracker Applied (${payload.points.length} pts)`,
+        `Committed sub-pixel trajectory to ${targetTrack.name}`
+      );
+    },
+    [
+      analysisMode,
+      axes,
+      calibration,
+      clip,
+      fuseTrackStereoStreams,
+      pushHistorySnapshot,
+      showToast,
+      triangulation,
+    ]
+  );
+
+  // Revision #3: One-click Auto-Align Cam 2 Origin to Cam 1 along the shared axis at tau = 0
+  const handleAutoAlignCam2Origin = useCallback(() => {
+    const activeTrk = tracks.find((t) => t.id === activeTrackId);
+    if (!activeTrk) return;
+    const cam1List = activeTrk.stepsCam1 || [];
+    const cam2List = activeTrk.stepsCam2 || [];
+    let firstCam1Px: { px: number; py: number } | null = null;
+    let firstCam2Px: { px: number; py: number } | null = null;
+
+    if (cam1List.length > 0 && cam2List.length > 0) {
+      firstCam1Px = { px: cam1List[0].px, py: cam1List[0].py };
+      firstCam2Px = { px: cam2List[0].px, py: cam2List[0].py };
+    } else {
+      const firstPaired = activeTrk.steps.find(
+        (s) =>
+          (s.cam1?.px ?? s.cam1Px) !== undefined &&
+          (s.cam1?.py ?? s.cam1Py) !== undefined &&
+          (s.cam2?.px ?? s.cam2Px) !== undefined &&
+          (s.cam2?.py ?? s.cam2Py) !== undefined
+      );
+      if (firstPaired) {
+        firstCam1Px = {
+          px: (firstPaired.cam1?.px ?? firstPaired.cam1Px)!,
+          py: (firstPaired.cam1?.py ?? firstPaired.cam1Py)!,
+        };
+        firstCam2Px = {
+          px: (firstPaired.cam2?.px ?? firstPaired.cam2Px)!,
+          py: (firstPaired.cam2?.py ?? firstPaired.cam2Py)!,
+        };
+      }
+    }
+
+    if (!firstCam1Px || !firstCam2Px) {
+      showToast(
+        'Cannot Auto-Align Cam 2 Origin',
+        'Mark at least one overlapping target point in both Camera 1 and Camera 2 first.',
+        'warning'
+      );
+      return;
+    }
+
+    pushHistorySnapshot('Auto-Align Cam 2 Origin to Cam 1 (τ=0)');
+    const { cam1Metric, cam2Metric } = resolveCameraMetricsForTri(triangulation);
+    const alignedCam2Metric = autoAlignCam2OriginToCam1AtTau0(
+      cam1Metric,
+      cam2Metric,
+      firstCam1Px,
+      firstCam2Px,
+      triangulation.method
+    );
+
+    const updatedTri: TriangulationConfig = {
+      ...triangulation,
+      originCam2: { ...alignedCam2Metric.originPx },
+      cam1Metric,
+      cam2Metric: alignedCam2Metric,
+    };
+
+    let activeParity = updatedTri.metricParity;
+    let activeCad1 = updatedTri.cadenceCam1;
+    let activeCad2 = updatedTri.cadenceCam2;
+
+    const nextTracks = historyStateRef.current.tracks.map((trk) => {
+      if ((trk.stepsCam1 && trk.stepsCam1.length > 0) || (trk.stepsCam2 && trk.stepsCam2.length > 0)) {
+        const fused = fuseTrackStereoStreams(trk, clip, updatedTri);
+        if (trk.id === activeTrackId) {
+          activeParity = fused.metricParity;
+          activeCad1 = fused.cadenceCam1;
+          activeCad2 = fused.cadenceCam2;
+        }
+        return { ...trk, steps: fused.steps };
+      }
+      return trk;
+    });
+
+    setTracks(nextTracks);
+    setTriangulation({
+      ...updatedTri,
+      metricParity: activeParity,
+      cadenceCam1: activeCad1,
+      cadenceCam2: activeCad2,
+    });
+
+    showToast(
+      'Cam 2 Origin Aligned to Cam 1 (τ = 0)',
+      `Updated Cam 2 origin to (${alignedCam2Metric.originPx.x.toFixed(1)}, ${alignedCam2Metric.originPx.y.toFixed(1)}) px — shared-axis offset eliminated`
+    );
+  }, [
+    activeTrackId,
+    clip,
+    fuseTrackStereoStreams,
+    pushHistorySnapshot,
+    resolveCameraMetricsForTri,
+    showToast,
+    tracks,
+    triangulation,
+  ]);
+
+  // Revision #2: Unified Event-Time Click-to-Seek from PlotView / TableView -> DualVideoPlayerView
+  const handleSeekStereoEventTime = useCallback(
+    (tauSec: number, cam1Frame?: number, cam2Frame?: number) => {
+      const nextId = stereoSeekSeqRef.current++;
+      setStereoSeekRequest({
+        id: nextId,
+        tauSec,
+        cam1Frame,
+        cam2Frame,
+      });
+      if (cam1Frame !== undefined && Number.isFinite(cam1Frame)) {
+        setCurrentFrame(cam1Frame);
+      }
+    },
+    []
+  );
+
+  // 3D Point addition from Dual Video Player (legacy fallback path)
   const handleAddPoint3D = (newStep: PointStep) => {
     pushHistorySnapshot(`Mark 3D Stereo Point (F:${newStep.frame})`);
     setTracks((prev) =>
@@ -1546,7 +2484,9 @@ export const App: React.FC = () => {
         if (trk.id !== activeTrackId) return trk;
 
         const filtered = trk.steps.filter((s) => s.frame !== newStep.frame);
-        const nextSteps = [...filtered, newStep].sort((a, b) => a.frame - b.frame);
+        const nextSteps = [...filtered, newStep].sort(
+          (a, b) => (a.eventTimeSec ?? a.time) - (b.eventTimeSec ?? b.time)
+        );
         return {
           ...trk,
           steps: computeKinematics3D(nextSteps, trk.mass),
@@ -1632,18 +2572,34 @@ export const App: React.FC = () => {
                   : s.cam2Py;
 
               if (c2x !== undefined && c2y !== undefined) {
-                const { dltCam1, dltCam2 } = buildDefaultDLT(
-                  triangulation.method,
-                  triangulation.pixelsPerMeterCam1,
-                  triangulation.pixelsPerMeterCam2,
-                  triangulation.originCam1,
-                  triangulation.originCam2,
-                  triangulation.baselineMeters,
-                  triangulation.convergenceAngleDeg
+                const dltResolved = resolveCalibratedDLTMatrices(triangulation);
+                if (!dltResolved.valid || !dltResolved.dltCam1 || !dltResolved.dltCam2) {
+                  return {
+                    ...s,
+                    px: c1x,
+                    py: c1y,
+                    cam1: { px: c1x, py: c1y },
+                    cam2: { px: c2x, py: c2y },
+                    cam1Px: c1x,
+                    cam1Py: c1y,
+                    cam2Px: c2x,
+                    cam2Py: c2y,
+                    x: Number.NaN,
+                    y: Number.NaN,
+                    z: Number.NaN,
+                    rejected: true,
+                    residual: undefined,
+                    triangulationResidual: undefined,
+                  };
+                }
+                const tri = triangulateDLT(
+                  c1x,
+                  c1y,
+                  dltResolved.dltCam1,
+                  c2x,
+                  c2y,
+                  dltResolved.dltCam2
                 );
-                const dlt1 = triangulation.dltCam1 || dltCam1;
-                const dlt2 = triangulation.dltCam2 || dltCam2;
-                const tri = triangulateDLT(c1x, c1y, dlt1, c2x, c2y, dlt2);
                 if (tri) {
                   return {
                     ...s,
@@ -1658,10 +2614,28 @@ export const App: React.FC = () => {
                     x: tri.x,
                     y: tri.y,
                     z: tri.z,
+                    rejected: false,
                     residual: tri.residual,
                     triangulationResidual: tri.residual,
                   };
                 }
+                return {
+                  ...s,
+                  px: c1x,
+                  py: c1y,
+                  cam1: { px: c1x, py: c1y },
+                  cam2: { px: c2x, py: c2y },
+                  cam1Px: c1x,
+                  cam1Py: c1y,
+                  cam2Px: c2x,
+                  cam2Py: c2y,
+                  x: Number.NaN,
+                  y: Number.NaN,
+                  z: Number.NaN,
+                  rejected: true,
+                  residual: undefined,
+                  triangulationResidual: undefined,
+                };
               }
 
               const worldFallback = pixelToWorld(c1x, c1y, axes, calibration);
@@ -1704,16 +2678,43 @@ export const App: React.FC = () => {
 
   const handleDeletePoint = (frame: number) => {
     const activeTrack = historyStateRef.current.tracks.find((t) => t.id === activeTrackId);
-    if (!activeTrack?.steps.some((s) => s.frame === frame)) return;
+    const targetStep = activeTrack?.steps.find((s) => s.frame === frame);
+    if (!targetStep) return;
 
     pushHistorySnapshot(`Delete Point (F:${frame})`);
     setTracks((prev) =>
       prev.map((trk) => {
         if (trk.id !== activeTrackId) return trk;
+        if (
+          analysisMode === '3D' &&
+          ((trk.stepsCam1 && trk.stepsCam1.length > 0) ||
+            (trk.stepsCam2 && trk.stepsCam2.length > 0))
+        ) {
+          const nextCam1 = (trk.stepsCam1 || []).filter(
+            (o) => o.frame !== (targetStep.sourceCam1Frame ?? frame)
+          );
+          const nextCam2 =
+            targetStep.sourceCam2Frame !== undefined
+              ? (trk.stepsCam2 || []).filter((o) => o.frame !== targetStep.sourceCam2Frame)
+              : trk.stepsCam2 || [];
+          const updatedTrk: Track = {
+            ...trk,
+            stepsCam1: nextCam1,
+            stepsCam2: nextCam2,
+          };
+          const fused = fuseTrackStereoStreams(updatedTrk, clip, triangulation);
+          return {
+            ...updatedTrk,
+            steps: fused.steps,
+          };
+        }
         const filtered = trk.steps.filter((s) => s.frame !== frame);
         return {
           ...trk,
-          steps: analysisMode === '3D' ? computeKinematics3D(filtered, trk.mass) : computeKinematics(filtered, trk.mass),
+          steps:
+            analysisMode === '3D'
+              ? computeKinematics3D(filtered, trk.mass)
+              : computeKinematics(filtered, trk.mass),
         };
       })
     );
@@ -1740,6 +2741,32 @@ export const App: React.FC = () => {
         setTracks((prevTracks) =>
           prevTracks.map((trk) => {
             if (trk.id !== activeTrackId || trk.steps.length === 0) return trk;
+            const targetStep =
+              trk.steps.find((s) => s.frame === currentFrame) ||
+              trk.steps[trk.steps.length - 1];
+            // Fix H5: Route 3D stereo tracks through the exact same stepsCam1/stepsCam2 + fuseTrackStereoStreams path as handleDeletePoint
+            if (
+              analysisMode === '3D' &&
+              ((trk.stepsCam1 && trk.stepsCam1.length > 0) ||
+                (trk.stepsCam2 && trk.stepsCam2.length > 0))
+            ) {
+              const targetCam1Frame = targetStep.sourceCam1Frame ?? targetStep.frame;
+              const nextCam1 = (trk.stepsCam1 || []).filter((o) => o.frame !== targetCam1Frame);
+              const nextCam2 =
+                targetStep.sourceCam2Frame !== undefined
+                  ? (trk.stepsCam2 || []).filter((o) => o.frame !== targetStep.sourceCam2Frame)
+                  : trk.stepsCam2 || [];
+              const updatedTrk: Track = {
+                ...trk,
+                stepsCam1: nextCam1,
+                stepsCam2: nextCam2,
+              };
+              const fused = fuseTrackStereoStreams(updatedTrk, clip, triangulation);
+              return {
+                ...updatedTrk,
+                steps: fused.steps,
+              };
+            }
             const hasCur = trk.steps.some((s) => s.frame === currentFrame);
             const filtered = hasCur
               ? trk.steps.filter((s) => s.frame !== currentFrame)
@@ -1756,7 +2783,7 @@ export const App: React.FC = () => {
       }
       return prevUndo;
     });
-  }, [activeTrackId, analysisMode, cloneHistorySnapshot, currentFrame]);
+  }, [activeTrackId, analysisMode, clip, cloneHistorySnapshot, currentFrame, triangulation]);
 
   const handleRedoLastPoint = useCallback(() => {
     setRedoStack((prevRedo) => {
@@ -1774,12 +2801,18 @@ export const App: React.FC = () => {
 
   // Helper to build current canonical SavedProjectData snapshot
   const buildCurrentProjectSnapshot = useCallback(() => {
+    const layoutSplitRatios: LayoutSplitRatios = {
+      leftPaneWidthPct,
+      topRightHeightPct,
+      leftTopHeightPct,
+    };
     return serializeProject({
       analysisMode,
       experimentTitle: currentExp.title,
       currentExpId: currentExp.id,
       activeTrackId,
       currentFrame,
+      currentFrameCam2,
       isSynthetic,
       syntheticType: currentExp.syntheticType,
       videoUrl,
@@ -1795,12 +2828,14 @@ export const App: React.FC = () => {
       tracks,
       graphConfig,
       sixDofState,
+      layoutSplitRatios,
     });
   }, [
     analysisMode,
     currentExp,
     activeTrackId,
     currentFrame,
+    currentFrameCam2,
     isSynthetic,
     videoUrl,
     videoUrlCam2,
@@ -1811,6 +2846,9 @@ export const App: React.FC = () => {
     tracks,
     graphConfig,
     sixDofState,
+    leftPaneWidthPct,
+    topRightHeightPct,
+    leftTopHeightPct,
   ]);
 
   // Requirement 7 & 9: Export & Save Project (.trk JSON & LocalStorage + IndexedDB)
@@ -1843,8 +2881,17 @@ export const App: React.FC = () => {
     const link = document.createElement('a');
     link.href = url;
     link.download = filename;
+    link.style.display = 'none';
+    document.body.appendChild(link);
     link.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(link);
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }, 5000);
 
     const totalPts = tracks.reduce((acc, t) => acc + t.steps.length, 0);
     showToast(
@@ -1867,6 +2914,7 @@ export const App: React.FC = () => {
         currentExpId: currentExp.id,
         activeTrackId,
         currentFrame,
+        currentFrameCam2,
         isSynthetic,
         syntheticType: currentExp.syntheticType,
         videoUrl,
@@ -1882,13 +2930,24 @@ export const App: React.FC = () => {
         tracks,
         graphConfig,
         sixDofState,
+        layoutSplitRatios: {
+          leftPaneWidthPct,
+          topRightHeightPct,
+          leftTopHeightPct,
+        },
       });
 
       const totalPts = tracks.reduce((acc, t) => acc + t.steps.length, 0);
-      if (result.omittedVideos && result.omittedVideos.length > 0) {
+      if (result.ramGuardTriggered) {
         showToast(
-          'ZIP Bundle Saved — Large Video(s) Omitted (>150 MB)',
-          `Skipped: ${result.omittedVideos.join(', ')}. Use Folder Export (Chrome/Edge) to stream full-size footage directly to disk.`,
+          'ZIP Saved Without Media — 400 MB Browser RAM Guard Active',
+          `Skipped: ${(result.omittedVideos || []).join(', ')}. Use Local Folder Export (streams directly to disk) or Lightweight .trk Export to avoid browser memory exhaustion.`,
+          'warning'
+        );
+      } else if (result.omittedVideos && result.omittedVideos.length > 0) {
+        showToast(
+          'ZIP Bundle Saved — Large Video(s) Omitted',
+          `Skipped: ${result.omittedVideos.join(', ')}. Use Local Folder Export to stream full-size footage directly to disk.`,
           'warning'
         );
       } else {
@@ -1910,6 +2969,7 @@ export const App: React.FC = () => {
     currentExp,
     activeTrackId,
     currentFrame,
+    currentFrameCam2,
     isSynthetic,
     videoUrl,
     videoUrlCam2,
@@ -1920,6 +2980,9 @@ export const App: React.FC = () => {
     tracks,
     graphConfig,
     sixDofState,
+    leftPaneWidthPct,
+    topRightHeightPct,
+    leftTopHeightPct,
     showToast,
   ]);
 
@@ -1942,6 +3005,56 @@ export const App: React.FC = () => {
           if (slot === 'cam1') activeVideoFileCam1Ref.current = file;
           else activeVideoFileCam2Ref.current = file;
           replaceFrameLoader(slot, seqLoader);
+          registerBlobUrl('', slot);
+          if (slot === 'cam1') setVideoUrl('');
+          else setVideoUrlCam2('');
+          setIsSynthetic(false);
+          if (slot === 'cam1' && !restoredClip) {
+            setClip((prev) => ({
+              ...prev,
+              fps: meta.fps,
+              totalFrames: meta.totalFrames,
+              endFrame: Math.max(0, meta.totalFrames - 1),
+            }));
+          }
+          return;
+        }
+
+        if (routed.kind === 'tiff-sequence' && routed.zipTiffEntries && routed.zipTiffEntries.length > 0) {
+          const tiffLoader = TiffSequenceLoader.fromZipEntries(
+            routed.zipTiffEntries,
+            routed.archiveFileName || file.name,
+            restoredClip?.fps || 30
+          );
+          const meta = await tiffLoader.initialize();
+          if (slot === 'cam1') activeVideoFileCam1Ref.current = file;
+          else activeVideoFileCam2Ref.current = file;
+          replaceFrameLoader(slot, tiffLoader);
+          registerBlobUrl('', slot);
+          if (slot === 'cam1') setVideoUrl('');
+          else setVideoUrlCam2('');
+          setIsSynthetic(false);
+          if (slot === 'cam1' && !restoredClip) {
+            setClip((prev) => ({
+              ...prev,
+              fps: meta.fps,
+              totalFrames: meta.totalFrames,
+              endFrame: Math.max(0, meta.totalFrames - 1),
+            }));
+          }
+          return;
+        }
+
+        if (routed.kind === 'photron-pair' && routed.photronPair) {
+          const mrawLoader = new PhotronMrawLoader(
+            routed.photronPair.mrawFile,
+            routed.photronPair.cihFile,
+            routed.photronPair.mrawFile.name
+          );
+          const meta = await mrawLoader.initialize();
+          if (slot === 'cam1') activeVideoFileCam1Ref.current = routed.photronPair.mrawFile;
+          else activeVideoFileCam2Ref.current = routed.photronPair.mrawFile;
+          replaceFrameLoader(slot, mrawLoader);
           registerBlobUrl('', slot);
           if (slot === 'cam1') setVideoUrl('');
           else setVideoUrlCam2('');
@@ -2022,6 +3135,11 @@ export const App: React.FC = () => {
       bundledVideoCam2?: File,
       sourceLabel = 'Project'
     ) => {
+      // Revision #4: Abort any active DualFrameDecodeBarrier playback loop & dispose existing raw frame loaders BEFORE hydrating
+      activeDualPlaybackAbortRef.current?.();
+      replaceFrameLoader('cam1', null);
+      replaceFrameLoader('cam2', null);
+
       // 1. Restore Analysis Mode ('2D', '3D', or '6DOF') & Layout
       if (
         data.analysisMode === '2D' ||
@@ -2036,17 +3154,31 @@ export const App: React.FC = () => {
         }
       }
 
-      // 2. Restore Tracks & Active Track ID
-      if (Array.isArray(data.tracks) && data.tracks.length > 0) {
-        setTracks(data.tracks);
-        const targetTrackId =
-          data.activeTrackId && data.tracks.some((t) => t.id === data.activeTrackId)
-            ? data.activeTrackId
-            : data.tracks[0].id;
-        setActiveTrackId(targetTrackId);
+      // Restore pane splitter ratios if persisted
+      if (data.layoutSplitRatios) {
+        const { leftPaneWidthPct: lw, topRightHeightPct: trh, leftTopHeightPct: lth } =
+          data.layoutSplitRatios;
+        if (typeof lw === 'number' && Number.isFinite(lw)) {
+          updateLeftPaneWidth(lw);
+        }
+        if (typeof trh === 'number' && Number.isFinite(trh)) {
+          updateTopRightHeight(trh);
+        }
+        if (typeof lth === 'number' && Number.isFinite(lth)) {
+          updateLeftTopHeight(lth);
+        }
       }
 
-      // 3. Restore Calibration, Axes, Triangulation, Clip, 6-DOF Survey State, and Current Frame
+      // 2. Restore Tracks & Active Track ID (Fix C11: ALWAYS replace tracks even when data.tracks is empty [])
+      const restoredTracks = Array.isArray(data.tracks) ? data.tracks : [];
+      setTracks(restoredTracks);
+      const targetTrackId =
+        data.activeTrackId && restoredTracks.some((t) => t.id === data.activeTrackId)
+          ? data.activeTrackId
+          : restoredTracks[0]?.id || 'track-1';
+      setActiveTrackId(targetTrackId);
+
+      // 3. Restore Calibration, Axes, Triangulation, Clip, 6-DOF Survey State, and Current Frames (Cam 1 & Cam 2)
       if (data.triangulation) setTriangulation(data.triangulation);
       if (data.calibration) setCalibration(data.calibration);
       if (data.axes) setAxes(data.axes);
@@ -2061,6 +3193,20 @@ export const App: React.FC = () => {
         setCurrentFrame(targetFrame);
       }
 
+      const restoredClipCam2 = data.cam2Clip || data.triangulation?.clipCam2 || data.camera2?.clip;
+      const rawTargetFrameCam2 =
+        data.currentFrameCam2 !== undefined && Number.isFinite(data.currentFrameCam2)
+          ? data.currentFrameCam2
+          : restoredClipCam2?.startFrame ?? 0;
+      const targetFrameCam2 = restoredClipCam2
+        ? Math.max(
+            restoredClipCam2.startFrame,
+            Math.min(restoredClipCam2.endFrame, Math.round(rawTargetFrameCam2))
+          )
+        : Math.max(0, Math.round(rawTargetFrameCam2));
+      setCurrentFrameCam2(targetFrameCam2);
+      setRestoredFrameCam2({ id: Date.now(), frame: targetFrameCam2 });
+
       // 4. Restore Graph Configuration
       if (data.graphConfig) {
         const restoredGraph = { ...DEFAULT_GRAPH_CONFIG, ...data.graphConfig };
@@ -2073,6 +3219,12 @@ export const App: React.FC = () => {
       }
 
       // 5. Restore Experiment Metadata & Video Streams (Sample / Bundled / IndexedDB Cache)
+      // Explicitly clear pending MRAW/codec diagnostics from any previously opened project
+      setPendingMrawCam1(null);
+      setPendingMrawCam2(null);
+      setCodecDiagnosticCam1(null);
+      setCodecDiagnosticCam2(null);
+
       const matchedSample = SAMPLE_EXPERIMENTS.find((s) => s.id === data.currentExpId);
       if (bundledVideoCam1) {
         setPendingRelinkCam1Name(null);
@@ -2081,17 +3233,20 @@ export const App: React.FC = () => {
       } else if (matchedSample) {
         setPendingRelinkCam1Name(null);
         setPendingRelinkCam2Name(null);
+        activeVideoFileCam1Ref.current = null;
+        activeVideoFileCam2Ref.current = null;
         replaceFrameLoader('cam1', null);
         replaceFrameLoader('cam2', null);
-        setCodecDiagnosticCam1(null);
-        setCodecDiagnosticCam2(null);
+        registerBlobUrl(matchedSample.videoUrl || '', 'cam1');
+        registerBlobUrl(matchedSample.videoUrlCam2 || '', 'cam2');
         setVideoUrl(matchedSample.videoUrl);
         setVideoUrlCam2(matchedSample.videoUrlCam2 || '');
         setIsSynthetic(Boolean(matchedSample.syntheticType));
       } else if (data.camera1?.videoUrl && !data.camera1.videoUrl.startsWith('blob:')) {
         setPendingRelinkCam1Name(null);
+        activeVideoFileCam1Ref.current = null;
         replaceFrameLoader('cam1', null);
-        setCodecDiagnosticCam1(null);
+        registerBlobUrl(data.camera1.videoUrl, 'cam1');
         setVideoUrl(data.camera1.videoUrl);
         setIsSynthetic(Boolean(data.isSynthetic));
       } else {
@@ -2105,7 +3260,11 @@ export const App: React.FC = () => {
           setPendingRelinkCam1Name(null);
           await restoreVideoFileToSlot(cachedCam1File, 'cam1', data.clip);
         } else {
-          // Keep synthetic telemetry canvas active so trajectories, vectors & graphs render cleanly
+          // Fix C11: Explicitly clear any ghost video from the previously loaded project
+          activeVideoFileCam1Ref.current = null;
+          replaceFrameLoader('cam1', null);
+          registerBlobUrl('', 'cam1');
+          setVideoUrl('');
           setIsSynthetic(true);
           const relinkName =
             data.videoMetadata?.fileName ||
@@ -2115,7 +3274,6 @@ export const App: React.FC = () => {
         }
       }
 
-      const restoredClipCam2 = data.triangulation?.clipCam2 || data.camera2?.clip;
       if (bundledVideoCam2) {
         setPendingRelinkCam2Name(null);
         await saveWorkspaceMediaToIndexedDB('cam2', bundledVideoCam2, data.currentExpId);
@@ -2123,8 +3281,9 @@ export const App: React.FC = () => {
       } else if (data.analysisMode === '3D' && !matchedSample) {
         if (data.camera2?.videoUrl && !data.camera2.videoUrl.startsWith('blob:')) {
           setPendingRelinkCam2Name(null);
+          activeVideoFileCam2Ref.current = null;
           replaceFrameLoader('cam2', null);
-          setCodecDiagnosticCam2(null);
+          registerBlobUrl(data.camera2.videoUrl, 'cam2');
           setVideoUrlCam2(data.camera2.videoUrl);
         } else {
           const cachedCam2File = await findCachedVideoForProject(
@@ -2135,17 +3294,29 @@ export const App: React.FC = () => {
           if (cachedCam2File) {
             setPendingRelinkCam2Name(null);
             await restoreVideoFileToSlot(cachedCam2File, 'cam2', restoredClipCam2);
-          } else if (!data.isSynthetic) {
-            const relinkCam2Name =
-              data.videoMetadataCam2?.fileName ||
-              data.camera2?.videoName ||
-              'cam2_video.mp4';
-            setPendingRelinkCam2Name(relinkCam2Name);
           } else {
-            setPendingRelinkCam2Name(null);
+            // Fix C11: Explicitly clear any ghost Cam 2 video when missing/pending relink
+            activeVideoFileCam2Ref.current = null;
+            replaceFrameLoader('cam2', null);
+            registerBlobUrl('', 'cam2');
+            setVideoUrlCam2('');
+            if (!data.isSynthetic) {
+              const relinkCam2Name =
+                data.videoMetadataCam2?.fileName ||
+                data.camera2?.videoName ||
+                'cam2_video.mp4';
+              setPendingRelinkCam2Name(relinkCam2Name);
+            } else {
+              setPendingRelinkCam2Name(null);
+            }
           }
         }
-      } else {
+      } else if (!matchedSample) {
+        // Non-3D project: explicitly clear any stale Cam 2 media & loaders
+        activeVideoFileCam2Ref.current = null;
+        replaceFrameLoader('cam2', null);
+        registerBlobUrl('', 'cam2');
+        setVideoUrlCam2('');
         setPendingRelinkCam2Name(null);
       }
 
@@ -2181,7 +3352,15 @@ export const App: React.FC = () => {
         `${ptCount} telemetry steps restored • Active Track: ${data.activeTrackId || data.tracks?.[0]?.id || 'track-1'}`
       );
     },
-    [layout, replaceFrameLoader, restoreVideoFileToSlot, showToast]
+    [
+      layout,
+      replaceFrameLoader,
+      restoreVideoFileToSlot,
+      showToast,
+      updateLeftPaneWidth,
+      updateLeftTopHeight,
+      updateTopRightHeight,
+    ]
   );
 
   // Keep a live ref to handleUploadVideo so handleOpenProjectFile never suffers from stale closures
@@ -2462,6 +3641,21 @@ export const App: React.FC = () => {
         return;
       }
 
+      // 4c. Quick Capture Active Viewport to PDF Report Queue (Ctrl+Shift+S / Cmd+Shift+S)
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleCaptureCurrentVideoSnapshotItem().then((snap) => {
+          if (snap) {
+            setReportSnapshots((prev) => [...prev, snap]);
+            showToast(
+              `Snapshot Queued (Frame ${snap.frameIndex ?? currentFrame})`,
+              'Added via Ctrl+Shift+S — open PDF Report Builder to review.'
+            );
+          }
+        });
+        return;
+      }
+
       // 5. Tools & Overlays toggles + Workflow Focus Presets (single-key shortcuts without Ctrl/Cmd/Alt)
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         const key = e.key.toLowerCase();
@@ -2511,6 +3705,8 @@ export const App: React.FC = () => {
     handleUndoLastPoint,
     handleRedoLastPoint,
     handleNudgeCurrentPoint,
+    handleCaptureCurrentVideoSnapshotItem,
+    showToast,
   ]);
 
   // Global Ctrl+V Clipboard Image Paste into Active Viewport (2D/6-DOF or Last Focused 3D Stereo Camera)
@@ -2583,11 +3779,22 @@ export const App: React.FC = () => {
 
   const handleClearTrackPoints = () => {
     const activeTrack = historyStateRef.current.tracks.find((t) => t.id === activeTrackId);
-    if (!activeTrack || activeTrack.steps.length === 0) return;
+    if (
+      !activeTrack ||
+      (activeTrack.steps.length === 0 &&
+        !(activeTrack.stepsCam1 && activeTrack.stepsCam1.length > 0) &&
+        !(activeTrack.stepsCam2 && activeTrack.stepsCam2.length > 0))
+    ) {
+      return;
+    }
 
     pushHistorySnapshot('Clear Track Points');
     setTracks((prev) =>
-      prev.map((trk) => (trk.id === activeTrackId ? { ...trk, steps: [] } : trk))
+      prev.map((trk) =>
+        trk.id === activeTrackId
+          ? { ...trk, steps: [], stepsCam1: [], stepsCam2: [] }
+          : trk
+      )
     );
   };
 
@@ -2605,90 +3812,279 @@ export const App: React.FC = () => {
     setTracks((prev) => refreshAllTrackKinematics(prev, updated, calibration));
   };
 
-  // 3D Triangulation Calibration updates
+  // 3D Triangulation Calibration updates (re-fuses separated Cam 1 & Cam 2 streams or legacy DLT pairs)
   const handleSaveTriangulation = (updatedConfig: TriangulationConfig) => {
     pushHistorySnapshot('Update 3D Stereo Calibration');
-    setTriangulation(updatedConfig);
 
-    // Re-triangulate all existing steps with new calibration parameters
-    const { dltCam1, dltCam2 } = buildDefaultDLT(
-      updatedConfig.method,
-      updatedConfig.pixelsPerMeterCam1,
-      updatedConfig.pixelsPerMeterCam2,
-      updatedConfig.originCam1,
-      updatedConfig.originCam2,
-      updatedConfig.baselineMeters,
-      updatedConfig.convergenceAngleDeg
-    );
+    const dltResolved = resolveCalibratedDLTMatrices(updatedConfig);
+    let calibrationWarning: string | undefined = dltResolved.valid ? undefined : dltResolved.error;
 
-    const dlt1 = updatedConfig.dltCam1 || dltCam1;
-    const dlt2 = updatedConfig.dltCam2 || dltCam2;
+    let activeParity = updatedConfig.metricParity;
+    let activeCad1 = updatedConfig.cadenceCam1;
+    let activeCad2 = updatedConfig.cadenceCam2;
 
-    setTracks((prev) =>
-      prev.map((trk) => {
-        const recomputedSteps = trk.steps.map((step) => {
-          if (
-            step.cam1Px !== undefined &&
-            step.cam1Py !== undefined &&
-            step.cam2Px !== undefined &&
-            step.cam2Py !== undefined
-          ) {
-            const tri = triangulateDLT(
-              step.cam1Px,
-              step.cam1Py,
-              dlt1,
-              step.cam2Px,
-              step.cam2Py,
-              dlt2
-            );
-            if (tri) {
-              const err3D =
-                step.referenceX != null && step.referenceY != null && step.referenceZ != null
-                  ? Math.hypot(tri.x - step.referenceX, tri.y - step.referenceY, tri.z - step.referenceZ)
-                  : null;
-              return {
-                ...step,
-                x: tri.x,
-                y: tri.y,
-                z: tri.z,
-                residual: tri.residual,
-                triangulationResidual: tri.residual,
-                reconstructionError3D: err3D,
-              };
-            }
+    const nextTracks = historyStateRef.current.tracks.map((trk) => {
+      if (
+        (trk.stepsCam1 && trk.stepsCam1.length > 0) ||
+        (trk.stepsCam2 && trk.stepsCam2.length > 0)
+      ) {
+        const fused = fuseTrackStereoStreams(trk, clip, updatedConfig);
+        if (trk.id === activeTrackId) {
+          activeParity = fused.metricParity;
+          activeCad1 = fused.cadenceCam1;
+          activeCad2 = fused.cadenceCam2;
+          if (fused.calibrationWarning) {
+            calibrationWarning = fused.calibrationWarning;
           }
-          return step;
-        });
-
+        }
         return {
           ...trk,
-          steps: computeKinematics3D(recomputedSteps, trk.mass),
+          steps: fused.steps,
         };
-      })
-    );
+      }
+
+      const recomputedSteps = trk.steps.map((step) => {
+        if (
+          step.cam1Px !== undefined &&
+          step.cam1Py !== undefined &&
+          step.cam2Px !== undefined &&
+          step.cam2Py !== undefined
+        ) {
+          if (!dltResolved.valid || !dltResolved.dltCam1 || !dltResolved.dltCam2) {
+            return {
+              ...step,
+              x: Number.NaN,
+              y: Number.NaN,
+              z: Number.NaN,
+              rejected: true,
+              residual: undefined,
+              triangulationResidual: undefined,
+              reconstructionError3D: null,
+            };
+          }
+          const tri = triangulateDLT(
+            step.cam1Px,
+            step.cam1Py,
+            dltResolved.dltCam1,
+            step.cam2Px,
+            step.cam2Py,
+            dltResolved.dltCam2
+          );
+          if (tri) {
+            const err3D =
+              step.referenceX != null && step.referenceY != null && step.referenceZ != null
+                ? Math.hypot(tri.x - step.referenceX, tri.y - step.referenceY, tri.z - step.referenceZ)
+                : null;
+            return {
+              ...step,
+              x: tri.x,
+              y: tri.y,
+              z: tri.z,
+              rejected: false,
+              residual: tri.residual,
+              triangulationResidual: tri.residual,
+              reconstructionError3D: err3D,
+            };
+          }
+          return {
+            ...step,
+            x: Number.NaN,
+            y: Number.NaN,
+            z: Number.NaN,
+            rejected: true,
+            residual: undefined,
+            triangulationResidual: undefined,
+            reconstructionError3D: null,
+          };
+        }
+        return step;
+      });
+
+      const validOnly = recomputedSteps.filter((st) => !st.rejected && Number.isFinite(st.x) && Number.isFinite(st.y));
+      const kinValid = computeKinematics3D(validOnly, trk.mass);
+      const kinByFrame = new Map<number, PointStep>();
+      for (const kv of kinValid) kinByFrame.set(kv.frame, kv);
+      const mergedSteps = recomputedSteps.map((st) => (st.rejected ? st : kinByFrame.get(st.frame) || st));
+
+      return {
+        ...trk,
+        steps: mergedSteps,
+      };
+    });
+
+    setTracks(nextTracks);
+    setTriangulation((prev) => ({
+      ...prev,
+      ...updatedConfig,
+      calibrated:
+        updatedConfig.method === 'convergent-stereo' || updatedConfig.calibrationMode === 'empirical_measured'
+          ? dltResolved.valid
+          : updatedConfig.calibrated,
+      metricParity: activeParity,
+      cadenceCam1: activeCad1,
+      cadenceCam2: activeCad2,
+    }));
+
+    if (calibrationWarning) {
+      showToast('Uncalibrated 3D DLT Configuration', calibrationWarning, 'warning');
+    }
   };
 
-  // Unified Clip Settings & Stereo Sync Save Propagation (single source of truth)
+  // Functional partial update for triangulation so concurrent Cam 2 metadata/PTS updates
+  // are never overwritten by a stale render closure (Fix H3 / App.tsx:3994)
+  const handleUpdateTriangulationPartial = useCallback(
+    (updates: Partial<TriangulationConfig>) => {
+      const latestBase = historyStateRef.current.triangulation;
+      const merged: TriangulationConfig = {
+        ...latestBase,
+        ...updates,
+        ...(updates.clipCam2
+          ? {
+              clipCam2: {
+                ...(latestBase.clipCam2 || createIndependentDefaultClip(updates.clipCam2.fps || latestBase.fpsCam2 || 30, updates.clipCam2.totalFrames || 10000)),
+                ...updates.clipCam2,
+              },
+            }
+          : {}),
+      };
+      handleSaveTriangulation(merged);
+    },
+    [clip, activeTrackId]
+  );
+
+  // Pure per-camera metadata hydration from <video onLoadedMetadata> (Fix C4).
+  // NEVER sets userTrimmed: true and NEVER clones into or touches the opposite camera.
+  const handleHydrateCameraMetadata = useCallback(
+    (camId: 'cam1' | 'cam2', meta: { totalFrames: number; playbackFps?: number }) => {
+      const safeTotal = Math.max(1, Math.round(meta.totalFrames || 1));
+      const maxFrameIdx = safeTotal - 1;
+      const safePlaybackFps =
+        meta.playbackFps && Number.isFinite(meta.playbackFps) && meta.playbackFps > 0
+          ? meta.playbackFps
+          : undefined;
+
+      if (camId === 'cam1') {
+        setClip((prev) => {
+          const isUninitialized =
+            !prev.userTrimmed &&
+            (!prev.initialized || (prev.totalFrames === 10000 && prev.endFrame === 9999));
+          const nextStart = isUninitialized
+            ? 0
+            : Math.max(0, Math.min(maxFrameIdx, prev.startFrame));
+          const nextEnd = isUninitialized
+            ? maxFrameIdx
+            : Math.max(nextStart, Math.min(maxFrameIdx, prev.endFrame));
+          const nextPlaybackFps = isUninitialized && safePlaybackFps ? safePlaybackFps : prev.playbackFps;
+
+          if (
+            prev.initialized &&
+            prev.totalFrames === safeTotal &&
+            prev.startFrame === nextStart &&
+            prev.endFrame === nextEnd &&
+            prev.playbackFps === nextPlaybackFps
+          ) {
+            return prev;
+          }
+
+          return {
+            ...prev,
+            startFrame: nextStart,
+            endFrame: nextEnd,
+            totalFrames: safeTotal,
+            playbackFps: nextPlaybackFps,
+            initialized: true,
+          };
+        });
+        return;
+      }
+
+      setTriangulation((prev) => {
+        const existing = prev.clipCam2;
+        const baseFps2 = existing?.fps || prev.fpsCam2 || safePlaybackFps || 30;
+        const base = existing ?? createIndependentDefaultClip(baseFps2, safeTotal);
+        const isUninitialized =
+          !existing ||
+          (!existing.userTrimmed &&
+            (!existing.initialized || (existing.totalFrames === 10000 && existing.endFrame === 9999)));
+        const nextStart = isUninitialized
+          ? 0
+          : Math.max(0, Math.min(maxFrameIdx, base.startFrame));
+        const nextEnd = isUninitialized
+          ? maxFrameIdx
+          : Math.max(nextStart, Math.min(maxFrameIdx, base.endFrame));
+        const nextPlaybackFps =
+          isUninitialized && safePlaybackFps ? safePlaybackFps : base.playbackFps;
+
+        if (
+          existing?.initialized &&
+          existing.totalFrames === safeTotal &&
+          existing.startFrame === nextStart &&
+          existing.endFrame === nextEnd &&
+          existing.playbackFps === nextPlaybackFps
+        ) {
+          return prev;
+        }
+
+        return {
+          ...prev,
+          clipCam2: {
+            ...base,
+            startFrame: nextStart,
+            endFrame: nextEnd,
+            totalFrames: safeTotal,
+            playbackFps: nextPlaybackFps,
+            initialized: true,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  // Unified Clip Settings & Stereo Sync Save Propagation (strict Cam 1 / Cam 2 isolation)
   const handleSaveClipAndSyncSettings = (
     clipUpdates: Partial<ClipSettings>,
     triUpdates?: Partial<TriangulationConfig>
   ) => {
     pushHistorySnapshot('Update Clip & Sync Settings');
 
-    const nextClip: ClipSettings = {
-      ...clip,
-      ...clipUpdates,
-      userTrimmed: true,
-    };
+    // Exclude display-only `timeUnit` from trim detection so saving Cam 2 or Sync never marks Cam 1 userTrimmed
+    const cam1TrimKeys = Object.keys(clipUpdates || {}).filter((k) => k !== 'timeUnit');
+    const cam1Touched = cam1TrimKeys.length > 0;
+    const timeUnitChanged =
+      clipUpdates?.timeUnit !== undefined && clipUpdates.timeUnit !== clip.timeUnit;
+
+    const nextClip: ClipSettings = cam1Touched
+      ? {
+          ...clip,
+          ...clipUpdates,
+          userTrimmed: true,
+          initialized: true,
+        }
+      : timeUnitChanged
+      ? {
+          ...clip,
+          timeUnit: clipUpdates.timeUnit,
+        }
+      : clip;
+
+    const latestTri = historyStateRef.current.triangulation;
     const nextFps1 = Math.max(0.001, nextClip.fps || 30);
+    // Preserve Cam 2's independent FPS & clip settings unless explicitly updated in triUpdates
+    const existingClipCam2 = latestTri.clipCam2;
+    const cam2Touched = Boolean(triUpdates?.clipCam2);
     const nextFps2 = Math.max(
       0.001,
-      triUpdates?.fpsCam2 ?? triUpdates?.clipCam2?.fps ?? triangulation.fpsCam2 ?? nextFps1
+      triUpdates?.clipCam2?.fps ??
+        triUpdates?.fpsCam2 ??
+        existingClipCam2?.fps ??
+        latestTri.fpsCam2 ??
+        30
     );
 
     const nextSync = normalizeStereoSyncConfig(
       {
-        ...triangulation.syncConfig,
+        ...latestTri.syncConfig,
         ...(triUpdates?.syncConfig || {}),
         fpsCam1: nextFps1,
         fpsCam2: nextFps2,
@@ -2697,119 +4093,190 @@ export const App: React.FC = () => {
       nextFps2
     );
 
+    // NEVER clone Cam 1 clip into Cam 2 when Cam 2 was not touched
+    const nextClipCam2: ClipSettings | undefined = cam2Touched
+      ? {
+          ...(existingClipCam2 ??
+            createIndependentDefaultClip(
+              nextFps2,
+              triUpdates!.clipCam2!.totalFrames ?? 10000
+            )),
+          ...triUpdates!.clipCam2!,
+          fps: nextFps2,
+          userTrimmed: true,
+          initialized: true,
+        }
+      : existingClipCam2
+      ? { ...existingClipCam2 }
+      : undefined;
+
     const mergedTri: TriangulationConfig = {
-      ...triangulation,
+      ...latestTri,
       ...(triUpdates || {}),
       fpsCam1: nextFps1,
       fpsCam2: nextFps2,
       syncConfig: nextSync,
+      ...(nextClipCam2 ? { clipCam2: nextClipCam2 } : {}),
     };
 
-    const nextClipCam2 = resolveEffectiveClipCam2(mergedTri, nextClip);
-    if (triUpdates?.clipCam2 || triangulation.clipCam2 || analysisMode === '3D') {
-      mergedTri.clipCam2 = {
-        ...nextClipCam2,
-        fps: nextFps2,
-        userTrimmed: true,
-      };
+    if (cam1Touched) {
+      setClip(nextClip);
+      setCurrentFrame((curr) =>
+        Math.max(nextClip.startFrame, Math.min(nextClip.endFrame, curr))
+      );
+    } else if (timeUnitChanged) {
+      setClip((prev) => ({ ...prev, timeUnit: clipUpdates.timeUnit }));
     }
 
-    setClip(nextClip);
-    setTriangulation(mergedTri);
+    let activeParity = mergedTri.metricParity;
+    let activeCad1 = mergedTri.cadenceCam1;
+    let activeCad2 = mergedTri.cadenceCam2;
 
-    // Keep currentFrame safely inside active Cam 1 clip bounds
-    setCurrentFrame((curr) =>
-      Math.max(nextClip.startFrame, Math.min(nextClip.endFrame, curr))
-    );
-
-    // Recalculate all track timestamps, DLT 3D positions (in 3D mode), and kinematics
+    // Recalculate all track timestamps, unified event-time fusion (or legacy DLT), and kinematics
     if (analysisMode === '3D') {
-      const { dltCam1, dltCam2 } = buildDefaultDLT(
-        mergedTri.method,
-        mergedTri.pixelsPerMeterCam1,
-        mergedTri.pixelsPerMeterCam2,
-        mergedTri.originCam1,
-        mergedTri.originCam2,
-        mergedTri.baselineMeters,
-        mergedTri.convergenceAngleDeg
-      );
-      const dlt1 = mergedTri.dltCam1 || dltCam1;
-      const dlt2 = mergedTri.dltCam2 || dltCam2;
+      const effectiveCam2Clip = resolveEffectiveClipCam2(mergedTri, nextClip);
+      const dltResolved = resolveCalibratedDLTMatrices(mergedTri);
+      let calibrationWarning: string | undefined = dltResolved.valid ? undefined : dltResolved.error;
 
-      setTracks((prev) =>
-        prev.map((trk) => {
-          const recomputedSteps = trk.steps.map((step) => {
-            const t1 =
-              frameToPhysicalTestTime(step.frame, nextSync.anchorFrameCam1, nextFps1) +
-              (nextClip.startTime || 0);
-            const f2 =
-              step.cam2Frame ??
-              mapCam1ToCam2(
-                step.frame,
-                nextSync.anchorFrameCam1,
-                nextSync.anchorFrameCam2,
-                nextFps1,
-                nextFps2,
-                nextClipCam2.totalFrames,
-                nextClipCam2.startFrame,
-                nextClipCam2.endFrame
-              ).frameCam2;
-            const t2 =
-              frameToPhysicalTestTime(f2, nextSync.anchorFrameCam2, nextFps2) +
-              (nextClipCam2.startTime || 0);
-
-            const c1Px = step.cam1?.px ?? step.cam1Px;
-            const c1Py = step.cam1?.py ?? step.cam1Py;
-            const c2Px = step.cam2?.px ?? step.cam2Px;
-            const c2Py = step.cam2?.py ?? step.cam2Py;
-
-            if (
-              c1Px !== undefined &&
-              c1Py !== undefined &&
-              c2Px !== undefined &&
-              c2Py !== undefined
-            ) {
-              const tri = triangulateDLT(c1Px, c1Py, dlt1, c2Px, c2Py, dlt2);
-              if (tri) {
-                const err3D =
-                  step.referenceX != null && step.referenceY != null && step.referenceZ != null
-                    ? Math.hypot(
-                        tri.x - step.referenceX,
-                        tri.y - step.referenceY,
-                        tri.z - step.referenceZ
-                      )
-                    : null;
-                return {
-                  ...step,
-                  time: t1,
-                  cam1Time: t1,
-                  cam2Time: t2,
-                  cam2Frame: f2,
-                  x: tri.x,
-                  y: tri.y,
-                  z: tri.z,
-                  residual: tri.residual,
-                  triangulationResidual: tri.residual,
-                  reconstructionError3D: err3D,
-                };
-              }
+      const nextTracks = historyStateRef.current.tracks.map((trk) => {
+        if (
+          (trk.stepsCam1 && trk.stepsCam1.length > 0) ||
+          (trk.stepsCam2 && trk.stepsCam2.length > 0)
+        ) {
+          const fused = fuseTrackStereoStreams(trk, nextClip, mergedTri);
+          if (trk.id === activeTrackId) {
+            activeParity = fused.metricParity;
+            activeCad1 = fused.cadenceCam1;
+            activeCad2 = fused.cadenceCam2;
+            if (fused.calibrationWarning) {
+              calibrationWarning = fused.calibrationWarning;
             }
+          }
+          return {
+            ...trk,
+            steps: fused.steps,
+          };
+        }
 
+        const recomputedSteps = trk.steps.map((step) => {
+          const t1 =
+            frameToPhysicalTestTime(step.frame, nextSync.anchorFrameCam1, nextFps1) +
+            (nextClip.startTime || 0);
+          const f2 =
+            step.cam2Frame ??
+            mapCam1ToCam2(
+              step.frame,
+              nextSync.anchorFrameCam1,
+              nextSync.anchorFrameCam2,
+              nextFps1,
+              nextFps2,
+              effectiveCam2Clip.totalFrames,
+              effectiveCam2Clip.startFrame,
+              effectiveCam2Clip.endFrame
+            ).frameCam2;
+          const t2 =
+            frameToPhysicalTestTime(f2, nextSync.anchorFrameCam2, nextFps2) +
+            (effectiveCam2Clip.startTime || 0);
+
+          const c1Px = step.cam1?.px ?? step.cam1Px;
+          const c1Py = step.cam1?.py ?? step.cam1Py;
+          const c2Px = step.cam2?.px ?? step.cam2Px;
+          const c2Py = step.cam2?.py ?? step.cam2Py;
+
+          if (
+            c1Px !== undefined &&
+            c1Py !== undefined &&
+            c2Px !== undefined &&
+            c2Py !== undefined
+          ) {
+            if (!dltResolved.valid || !dltResolved.dltCam1 || !dltResolved.dltCam2) {
+              return {
+                ...step,
+                time: t1,
+                cam1Time: t1,
+                cam2Time: t2,
+                cam2Frame: f2,
+                x: Number.NaN,
+                y: Number.NaN,
+                z: Number.NaN,
+                rejected: true,
+                residual: undefined,
+                triangulationResidual: undefined,
+                reconstructionError3D: null,
+              };
+            }
+            const tri = triangulateDLT(
+              c1Px,
+              c1Py,
+              dltResolved.dltCam1,
+              c2Px,
+              c2Py,
+              dltResolved.dltCam2
+            );
+            if (tri) {
+              const err3D =
+                step.referenceX != null && step.referenceY != null && step.referenceZ != null
+                  ? Math.hypot(
+                      tri.x - step.referenceX,
+                      tri.y - step.referenceY,
+                      tri.z - step.referenceZ
+                    )
+                  : null;
+              return {
+                ...step,
+                time: t1,
+                cam1Time: t1,
+                cam2Time: t2,
+                cam2Frame: f2,
+                x: tri.x,
+                y: tri.y,
+                z: tri.z,
+                rejected: false,
+                residual: tri.residual,
+                triangulationResidual: tri.residual,
+                reconstructionError3D: err3D,
+              };
+            }
             return {
               ...step,
               time: t1,
               cam1Time: t1,
               cam2Time: t2,
               cam2Frame: f2,
+              x: Number.NaN,
+              y: Number.NaN,
+              z: Number.NaN,
+              rejected: true,
+              residual: undefined,
+              triangulationResidual: undefined,
+              reconstructionError3D: null,
             };
-          });
+          }
 
           return {
-            ...trk,
-            steps: computeKinematics3D(recomputedSteps, trk.mass),
+            ...step,
+            time: t1,
+            cam1Time: t1,
+            cam2Time: t2,
+            cam2Frame: f2,
           };
-        })
-      );
+        });
+
+        const validOnly = recomputedSteps.filter((st) => !st.rejected && Number.isFinite(st.x) && Number.isFinite(st.y));
+        const kinValid = computeKinematics3D(validOnly, trk.mass);
+        const kinByFrame = new Map<number, PointStep>();
+        for (const kv of kinValid) kinByFrame.set(kv.frame, kv);
+        const mergedSteps = recomputedSteps.map((st) => (st.rejected ? st : kinByFrame.get(st.frame) || st));
+
+        return {
+          ...trk,
+          steps: mergedSteps,
+        };
+      });
+      setTracks(nextTracks);
+      if (calibrationWarning) {
+        showToast('Uncalibrated 3D DLT Configuration', calibrationWarning, 'warning');
+      }
     } else {
       setTracks((prev) =>
         prev.map((trk) => {
@@ -2824,6 +4291,25 @@ export const App: React.FC = () => {
         })
       );
     }
+
+    setTriangulation((prev) => ({
+      ...prev,
+      ...(triUpdates || {}),
+      fpsCam1: nextFps1,
+      fpsCam2: nextFps2,
+      syncConfig: nextSync,
+      ...(cam2Touched && nextClipCam2
+        ? {
+            clipCam2: {
+              ...(prev.clipCam2 || {}),
+              ...nextClipCam2,
+            },
+          }
+        : {}),
+      metricParity: activeParity,
+      cadenceCam1: activeCad1,
+      cadenceCam2: activeCad2,
+    }));
   };
 
   // Track management
@@ -2881,7 +4367,9 @@ export const App: React.FC = () => {
       analysisMode,
       graphConfig,
       'defense',
-      's'
+      's',
+      triangulation,
+      triangulation.syncConfig?.irigOriginIso || aviLoader?.metadata?.irigTiming?.triggerTimecode
     );
 
     const blob = new Blob([csvStr], { type: 'text/csv;charset=utf-8;' });
@@ -2889,8 +4377,17 @@ export const App: React.FC = () => {
     const link = document.createElement('a');
     link.href = url;
     link.download = `${activeTrack.name}_certified_defense_telemetry.csv`;
+    link.style.display = 'none';
+    document.body.appendChild(link);
     link.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(link);
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }, 5000);
   };
 
   const activeTrackObj = tracks.find((t) => t.id === activeTrackId) || tracks[0];
@@ -3077,11 +4574,20 @@ export const App: React.FC = () => {
             tracks={tracks}
             activeTrackId={activeTrackId}
             onAddPoint3D={handleAddPoint3D}
+            onRecordStereoObservation={handleRecordStereoObservation}
+            onAutoAlignCam2Origin={handleAutoAlignCam2Origin}
+            stereoSeekRequest={stereoSeekRequest}
+            restoredFrameCam2={restoredFrameCam2}
+            onCurrentFrameCam2Change={setCurrentFrameCam2}
+            onRegisterPlaybackAbort={(fn) => {
+              activeDualPlaybackAbortRef.current = fn;
+            }}
             onDeletePoint={handleDeletePoint}
             clip={clip}
-            onUpdateClip={(updates) => setClip((prev) => ({ ...prev, ...updates }))}
+            onUpdateClip={(updates) => handleSaveClipAndSyncSettings(updates)}
+            onHydrateCameraMetadata={handleHydrateCameraMetadata}
             triangulation={triangulation}
-            onUpdateTriangulation={(updates) => handleSaveTriangulation({ ...triangulation, ...updates })}
+            onUpdateTriangulation={handleUpdateTriangulationPartial}
             currentFrame={currentFrame}
             onFrameChange={setCurrentFrame}
             videoUrlCam1={videoUrl}
@@ -3092,6 +4598,14 @@ export const App: React.FC = () => {
             codecDiagnosticCam2={codecDiagnosticCam2}
             onClearCodecDiagnosticCam1={() => setCodecDiagnosticCam1(null)}
             onClearCodecDiagnosticCam2={() => setCodecDiagnosticCam2(null)}
+            pendingMrawCam1={pendingMrawCam1}
+            pendingMrawCam2={pendingMrawCam2}
+            onAttachMrawSidecarCam1={(cihFile) => resolvePendingMraw('cam1', cihFile)}
+            onAttachMrawSidecarCam2={(cihFile) => resolvePendingMraw('cam2', cihFile)}
+            onApplyMrawManualSpecsCam1={(specs) => resolvePendingMraw('cam1', null, specs)}
+            onApplyMrawManualSpecsCam2={(specs) => resolvePendingMraw('cam2', null, specs)}
+            onDismissPendingMrawCam1={() => setPendingMrawCam1(null)}
+            onDismissPendingMrawCam2={() => setPendingMrawCam2(null)}
             activePasteTargetCam={active3DPasteCam}
             onActiveCameraChange={setActive3DPasteCam}
             onUploadCam1={handleUploadCam1}
@@ -3112,6 +4626,10 @@ export const App: React.FC = () => {
             onRegisterSnapshotGetter={(getter) => {
               snapshotGetterRef.current = getter;
             }}
+            onRegisterBatchFrameExtractor={(extractor) => {
+              batchFrameExtractorRef.current = extractor;
+            }}
+            onSnapToReport={handleSnapToReport}
           />
         ) : (
           <VideoPlayerView
@@ -3119,6 +4637,10 @@ export const App: React.FC = () => {
             aviLoader={aviLoader}
             codecDiagnostic={codecDiagnosticCam1}
             onClearCodecDiagnostic={() => setCodecDiagnosticCam1(null)}
+            pendingMraw={pendingMrawCam1}
+            onAttachMrawSidecar={(cihFile) => resolvePendingMraw('cam1', cihFile)}
+            onApplyMrawManualSpecs={(specs) => resolvePendingMraw('cam1', null, specs)}
+            onDismissPendingMraw={() => setPendingMrawCam1(null)}
             isSynthetic={isSynthetic}
             syntheticType={currentExp.syntheticType || currentExp.id}
             fileName={currentExp.title}
@@ -3151,6 +4673,10 @@ export const App: React.FC = () => {
             onRegisterSnapshotGetter={(getter) => {
               snapshotGetterRef.current = getter;
             }}
+            onRegisterBatchFrameExtractor={(extractor) => {
+              batchFrameExtractorRef.current = extractor;
+            }}
+            onSnapToReport={handleSnapToReport}
           />
         )}
       </div>
@@ -3212,6 +4738,7 @@ export const App: React.FC = () => {
         onOpenCalibrationModal={() => setIsCalModalOpen(true)}
         onOpenTriangulationModal={() => setIsTriModalOpen(true)}
         onOpenMonocular6DoFModal={() => setIsMonocular6DoFOpen(true)}
+        onOpenAutoTracker={() => setIsAutoTrackerOpen(true)}
         graphConfig={graphConfig}
         onUpdateGraphConfig={handleUpdateGraphConfig}
         layout={layout}
@@ -3359,6 +4886,10 @@ export const App: React.FC = () => {
                     onSelectFrame={setCurrentFrame}
                     showVectors={showVectors}
                     showTrails={showTrails}
+                    onSnapToReport={handleSnapToReport}
+                    onRegister3DSnapshotGetter={(getter) => {
+                      spatial3DSnapshotGetterRef.current = getter;
+                    }}
                   />
                 </div>
               </>
@@ -3379,6 +4910,9 @@ export const App: React.FC = () => {
                     activeTrackId={activeTrackId}
                     currentFrame={currentFrame}
                     onSelectFrame={setCurrentFrame}
+                    onSelectEventTime={
+                      analysisMode === '3D' ? handleSeekStereoEventTime : undefined
+                    }
                     graphConfig={graphConfig}
                     onUpdateGraphConfig={handleUpdateGraphConfig}
                     analysisMode={normMetrologyMode}
@@ -3386,6 +4920,10 @@ export const App: React.FC = () => {
                     onOpenMetrologyAudit={(panel) => {
                       setMetrologyAuditPanel(panel);
                       setIsMetrologyAuditOpen(true);
+                    }}
+                    onSnapToReport={handleSnapToReport}
+                    onRegisterGraphSnapshotGetter={(getter) => {
+                      graphSnapshotGetterRef.current = getter;
                     }}
                   />
                 </div>
@@ -3407,7 +4945,15 @@ export const App: React.FC = () => {
                     clip={clip}
                     analysisMode={analysisMode}
                     graphConfig={graphConfig}
+                    triangulation={triangulation}
+                    irigOriginIso={
+                      triangulation.syncConfig?.irigOriginIso ||
+                      aviLoader?.metadata?.irigTiming?.triggerTimecode
+                    }
                     onSelectFrame={setCurrentFrame}
+                    onSelectEventTime={
+                      analysisMode === '3D' ? handleSeekStereoEventTime : undefined
+                    }
                     onDeletePoint={handleDeletePoint}
                   />
                 </div>
@@ -3461,6 +5007,10 @@ export const App: React.FC = () => {
                         onSelectFrame={setCurrentFrame}
                         showVectors={showVectors}
                         showTrails={showTrails}
+                        onSnapToReport={handleSnapToReport}
+                        onRegister3DSnapshotGetter={(getter) => {
+                          spatial3DSnapshotGetterRef.current = getter;
+                        }}
                       />
                     </div>
                   </div>
@@ -3510,6 +5060,10 @@ export const App: React.FC = () => {
                           onSelectFrame={setCurrentFrame}
                           showVectors={showVectors}
                           showTrails={showTrails}
+                          onSnapToReport={handleSnapToReport}
+                          onRegister3DSnapshotGetter={(getter) => {
+                            spatial3DSnapshotGetterRef.current = getter;
+                          }}
                         />
                       </div>
                     </div>
@@ -3575,7 +5129,15 @@ export const App: React.FC = () => {
                         clip={clip}
                         analysisMode={analysisMode}
                         graphConfig={graphConfig}
+                        triangulation={triangulation}
+                        irigOriginIso={
+                          triangulation.syncConfig?.irigOriginIso ||
+                          aviLoader?.metadata?.irigTiming?.triggerTimecode
+                        }
                         onSelectFrame={setCurrentFrame}
+                        onSelectEventTime={
+                          analysisMode === '3D' ? handleSeekStereoEventTime : undefined
+                        }
                         onDeletePoint={handleDeletePoint}
                       />
                     </div>
@@ -3606,6 +5168,9 @@ export const App: React.FC = () => {
                           activeTrackId={activeTrackId}
                           currentFrame={currentFrame}
                           onSelectFrame={setCurrentFrame}
+                          onSelectEventTime={
+                            analysisMode === '3D' ? handleSeekStereoEventTime : undefined
+                          }
                           graphConfig={graphConfig}
                           onUpdateGraphConfig={handleUpdateGraphConfig}
                           analysisMode={normMetrologyMode}
@@ -3613,6 +5178,10 @@ export const App: React.FC = () => {
                           onOpenMetrologyAudit={(panel) => {
                             setMetrologyAuditPanel(panel);
                             setIsMetrologyAuditOpen(true);
+                          }}
+                          onSnapToReport={handleSnapToReport}
+                          onRegisterGraphSnapshotGetter={(getter) => {
+                            graphSnapshotGetterRef.current = getter;
                           }}
                         />
                       </div>
@@ -3650,7 +5219,15 @@ export const App: React.FC = () => {
                               clip={clip}
                               analysisMode={analysisMode}
                               graphConfig={graphConfig}
+                              triangulation={triangulation}
+                              irigOriginIso={
+                                triangulation.syncConfig?.irigOriginIso ||
+                                aviLoader?.metadata?.irigTiming?.triggerTimecode
+                              }
                               onSelectFrame={setCurrentFrame}
+                              onSelectEventTime={
+                                analysisMode === '3D' ? handleSeekStereoEventTime : undefined
+                              }
                               onDeletePoint={handleDeletePoint}
                             />
                           </div>
@@ -3740,6 +5317,8 @@ export const App: React.FC = () => {
         onSave={handleSaveClipAndSyncSettings}
         is3D={analysisMode === '3D'}
         triangulation={triangulation}
+        irigCam1={aviLoader?.metadata?.irigTiming}
+        irigCam2={aviLoaderCam2?.metadata?.irigTiming}
       />
 
       <TrackManagerModal
@@ -3758,6 +5337,7 @@ export const App: React.FC = () => {
         onClose={() => setIsTriModalOpen(false)}
         triangulation={triangulation}
         onSave={handleSaveTriangulation}
+        defaultFpsCam1={clip.fps}
       />
 
       <HelpModal
@@ -3784,24 +5364,67 @@ export const App: React.FC = () => {
         onClose={() => setIsShortcutsModalOpen(false)}
       />
 
-      <ExperimentReportModal
+      <DefenseReportBuilderModal
         isOpen={isReportModalOpen}
         onClose={() => setIsReportModalOpen(false)}
         experimentTitle={currentExp.title}
         tracks={tracks}
         activeTrackId={activeTrackId}
-        onSelectTrack={setActiveTrackId}
         clip={clip}
         calibration={calibration}
         axes={axes}
-        videoSnapshotUrl={videoSnapshotUrl}
-        videoUrl={videoUrl}
         analysisMode={analysisMode}
         triangulation={triangulation}
-        onUpdateTriangulation={handleSaveTriangulation}
-        currentFrame={currentFrame}
-        onSeekFrame={setCurrentFrame}
-        onCaptureSnapshot={() => (snapshotGetterRef.current ? snapshotGetterRef.current() : null)}
+        graphConfig={graphConfig}
+        media={
+          {
+            fileNameCam1: currentExp.title,
+            fileNameCam2: aviLoaderCam2?.metadata?.fileName,
+            containerCam1: aviLoader?.metadata?.sourceKind,
+            containerCam2: aviLoaderCam2?.metadata?.sourceKind,
+            widthCam1: aviLoader?.metadata?.width,
+            heightCam1: aviLoader?.metadata?.height,
+            widthCam2: aviLoaderCam2?.metadata?.width,
+            heightCam2: aviLoaderCam2?.metadata?.height,
+            bitDepthCam1: aviLoader?.metadata?.bitDepth,
+            bitDepthCam2: aviLoaderCam2?.metadata?.bitDepth,
+            irigOriginIso:
+              triangulation.syncConfig?.irigOriginIso ||
+              aviLoader?.metadata?.irigTiming?.triggerTimecode,
+            irigResidualSec: triangulation.syncConfig?.subFrameResidualSec,
+          } as ReportMediaSummary
+        }
+        frameMetaCam1={aviLoader?.metadata ?? null}
+        frameMetaCam2={aviLoaderCam2?.metadata ?? null}
+        snapshots={reportSnapshots}
+        onAddSnapshots={handleAddReportSnapshots}
+        onUpdateSnapshot={handleUpdateReportSnapshot}
+        onRemoveSnapshot={handleRemoveReportSnapshot}
+        onReorderSnapshot={handleReorderReportSnapshot}
+        onClearSnapshots={handleClearReportSnapshots}
+        onApplyLayoutToAllSnapshots={handleApplyLayoutToAllSnapshots}
+        onCaptureCurrentVideo={handleCaptureCurrentVideoSnapshotItem}
+        onExtractFrameAt={(frameIdx) =>
+          batchFrameExtractorRef.current
+            ? batchFrameExtractorRef.current(frameIdx)
+            : Promise.resolve(videoSnapshotUrl)
+        }
+        onCaptureCurrentGraphs={() =>
+          graphSnapshotGetterRef.current
+            ? graphSnapshotGetterRef.current()
+            : Promise.resolve([])
+        }
+        onCapture3DPlot={() =>
+          spatial3DSnapshotGetterRef.current
+            ? spatial3DSnapshotGetterRef.current()
+            : Promise.resolve(null)
+        }
+        onExportComplete={({ pageCount, rowCount, snapCount }) => {
+          showToast(
+            `Official Technical PDF Exported (${pageCount} pages)`,
+            `${rowCount} telemetry rows · ${snapCount} visual figures included.`
+          );
+        }}
       />
 
       <Monocular6DoFModal
@@ -3832,6 +5455,24 @@ export const App: React.FC = () => {
             'Telemetry loaded into tracks (M wrt L, M wrt A, L wrt A) with Aerospace NED convention'
           );
         }}
+      />
+
+      <AutoTrackerModal
+        isOpen={isAutoTrackerOpen}
+        onClose={() => setIsAutoTrackerOpen(false)}
+        analysisMode={analysisMode}
+        tracks={tracks}
+        activeTrackId={activeTrackId}
+        currentFrame={currentFrame}
+        currentFrameCam2={currentFrameCam2}
+        clipCam1={clip}
+        clipCam2={resolveEffectiveClipCam2(triangulation, clip)}
+        frameSourceCam1={aviLoader}
+        frameSourceCam2={aviLoaderCam2}
+        videoUrlCam1={videoUrl}
+        videoUrlCam2={videoUrlCam2}
+        isSynthetic={isSynthetic}
+        onCommitTrackedPoints={handleCommitAutoTrackedPoints}
       />
 
       <MetrologyAuditModal

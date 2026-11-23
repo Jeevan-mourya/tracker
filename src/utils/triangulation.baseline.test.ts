@@ -55,6 +55,9 @@ describe('Batch 0: Baseline Triangulation Deterministic Fixture', () => {
 
     const p1 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, defaultDLT.dltCam1);
     const p2 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, defaultDLT.dltCam2);
+    expect(p1).not.toBeNull();
+    expect(p2).not.toBeNull();
+    if (!p1 || !p2) return;
 
     const reconstructed = triangulateDLT(p1.u, p1.v, defaultDLT.dltCam1, p2.u, p2.v, defaultDLT.dltCam2);
 

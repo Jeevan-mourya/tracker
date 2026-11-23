@@ -21,20 +21,39 @@ import {
   ZoomOut,
   Move,
   RotateCcw,
+  Camera,
 } from 'lucide-react';
 import { ACCEPTED_VIDEO_ACCEPT_STRING, normalizeVideoUrl } from '../utils/videoFormats';
 import { formatHighSpeedTime } from '../utils/highSpeedCameras';
+import type { ReportSnapshotItem } from '../utils/reportNarrativeBuilder';
+import {
+  drawDetachedVideoFrameToContext,
+  encodeCanvasToReportJpeg,
+} from '../utils/reportSnapshotUtils';
 
 import { FormatsModalTab } from './SupportedFormatsModal';
 import { mediaDiagnostics } from '../utils/mediaDiagnostics';
-import { CodecDiagnosticNotice, UnifiedFrameSource } from '../video/unifiedFrameSource';
+import {
+  CodecDiagnosticNotice,
+  DisplayToneMapConfig,
+  PendingMrawDescriptor,
+  UnifiedFrameSource,
+} from '../video/unifiedFrameSource';
+import type { PhotronHeaderSpec } from '../video/photronMrawLoader';
+import { createLinearToneMap } from '../video/rawToneMapper';
 import { CodecDiagnosticCard } from './CodecDiagnosticCard';
+import { RawToneMapPopover } from './RawToneMapPopover';
+import { PhotronMrawSidecarCard } from './PhotronMrawSidecarCard';
 
 interface VideoPlayerViewProps {
   videoUrl: string;
   aviLoader?: UnifiedFrameSource | null;
   codecDiagnostic?: CodecDiagnosticNotice | null;
   onClearCodecDiagnostic?: () => void;
+  pendingMraw?: PendingMrawDescriptor | null;
+  onAttachMrawSidecar?: (cihFile: File) => void | Promise<void>;
+  onApplyMrawManualSpecs?: (specs: PhotronHeaderSpec) => void | Promise<void>;
+  onDismissPendingMraw?: () => void;
   isSynthetic: boolean;
   syntheticType?: string;
   fileName?: string;
@@ -68,6 +87,8 @@ interface VideoPlayerViewProps {
   onBeginHistoryAction?: (label: string) => void;
   onNudgeCurrentPoint?: (dpx: number, dpy: number) => void;
   onRegisterSnapshotGetter?: (getter: () => string | null) => void;
+  onRegisterBatchFrameExtractor?: (extractor: (frameIndex: number) => Promise<string | null>) => void;
+  onSnapToReport?: (snap: Omit<ReportSnapshotItem, 'id' | 'included' | 'layout'>) => void;
 }
 
 type DragTarget =
@@ -83,6 +104,10 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
   aviLoader,
   codecDiagnostic = null,
   onClearCodecDiagnostic,
+  pendingMraw = null,
+  onAttachMrawSidecar,
+  onApplyMrawManualSpecs,
+  onDismissPendingMraw,
   isSynthetic,
   syntheticType,
   tracks,
@@ -116,6 +141,8 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
   onUploadVideo,
   onOpenFormatsModal,
   onRegisterSnapshotGetter,
+  onRegisterBatchFrameExtractor,
+  onSnapToReport,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -145,6 +172,19 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
   const isSingleFrameSource = Boolean(
     clip.totalFrames <= 1 || clip.endFrame <= clip.startFrame || aviLoader?.metadata?.isSingleFrame
   );
+  const [toneMapState, setToneMapState] = useState<DisplayToneMapConfig | null>(
+    () => (aviLoader?.supportsToneMapping && aviLoader.getToneMap ? aviLoader.getToneMap() : null)
+  );
+  const [toneMapVersion, setToneMapVersion] = useState<number>(0);
+
+  useEffect(() => {
+    if (aviLoader?.supportsToneMapping && aviLoader.getToneMap) {
+      setToneMapState(aviLoader.getToneMap());
+      setToneMapVersion((v) => v + 1);
+    } else {
+      setToneMapState(null);
+    }
+  }, [aviLoader]);
 
   // Capture composite snapshot (video frame + tracking marks & overlays) for PDF reports
   const captureSnapshot = useCallback((): string | null => {
@@ -182,16 +222,141 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     // 2. Draw canvas overlays (points, vectors, axes, calibration stick, synthetic lab scene)
     ctx.drawImage(canvas, 0, 0);
 
-    try {
-      return offscreen.toDataURL('image/png');
-    } catch {
-      return null;
-    }
+    return encodeCanvasToReportJpeg(offscreen, 1600, 0.9)?.dataUrl ?? null;
   }, [isSynthetic, isGif, isChunkedAvi]);
 
   useEffect(() => {
     onRegisterSnapshotGetter?.(captureSnapshot);
   }, [captureSnapshot, onRegisterSnapshotGetter]);
+
+  // Zero-disturbance offscreen batch keyframe extractor for Official Word-Style PDF Reports
+  const extractFrameSnapshotAt = useCallback(
+    async (targetFrame: number): Promise<string | null> => {
+      if (targetFrame === currentFrame) {
+        return captureSnapshot();
+      }
+      const w = canvasSize.width || 640;
+      const h = canvasSize.height || 480;
+      const offscreen = document.createElement('canvas');
+      offscreen.width = w;
+      offscreen.height = h;
+      const ctx = offscreen.getContext('2d');
+      if (!ctx) return null;
+
+      ctx.fillStyle = '#0F172A';
+      ctx.fillRect(0, 0, w, h);
+
+      let drewBase = false;
+      if (isChunkedAvi && aviLoader) {
+        try {
+          const bmp = await aviLoader.getFrame(targetFrame);
+          if (bmp) {
+            ctx.drawImage(bmp, 0, 0, w, h);
+            drewBase = true;
+          }
+        } catch {
+          // fallback to getFrameImageData
+        }
+        if (!drewBase && aviLoader.getFrameImageData) {
+          try {
+            const imgData = await aviLoader.getFrameImageData(targetFrame);
+            if (imgData) {
+              const tmp = document.createElement('canvas');
+              tmp.width = imgData.width;
+              tmp.height = imgData.height;
+              tmp.getContext('2d')?.putImageData(imgData, 0, 0);
+              ctx.drawImage(tmp, 0, 0, w, h);
+              drewBase = true;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } else if (!isSynthetic && videoUrl) {
+        const playbackContainerFps =
+          clip.playbackFps || (clip.fps > 240 ? 30 : Math.max(1, clip.fps));
+        drewBase = await drawDetachedVideoFrameToContext({
+          videoUrl: normalizeVideoUrl(videoUrl),
+          targetFrame,
+          containerFps: playbackContainerFps,
+          ctx,
+          dx: 0,
+          dy: 0,
+          dw: w,
+          dh: h,
+        });
+      }
+
+      if (!drewBase) {
+        return captureSnapshot();
+      }
+
+      // Draw trajectory trails & active frame reticle onto offscreen canvas
+      for (const track of tracks) {
+        if (!track.visible || track.steps.length === 0) continue;
+        const ptsUpToFrame = track.steps.filter((s) => s.frame <= targetFrame);
+        if (showTrails && ptsUpToFrame.length >= 2) {
+          ctx.strokeStyle = track.color || '#2563EB';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ptsUpToFrame.forEach((s, idx) => {
+            if (idx === 0) ctx.moveTo(s.px, s.py);
+            else ctx.lineTo(s.px, s.py);
+          });
+          ctx.stroke();
+        }
+        const exact = track.steps.find((s) => s.frame === targetFrame);
+        if (exact) {
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.arc(exact.px, exact.py, 7, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.strokeStyle = track.color || '#2563EB';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(exact.px, exact.py, 7, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(exact.px - 11, exact.py);
+          ctx.lineTo(exact.px + 11, exact.py);
+          ctx.moveTo(exact.px, exact.py - 11);
+          ctx.lineTo(exact.px, exact.py + 11);
+          ctx.stroke();
+        }
+      }
+
+      // Stamp crisp MIL-STD frame/time caption bar at bottom-left
+      const tSec = Math.max(0, targetFrame - (clip.startFrame || 0)) / Math.max(0.001, clip.fps || 30);
+      const stamp = `FRAME ${targetFrame} | t = ${tSec.toFixed(4)} s | ${(clip.fps || 30).toLocaleString()} fps`;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+      ctx.fillRect(8, h - 26, Math.min(w - 16, stamp.length * 7.2 + 16), 20);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = 'bold 11px monospace';
+      ctx.fillText(stamp, 15, h - 12);
+
+      return encodeCanvasToReportJpeg(offscreen, 1600, 0.9)?.dataUrl ?? null;
+    },
+    [
+      currentFrame,
+      captureSnapshot,
+      canvasSize.width,
+      canvasSize.height,
+      isChunkedAvi,
+      aviLoader,
+      isSynthetic,
+      videoUrl,
+      clip.fps,
+      clip.playbackFps,
+      clip.startFrame,
+      tracks,
+      showTrails,
+    ]
+  );
+
+  useEffect(() => {
+    onRegisterBatchFrameExtractor?.(extractFrameSnapshotAt);
+  }, [extractFrameSnapshotAt, onRegisterBatchFrameExtractor]);
 
   // Viewport Zoom & Pan state for flexible ballistic & defense video inspection (0.25x to 24.0x)
   const [zoom, setZoom] = useState<number>(1);
@@ -1375,7 +1540,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isChunkedAvi, aviLoader, currentFrame, renderCanvas]);
+  }, [isChunkedAvi, aviLoader, currentFrame, renderCanvas, toneMapVersion]);
 
   // Trigger render on updates
   useEffect(() => {
@@ -1861,6 +2026,39 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
             </span>
           </button>
 
+          {aviLoader?.supportsToneMapping && toneMapState && (
+            <div className="pointer-events-auto">
+              <RawToneMapPopover
+                label="Levels"
+                toneMap={toneMapState}
+                onChange={(updates) => {
+                  if (!aviLoader.setToneMap) return;
+                  const next = aviLoader.setToneMap(updates);
+                  setToneMapState(next);
+                  setToneMapVersion((v) => v + 1);
+                }}
+                onAutoContrast={async () => {
+                  if (!aviLoader.autoContrast) return;
+                  const next = await aviLoader.autoContrast(currentFrame);
+                  setToneMapState(next);
+                  setToneMapVersion((v) => v + 1);
+                }}
+                onResetLinear={() => {
+                  if (!aviLoader.setToneMap) return;
+                  const next = aviLoader.setToneMap(createLinearToneMap(toneMapState.bitDepth));
+                  setToneMapState(next);
+                  setToneMapVersion((v) => v + 1);
+                }}
+              />
+            </div>
+          )}
+
+          {aviLoader?.metadata?.irigTiming && (
+            <div className="bg-[#181B20]/95 border border-[#334155] rounded-[2px] px-2 py-0.5 text-[10px] font-mono text-[#E2E8F0] tabular-nums shadow-xs">
+              IRIG-B: <span className="text-[#93C5FD]">{aviLoader.metadata.irigTiming.triggerTimecode}</span>
+            </div>
+          )}
+
           {requireShiftToMark && (
             <div
               className={`px-2 py-0.5 rounded-[3px] border text-[10px] font-mono flex items-center gap-1.5 transition-colors shadow-xs ${
@@ -1882,6 +2080,30 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
               Marked: ({activeStep.x.toFixed(3)}, {activeStep.y.toFixed(3)})m
             </div>
           )}
+
+          {onSnapToReport && (
+            <button
+              type="button"
+              onClick={() => {
+                const url = captureSnapshot();
+                if (!url) return;
+                onSnapToReport({
+                  dataUrl: url,
+                  mimeType: url.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png',
+                  kind: 'video-keyframe',
+                  title: `Annotated Frame ${currentFrame}`,
+                  caption: `Captured optical viewport at Frame ${currentFrame} (t = ${currentTime.toFixed(4)} s).`,
+                  frameIndex: currentFrame,
+                  timestampSec: currentTime,
+                });
+              }}
+              className="pointer-events-auto bg-white hover:bg-blue-50 border border-[#CBD5E1] hover:border-[#2563EB] text-[#1E293B] hover:text-[#1D4ED8] rounded-[3px] px-2 py-0.5 text-[10px] font-semibold flex items-center gap-1 cursor-pointer shadow-xs transition-colors"
+              title="Queue current annotated video frame for the Official PDF Report (Ctrl+Shift+S)"
+            >
+              <Camera className="w-3 h-3 text-[#2563EB]" />
+              <span>+ Snap</span>
+            </button>
+          )}
         </div>
 
         {/* Accidental Click Interception Toast Notice */}
@@ -1902,9 +2124,39 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
                 <span className={`w-2 h-2 rounded-full ${isShiftPressed ? 'bg-[#D97706]' : 'bg-[#2563EB]'}`} />
                 <span>Precision Loupe (8×)</span>
               </span>
-              <span className="font-mono text-[10px] text-[#334155] bg-white px-1 py-0.2 rounded-[2px] border border-[#CBD5E1]">
-                {isShiftPressed ? 'SHIFT MARK' : 'Sub-pixel'}
-              </span>
+              <div className="flex items-center gap-1">
+                {onSnapToReport && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const lc = loupeCanvasRef.current;
+                      if (!lc) return;
+                      const encoded = encodeCanvasToReportJpeg(lc, 1600, 0.9);
+                      if (!encoded) return;
+                      onSnapToReport({
+                        dataUrl: encoded.dataUrl,
+                        mimeType: encoded.mimeType,
+                        width: encoded.width,
+                        height: encoded.height,
+                        kind: 'fiducial-zoom',
+                        title: `8x Sub-Pixel Loupe (Frame ${currentFrame})`,
+                        caption: mouseCoord
+                          ? `8x sub-pixel reticle inspection at (${mouseCoord.px.toFixed(2)}, ${mouseCoord.py.toFixed(2)}) px / (${mouseCoord.x.toFixed(3)}, ${mouseCoord.y.toFixed(3)}) m.`
+                          : `8x sub-pixel optical loupe capture at Frame ${currentFrame}.`,
+                        frameIndex: currentFrame,
+                        timestampSec: currentTime,
+                      });
+                    }}
+                    className="pointer-events-auto bg-white hover:bg-blue-50 border border-[#CBD5E1] hover:border-[#2563EB] text-[#1E293B] px-1 py-0.2 rounded-[2px] text-[9.5px] font-semibold cursor-pointer"
+                    title="Capture 8x Magnifier Loupe image into Report Queue"
+                  >
+                    +Snap
+                  </button>
+                )}
+                <span className="font-mono text-[10px] text-[#334155] bg-white px-1 py-0.2 rounded-[2px] border border-[#CBD5E1]">
+                  {isShiftPressed ? 'SHIFT MARK' : 'Sub-pixel'}
+                </span>
+              </div>
             </div>
             <div className="relative w-36 h-36 bg-[#0F172A] rounded-[2px] border border-[#CBD5E1] overflow-hidden shadow-inner">
               <canvas
@@ -1999,6 +2251,18 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
             onOpenFormatsModal={onOpenFormatsModal}
             onDismiss={onClearCodecDiagnostic}
           />
+        )}
+
+        {/* Inline MIL-STD Photron .MRAW Sidecar / Manual Geometry Card */}
+        {pendingMraw && !codecDiagnostic && (
+          <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#0F1216]/80 p-4">
+            <PhotronMrawSidecarCard
+              pending={pendingMraw}
+              onAttachSidecar={(cihFile) => onAttachMrawSidecar?.(cihFile)}
+              onApplyManualSpecs={(specs) => onApplyMrawManualSpecs?.(specs)}
+              onDismiss={() => onDismissPendingMraw?.()}
+            />
+          </div>
         )}
 
         {/* Transformed Video & Canvas Scene Viewport */}

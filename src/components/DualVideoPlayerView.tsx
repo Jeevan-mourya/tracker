@@ -1,11 +1,13 @@
-import React, { useRef, useEffect, useState, useCallback } from 'react';
+import React, { useRef, useEffect, useState, useCallback, useMemo } from 'react';
 import {
   Track,
   PointStep,
+  CameraObservationStep,
   Calibration,
   CoordinateAxes,
   ClipSettings,
   TriangulationConfig,
+  StereoSyncMode,
 } from '../types';
 import {
   Play,
@@ -35,7 +37,7 @@ import {
 } from 'lucide-react';
 import {
   triangulateDLT,
-  buildDefaultDLT,
+  resolveCalibratedDLTMatrices,
   calculateMultiRateFrameRatio,
   interpolateCameraCoordinates,
 } from '../utils/triangulation';
@@ -47,25 +49,54 @@ import {
   resolveEffectiveClipCam2,
   frameToPhysicalTestTime,
   computeStereoTimeWindow,
-  evaluateCameraAtTestTime,
   computeAdaptiveClockStepSec,
+  computeEventTimeSpanInfo,
+  detectStereoSpanMismatch,
+  mapEventTimeToCameraFrames,
+  cameraFrameToEventTime,
+  DualFrameDecodeBarrier,
   SeekController,
 } from '../utils/stereoSync';
 import { ACCEPTED_VIDEO_ACCEPT_STRING, normalizeVideoUrl } from '../utils/videoFormats';
 import { formatHighSpeedTime } from '../utils/highSpeedCameras';
 import { mediaDiagnostics } from '../utils/mediaDiagnostics';
-import { CodecDiagnosticNotice, UnifiedFrameSource } from '../video/unifiedFrameSource';
+import {
+  CodecDiagnosticNotice,
+  DisplayToneMapConfig,
+  PendingMrawDescriptor,
+  UnifiedFrameSource,
+} from '../video/unifiedFrameSource';
+import type { PhotronHeaderSpec } from '../video/photronMrawLoader';
+import { createLinearToneMap } from '../video/rawToneMapper';
+import { computeIrigStereoAutoSync } from '../utils/stereoSync';
 import { CodecDiagnosticCard } from './CodecDiagnosticCard';
+import { RawToneMapPopover } from './RawToneMapPopover';
+import { PhotronMrawSidecarCard } from './PhotronMrawSidecarCard';
 
 import { FormatsModalTab } from './SupportedFormatsModal';
+import type { ReportSnapshotItem } from '../utils/reportNarrativeBuilder';
+import {
+  drawDetachedVideoFrameToContext,
+  encodeCanvasToReportJpeg,
+} from '../utils/reportSnapshotUtils';
 
 interface DualVideoPlayerViewProps {
   tracks: Track[];
   activeTrackId: string;
   onAddPoint3D: (step: PointStep) => void;
+  onRecordStereoObservation?: (camId: 'cam1' | 'cam2', obs: CameraObservationStep) => void;
+  onAutoAlignCam2Origin?: () => void;
+  stereoSeekRequest?: { id: number; tauSec: number; cam1Frame?: number; cam2Frame?: number } | null;
+  restoredFrameCam2?: { id: number; frame: number } | null;
+  onCurrentFrameCam2Change?: (frame: number) => void;
+  onRegisterPlaybackAbort?: (abortFn: (() => void) | null) => void;
   onDeletePoint: (frame: number) => void;
   clip: ClipSettings;
   onUpdateClip: (clip: Partial<ClipSettings>) => void;
+  onHydrateCameraMetadata?: (
+    camId: 'cam1' | 'cam2',
+    meta: { totalFrames: number; playbackFps?: number }
+  ) => void;
   triangulation: TriangulationConfig;
   onUpdateTriangulation: (tri: Partial<TriangulationConfig>) => void;
   currentFrame: number;
@@ -78,6 +109,14 @@ interface DualVideoPlayerViewProps {
   codecDiagnosticCam2?: CodecDiagnosticNotice | null;
   onClearCodecDiagnosticCam1?: () => void;
   onClearCodecDiagnosticCam2?: () => void;
+  pendingMrawCam1?: PendingMrawDescriptor | null;
+  pendingMrawCam2?: PendingMrawDescriptor | null;
+  onAttachMrawSidecarCam1?: (cihFile: File) => void | Promise<void>;
+  onAttachMrawSidecarCam2?: (cihFile: File) => void | Promise<void>;
+  onApplyMrawManualSpecsCam1?: (specs: PhotronHeaderSpec) => void | Promise<void>;
+  onApplyMrawManualSpecsCam2?: (specs: PhotronHeaderSpec) => void | Promise<void>;
+  onDismissPendingMrawCam1?: () => void;
+  onDismissPendingMrawCam2?: () => void;
   activePasteTargetCam?: 'cam1' | 'cam2';
   onActiveCameraChange?: (cam: 'cam1' | 'cam2') => void;
   onUploadCam1?: (files: File | File[]) => void;
@@ -98,18 +137,73 @@ interface DualVideoPlayerViewProps {
   onOpenFormatsModal?: (tab?: FormatsModalTab) => void;
   onOpenTriangulationModal?: () => void;
   onRegisterSnapshotGetter?: (getter: () => string | null) => void;
+  onRegisterBatchFrameExtractor?: (extractor: (frameIndex: number) => Promise<string | null>) => void;
+  onSnapToReport?: (snap: Omit<ReportSnapshotItem, 'id' | 'included' | 'layout'>) => void;
   calibration?: Calibration;
 }
 
 type DualLayout = 'side-by-side' | 'cam1-focus' | 'cam2-focus';
 
+/**
+ * Pure stereo canvas hit-test helper (Fix C7):
+ * Matches pointer coordinates against the camera's own separated observation stream
+ * (`stepsCam1` for Cam 1, `stepsCam2` for Cam 2) first, returning the exact native
+ * camera frame index (falling back to fused `steps` only for legacy tracks).
+ */
+export function resolveStereoHitTestPoint(
+  camId: 'cam1' | 'cam2',
+  px: number,
+  py: number,
+  hitRadiusPx: number,
+  track: Pick<Track, 'steps' | 'stepsCam1' | 'stepsCam2'> | undefined
+): { frame: number; px: number; py: number } | null {
+  if (!track) return null;
+  const rawStream = camId === 'cam1' ? track.stepsCam1 : track.stepsCam2;
+  if (rawStream && rawStream.length > 0) {
+    let best: { frame: number; px: number; py: number } | null = null;
+    let bestDist = hitRadiusPx;
+    for (const obs of rawStream) {
+      const dist = Math.hypot(px - obs.px, py - obs.py);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = { frame: obs.frame, px: obs.px, py: obs.py };
+      }
+    }
+    return best;
+  }
+
+  let best: { frame: number; px: number; py: number } | null = null;
+  let bestDist = hitRadiusPx;
+  for (const s of track.steps || []) {
+    const pt = camId === 'cam1' ? s.cam1 : s.cam2;
+    if (!pt) continue;
+    const dist = Math.hypot(px - pt.px, py - pt.py);
+    if (dist < bestDist) {
+      bestDist = dist;
+      const nativeFrame =
+        camId === 'cam1'
+          ? (s.sourceCam1Frame ?? s.frame)
+          : (s.sourceCam2Frame ?? s.cam2Frame ?? s.frame);
+      best = { frame: nativeFrame, px: pt.px, py: pt.py };
+    }
+  }
+  return best;
+}
+
 export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   tracks,
   activeTrackId,
   onAddPoint3D,
+  onRecordStereoObservation,
+  onAutoAlignCam2Origin,
+  stereoSeekRequest = null,
+  restoredFrameCam2 = null,
+  onCurrentFrameCam2Change,
+  onRegisterPlaybackAbort,
   onDeletePoint,
   clip,
   onUpdateClip,
+  onHydrateCameraMetadata,
   triangulation,
   onUpdateTriangulation,
   currentFrame,
@@ -122,6 +216,14 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   codecDiagnosticCam2 = null,
   onClearCodecDiagnosticCam1,
   onClearCodecDiagnosticCam2,
+  pendingMrawCam1 = null,
+  pendingMrawCam2 = null,
+  onAttachMrawSidecarCam1,
+  onAttachMrawSidecarCam2,
+  onApplyMrawManualSpecsCam1,
+  onApplyMrawManualSpecsCam2,
+  onDismissPendingMrawCam1,
+  onDismissPendingMrawCam2,
   activePasteTargetCam = 'cam1',
   onActiveCameraChange,
   onUploadCam1,
@@ -142,6 +244,8 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   onOpenFormatsModal,
   onOpenTriangulationModal,
   onRegisterSnapshotGetter,
+  onRegisterBatchFrameExtractor,
+  onSnapToReport,
   calibration,
 }) => {
   // Video, Canvas, Container, and Input references
@@ -160,14 +264,46 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   const aviImageDataCam2Ref = useRef<ImageData | null>(null);
   const isChunkedCam1 = Boolean(aviLoaderCam1 && aviLoaderCam1.metadata);
   const isChunkedCam2 = Boolean(aviLoaderCam2 && aviLoaderCam2.metadata);
+  const [toneMapCam1, setToneMapCam1] = useState<DisplayToneMapConfig | null>(null);
+  const [toneMapCam2, setToneMapCam2] = useState<DisplayToneMapConfig | null>(null);
+  const [toneMapRevCam1, setToneMapRevCam1] = useState(0);
+  const [toneMapRevCam2, setToneMapRevCam2] = useState(0);
+  const [irigSyncNotice, setIrigSyncNotice] = useState<{ kind: 'ok' | 'warn'; text: string } | null>(
+    null
+  );
 
-  // Per-camera cancelable HTML5 <video> seek queues (latest-request-wins + 500ms watchdog)
-  const seekControllerCam1Ref = useRef<SeekController>(new SeekController(500));
-  const seekControllerCam2Ref = useRef<SeekController>(new SeekController(500));
+  useEffect(() => {
+    if (aviLoaderCam1?.supportsToneMapping && aviLoaderCam1.getToneMap) {
+      setToneMapCam1(aviLoaderCam1.getToneMap());
+    } else {
+      setToneMapCam1(null);
+    }
+  }, [aviLoaderCam1]);
+
+  useEffect(() => {
+    if (aviLoaderCam2?.supportsToneMapping && aviLoaderCam2.getToneMap) {
+      setToneMapCam2(aviLoaderCam2.getToneMap());
+    } else {
+      setToneMapCam2(null);
+    }
+  }, [aviLoaderCam2]);
+
+  // Per-camera cancelable HTML5 <video> seek queues (450 ms) + Lockstep DualFrameDecodeBarrier (500 ms watchdog)
+  const seekControllerCam1Ref = useRef<SeekController>(new SeekController(450));
+  const seekControllerCam2Ref = useRef<SeekController>(new SeekController(450));
+  const dualBarrierRef = useRef<DualFrameDecodeBarrier>(
+    new DualFrameDecodeBarrier(500, seekControllerCam1Ref.current, seekControllerCam2Ref.current)
+  );
+  useEffect(() => {
+    dualBarrierRef.current.attachSeekControllers(
+      seekControllerCam1Ref.current,
+      seekControllerCam2Ref.current
+    );
+  }, []);
 
   // Layout & Controls State
   const [dualLayout, setDualLayout] = useState<DualLayout>('side-by-side');
-  // Three distinct playback modes driven by a single lockstep Master Physical Clock RAF loop
+  // Three distinct playback modes driven by lockstep Master Event-Time Clock + DualFrameDecodeBarrier
   const [isPlayingBoth, setIsPlayingBoth] = useState<boolean>(false);
   const [isPlayingCam1, setIsPlayingCam1] = useState<boolean>(false);
   const [isPlayingCam2, setIsPlayingCam2] = useState<boolean>(false);
@@ -190,191 +326,304 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   const [cam2Error, setCam2Error] = useState<string | null>(null);
   const [showSyncPopover, setShowSyncPopover] = useState<boolean>(false);
 
-  // Canonical Multi-Rate Timing, Typed Cam 2 Clip & Anchor-Based Master Physical Clock
+  // Memoize Cam 2 clip strictly on primitive fields so unrelated renders never invalidate effects (Fix C1)
+  const rawCam2 = triangulation.clipCam2;
+  const clipCam2 = useMemo<ClipSettings>(
+    () =>
+      resolveEffectiveClipCam2({
+        clipCam2: rawCam2
+          ? {
+              ...rawCam2,
+              startFrame: rawCam2.startFrame,
+              endFrame: rawCam2.endFrame,
+              stepSize: rawCam2.stepSize,
+              fps: rawCam2.fps,
+              playbackFps: rawCam2.playbackFps,
+              totalFrames: rawCam2.totalFrames,
+              startTime: rawCam2.startTime,
+              userTrimmed: rawCam2.userTrimmed,
+              initialized: rawCam2.initialized,
+            }
+          : undefined,
+        fpsCam2: triangulation.fpsCam2,
+      }),
+    [
+      rawCam2?.startFrame,
+      rawCam2?.endFrame,
+      rawCam2?.stepSize,
+      rawCam2?.fps,
+      rawCam2?.playbackFps,
+      rawCam2?.totalFrames,
+      rawCam2?.startTime,
+      rawCam2?.userTrimmed,
+      rawCam2?.initialized,
+      rawCam2?.frameTimestampsSec,
+      rawCam2?.ptsSource,
+      triangulation.fpsCam2,
+    ]
+  );
+
+  // Canonical Multi-Rate Timing & Unified Master Event-Time Clock (Fix C2)
   const canonicalSync = normalizeStereoSyncConfig(
     triangulation.syncConfig,
-    triangulation.fpsCam1 || clip.fps || 30,
-    triangulation.fpsCam2 || triangulation.fpsCam1 || clip.fps || 30
+    clip.fps || triangulation.fpsCam1 || 30,
+    clipCam2.fps || triangulation.fpsCam2 || 30
   );
   const fpsCam1 = canonicalSync.fpsCam1;
   const fpsCam2 = canonicalSync.fpsCam2;
   const anchorCam1 = canonicalSync.anchorFrameCam1;
   const anchorCam2 = canonicalSync.anchorFrameCam2;
   const syncToleranceSec = canonicalSync.toleranceSec;
+  const syncMode: StereoSyncMode = canonicalSync.syncMode || 'exact-fps';
 
-  const clipCam2 = resolveEffectiveClipCam2(triangulation, clip);
   const startFrameCam2 = clipCam2.startFrame;
   const endFrameCam2 = clipCam2.endFrame;
   const totalFramesCam2 = clipCam2.totalFrames;
 
+  // Unify explicit user anchor pairs with default start-frame anchoring on the single canonical tau clock
+  const hasExplicitAnchor = anchorCam1 > 0 || anchorCam2 > 0;
+  const anchorOffsetSec =
+    syncMode === 'exact-fps' && hasExplicitAnchor
+      ? (anchorCam2 - startFrameCam2) / Math.max(0.001, fpsCam2) -
+        (anchorCam1 - clip.startFrame) / Math.max(0.001, fpsCam1)
+      : 0;
+  const effectiveSubFrameResidualSec =
+    syncMode === 'span-lock' ? 0 : (canonicalSync.subFrameResidualSec || 0) + anchorOffsetSec;
+
   const stereoWindow = computeStereoTimeWindow(clip, clipCam2, canonicalSync);
-  const isSingleFrameMaster = stereoWindow.unionDurationSec <= 1e-9;
+  const eventSpanInfo = computeEventTimeSpanInfo(clip, clipCam2, syncMode);
+  const spanMismatchInfo = detectStereoSpanMismatch(clip, clipCam2, syncMode);
+  const isSingleFrameMaster = eventSpanInfo.masterDurationSec <= 1e-9;
 
   const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isMultiRate = Math.abs(fpsCam1 - fpsCam2) > 0.01;
   const ratioInfo = calculateMultiRateFrameRatio(fpsCam1, fpsCam2);
 
-  // Authoritative Master Physical Test Clock (t_test in seconds relative to anchor pair)
+  // Authoritative Master Event-Time Clock (tau in [0, eventSpanInfo.masterDurationSec])
   const [masterTestTimeSec, setMasterTestTimeSec] = useState<number>(() =>
-    frameToPhysicalTestTime(currentFrame, anchorCam1, fpsCam1)
+    cameraFrameToEventTime(
+      'cam1',
+      currentFrame,
+      clip,
+      clipCam2,
+      syncMode,
+      effectiveSubFrameResidualSec
+    )
   );
   const masterTestTimeRef = useRef<number>(masterTestTimeSec);
   masterTestTimeRef.current = masterTestTimeSec;
 
-  // Independent Cam 2 current frame state (initialized from Master Clock evaluation)
-  const initialCam2Eval = evaluateCameraAtTestTime(
-    frameToPhysicalTestTime(currentFrame, anchorCam1, fpsCam1),
-    anchorCam2,
-    fpsCam2,
-    startFrameCam2,
-    endFrameCam2,
-    totalFramesCam2
+  // Independent Cam 2 current frame state (initialized from canonical Event-Time mapping)
+  const initialClockMap = mapEventTimeToCameraFrames(
+    cameraFrameToEventTime(
+      'cam1',
+      currentFrame,
+      clip,
+      clipCam2,
+      syncMode,
+      effectiveSubFrameResidualSec
+    ),
+    clip,
+    clipCam2,
+    syncMode,
+    effectiveSubFrameResidualSec
   );
-  const [currentFrameCam2, setCurrentFrameCam2] = useState<number>(initialCam2Eval.clampedFrame);
+  const [currentFrameCam2, setCurrentFrameCam2] = useState<number>(
+    restoredFrameCam2?.frame ?? initialClockMap.frameCam2
+  );
   const currentFrameCam2Ref = useRef<number>(currentFrameCam2);
   currentFrameCam2Ref.current = currentFrameCam2;
 
-  // Sync Master Physical Clock when external Cam 1 frame changes (keyboard arrows, F: input, undo, point click)
   useEffect(() => {
+    onCurrentFrameCam2Change?.(currentFrameCam2);
+  }, [currentFrameCam2, onCurrentFrameCam2Change]);
+
+  const lastRestoredCam2IdRef = useRef<number>(restoredFrameCam2?.id ?? -1);
+  useEffect(() => {
+    if (!restoredFrameCam2 || restoredFrameCam2.id === lastRestoredCam2IdRef.current) return;
+    lastRestoredCam2IdRef.current = restoredFrameCam2.id;
+    const clampedF2 = Math.max(
+      startFrameCam2,
+      Math.min(endFrameCam2, Math.round(restoredFrameCam2.frame))
+    );
+    currentFrameCam2Ref.current = clampedF2;
+    setCurrentFrameCam2(clampedF2);
+  }, [restoredFrameCam2, startFrameCam2, endFrameCam2]);
+
+  // Sync Master Event-Time Clock when external Cam 1 frame changes (keyboard arrows, F: input, undo, point click)
+  useEffect(() => {
+    if (isPlayingBoth) return;
     if (currentFrame !== lastInternalCam1FrameRef.current) {
       lastInternalCam1FrameRef.current = currentFrame;
       lastReportedFrameRef.current = currentFrame;
-      const tFromCam1 = frameToPhysicalTestTime(currentFrame, anchorCam1, fpsCam1);
-      masterTestTimeRef.current = tFromCam1;
-      setMasterTestTimeSec(tFromCam1);
+      const tauFromCam1 = cameraFrameToEventTime(
+        'cam1',
+        currentFrame,
+        clip,
+        clipCam2,
+        syncMode,
+        effectiveSubFrameResidualSec
+      );
+      masterTestTimeRef.current = tauFromCam1;
+      setMasterTestTimeSec(tauFromCam1);
       if (!isPlayingCam2) {
-        const nextCam2 = evaluateCameraAtTestTime(
-          tFromCam1,
-          anchorCam2,
-          fpsCam2,
-          startFrameCam2,
-          endFrameCam2,
-          totalFramesCam2
-        ).clampedFrame;
-        currentFrameCam2Ref.current = nextCam2;
-        setCurrentFrameCam2(nextCam2);
+        const mapped = mapEventTimeToCameraFrames(
+          tauFromCam1,
+          clip,
+          clipCam2,
+          syncMode,
+          effectiveSubFrameResidualSec
+        );
+        currentFrameCam2Ref.current = mapped.frameCam2;
+        setCurrentFrameCam2(mapped.frameCam2);
       }
     }
   }, [
+    isPlayingBoth,
     currentFrame,
-    anchorCam1,
-    anchorCam2,
-    fpsCam1,
-    fpsCam2,
-    startFrameCam2,
-    endFrameCam2,
-    totalFramesCam2,
+    clip,
+    clipCam2,
+    syncMode,
+    effectiveSubFrameResidualSec,
     isPlayingCam2,
   ]);
 
-  // Re-evaluate Cam 2 frame whenever anchor/fps/clip bounds change while not in Solo Cam 2 playback
+  // Re-evaluate Cam 2 frame whenever anchor/fps/clip bounds change while not playing in lockstep or solo Cam 2
   useEffect(() => {
+    if (isPlayingBoth) return;
     if (!isPlayingCam2) {
-      const clampedT = Math.max(
-        stereoWindow.unionStartSec,
-        Math.min(stereoWindow.unionEndSec, masterTestTimeRef.current)
+      const clampedTau = Math.max(
+        0,
+        Math.min(eventSpanInfo.masterDurationSec, masterTestTimeRef.current)
       );
-      if (Math.abs(clampedT - masterTestTimeRef.current) > 1e-9) {
-        masterTestTimeRef.current = clampedT;
-        setMasterTestTimeSec(clampedT);
+      if (Math.abs(clampedTau - masterTestTimeRef.current) > 1e-9) {
+        masterTestTimeRef.current = clampedTau;
+        setMasterTestTimeSec(clampedTau);
       }
-      const nextCam2 = evaluateCameraAtTestTime(
-        clampedT,
-        anchorCam2,
-        fpsCam2,
-        startFrameCam2,
-        endFrameCam2,
-        totalFramesCam2
-      ).clampedFrame;
-      currentFrameCam2Ref.current = nextCam2;
-      setCurrentFrameCam2(nextCam2);
+      const mapped = mapEventTimeToCameraFrames(
+        clampedTau,
+        clip,
+        clipCam2,
+        syncMode,
+        effectiveSubFrameResidualSec
+      );
+      if (mapped.frameCam2 !== currentFrameCam2Ref.current) {
+        currentFrameCam2Ref.current = mapped.frameCam2;
+        setCurrentFrameCam2(mapped.frameCam2);
+      }
     }
   }, [
-    anchorCam1,
-    anchorCam2,
-    fpsCam1,
-    fpsCam2,
-    startFrameCam2,
-    endFrameCam2,
-    totalFramesCam2,
-    stereoWindow.unionStartSec,
-    stereoWindow.unionEndSec,
+    isPlayingBoth,
+    clip,
+    clipCam2,
+    syncMode,
+    effectiveSubFrameResidualSec,
+    eventSpanInfo.masterDurationSec,
     isPlayingCam2,
   ]);
 
-  // Derive per-camera window membership at current Master Physical Clock
-  const cam1Eval = evaluateCameraAtTestTime(
+  // Derive per-camera window membership at current Master Event-Time Clock
+  const currentClockMapping = mapEventTimeToCameraFrames(
     masterTestTimeSec,
-    anchorCam1,
-    fpsCam1,
-    clip.startFrame,
-    clip.endFrame,
-    clip.totalFrames
+    clip,
+    clipCam2,
+    syncMode,
+    effectiveSubFrameResidualSec
   );
-  const cam2Eval = evaluateCameraAtTestTime(
-    masterTestTimeSec,
-    anchorCam2,
-    fpsCam2,
-    startFrameCam2,
-    endFrameCam2,
-    totalFramesCam2
-  );
-  const cam1InWindow = isPlayingCam1 ? true : cam1Eval.inClipWindow;
-  const cam2InWindow = isPlayingCam2 ? true : cam2Eval.inClipWindow;
+  const cam1InWindow = isPlayingCam1 ? true : currentClockMapping.inClipWindowCam1;
+  const cam2InWindow = isPlayingCam2 ? true : currentClockMapping.inClipWindowCam2;
 
-  // Authoritative helper to drive Master Physical Clock to an exact test time `tSec`
+  // Authoritative unified helper to drive Master Event-Time Clock (scrubbing, stepping, jump-to-start/end)
   const setMasterClockToTime = useCallback(
-    (tSec: number) => {
-      const clampedT = Math.max(
-        stereoWindow.unionStartSec,
-        Math.min(stereoWindow.unionEndSec, tSec)
+    (tauSec: number) => {
+      const mapped = mapEventTimeToCameraFrames(
+        tauSec,
+        clip,
+        clipCam2,
+        syncMode,
+        effectiveSubFrameResidualSec
       );
-      masterTestTimeRef.current = clampedT;
-      setMasterTestTimeSec(clampedT);
-
-      const eval1 = evaluateCameraAtTestTime(
-        clampedT,
-        anchorCam1,
-        fpsCam1,
-        clip.startFrame,
-        clip.endFrame,
-        clip.totalFrames
-      );
-      const eval2 = evaluateCameraAtTestTime(
-        clampedT,
-        anchorCam2,
-        fpsCam2,
-        startFrameCam2,
-        endFrameCam2,
-        totalFramesCam2
-      );
-
-      lastInternalCam1FrameRef.current = eval1.clampedFrame;
-      lastReportedFrameRef.current = eval1.clampedFrame;
-      if (eval1.clampedFrame !== currentFrameRef.current) {
-        onFrameChange(eval1.clampedFrame);
+      masterTestTimeRef.current = mapped.tauSec;
+      setMasterTestTimeSec(mapped.tauSec);
+      lastInternalCam1FrameRef.current = mapped.frameCam1;
+      lastReportedFrameRef.current = mapped.frameCam1;
+      if (mapped.frameCam1 !== currentFrameRef.current) {
+        onFrameChange(mapped.frameCam1);
       }
-      if (eval2.clampedFrame !== currentFrameCam2Ref.current) {
-        currentFrameCam2Ref.current = eval2.clampedFrame;
-        setCurrentFrameCam2(eval2.clampedFrame);
+      if (mapped.frameCam2 !== currentFrameCam2Ref.current) {
+        currentFrameCam2Ref.current = mapped.frameCam2;
+        setCurrentFrameCam2(mapped.frameCam2);
       }
     },
-    [
-      stereoWindow.unionStartSec,
-      stereoWindow.unionEndSec,
-      anchorCam1,
-      anchorCam2,
-      fpsCam1,
-      fpsCam2,
-      clip.startFrame,
-      clip.endFrame,
-      clip.totalFrames,
-      startFrameCam2,
-      endFrameCam2,
-      totalFramesCam2,
-      onFrameChange,
-    ]
+    [clip, clipCam2, syncMode, effectiveSubFrameResidualSec, onFrameChange]
   );
+
+  // Register Revision #4 playback abort callback with App.tsx so Project Open cleanly aborts any active decode barrier
+  useEffect(() => {
+    if (!onRegisterPlaybackAbort) return;
+    const abortAllPlayback = () => {
+      dualBarrierRef.current.abort();
+      seekControllerCam1Ref.current.cancel();
+      seekControllerCam2Ref.current.cancel();
+      setIsPlayingBoth(false);
+      setIsPlayingCam1(false);
+      setIsPlayingCam2(false);
+      mediaDiagnostics.stopInvariantTracking('cam1');
+      mediaDiagnostics.stopInvariantTracking('cam2');
+    };
+    onRegisterPlaybackAbort(abortAllPlayback);
+    return () => {
+      onRegisterPlaybackAbort(null);
+    };
+  }, [onRegisterPlaybackAbort]);
+
+  // Revision #2: Honor external PlotView / TableView Event-Time (tau) click-to-seek synchronously on BOTH cameras
+  const lastHandledSeekIdRef = useRef<number>(-1);
+  useEffect(() => {
+    if (!stereoSeekRequest || stereoSeekRequest.id === lastHandledSeekIdRef.current) return;
+    lastHandledSeekIdRef.current = stereoSeekRequest.id;
+    dualBarrierRef.current.abort();
+    setIsPlayingBoth(false);
+    setIsPlayingCam1(false);
+    setIsPlayingCam2(false);
+
+    const mapped = mapEventTimeToCameraFrames(
+      stereoSeekRequest.tauSec,
+      clip,
+      clipCam2,
+      syncMode,
+      effectiveSubFrameResidualSec
+    );
+    const targetF1 =
+      stereoSeekRequest.cam1Frame !== undefined
+        ? Math.max(clip.startFrame, Math.min(clip.endFrame, Math.round(stereoSeekRequest.cam1Frame)))
+        : mapped.frameCam1;
+    const targetF2 =
+      stereoSeekRequest.cam2Frame !== undefined
+        ? Math.max(startFrameCam2, Math.min(endFrameCam2, Math.round(stereoSeekRequest.cam2Frame)))
+        : mapped.frameCam2;
+
+    masterTestTimeRef.current = mapped.tauSec;
+    setMasterTestTimeSec(mapped.tauSec);
+    lastInternalCam1FrameRef.current = targetF1;
+    lastReportedFrameRef.current = targetF1;
+    if (targetF1 !== currentFrameRef.current) {
+      onFrameChange(targetF1);
+    }
+    if (targetF2 !== currentFrameCam2Ref.current) {
+      currentFrameCam2Ref.current = targetF2;
+      setCurrentFrameCam2(targetF2);
+    }
+  }, [
+    stereoSeekRequest,
+    clip,
+    clipCam2,
+    syncMode,
+    effectiveSubFrameResidualSec,
+    startFrameCam2,
+    endFrameCam2,
+    onFrameChange,
+  ]);
 
   // Evaluate stereo sync status
   const syncStatus = evaluateStereoSync(currentFrame, currentFrameCam2, canonicalSync);
@@ -622,35 +871,313 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     };
   }, []);
 
-  // Snapshot capture for field reports
+  // Side-by-side composite stereo snapshot capture (Cam 1 + Cam 2 + annotations) for Official PDF Reports
   const captureSnapshot = useCallback((): string | null => {
-    const canvas = canvasRefCam1.current;
-    if (!canvas) return null;
+    const c1 = canvasRefCam1.current;
+    const c2 = canvasRefCam2.current;
+    if (!c1 && !c2) return null;
+
+    const w1 = c1?.width || 640;
+    const h1 = c1?.height || 480;
+    const hasCam2 = Boolean(c2 && (videoUrlCam2 || isChunkedCam2));
+    const gap = hasCam2 ? 12 : 0;
+    const w2 = hasCam2 ? c2!.width || w1 : 0;
+    const h2 = hasCam2 ? c2!.height || h1 : 0;
+    const outH = Math.max(h1, h2);
+    const scale2 = hasCam2 && h2 > 0 ? outH / h2 : 1;
+    const drawW2 = hasCam2 ? Math.round(w2 * scale2) : 0;
+
     const offscreen = document.createElement('canvas');
-    offscreen.width = canvas.width;
-    offscreen.height = canvas.height;
+    offscreen.width = w1 + gap + drawW2;
+    offscreen.height = outH;
     const ctx = offscreen.getContext('2d');
     if (!ctx) return null;
 
-    if (videoRefCam1.current && videoRefCam1.current.readyState >= 2) {
-      try {
-        ctx.drawImage(videoRefCam1.current, 0, 0, canvas.width, canvas.height);
-      } catch {
-        // ignore
-      }
-    }
-    ctx.drawImage(canvas, 0, 0);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, offscreen.width, offscreen.height);
 
-    try {
-      return offscreen.toDataURL('image/png');
-    } catch {
-      return null;
+    // Draw Camera 1 (UnifiedFrameSource bitmap/ImageData OR HTML5 video + overlay)
+    if (c1) {
+      if (isChunkedCam1 && aviBitmapCam1Ref.current) {
+        try {
+          ctx.drawImage(aviBitmapCam1Ref.current, 0, 0, w1, outH);
+        } catch {
+          // ignore
+        }
+      } else if (isChunkedCam1 && aviImageDataCam1Ref.current) {
+        try {
+          const tmp = document.createElement('canvas');
+          tmp.width = aviImageDataCam1Ref.current.width;
+          tmp.height = aviImageDataCam1Ref.current.height;
+          tmp.getContext('2d')?.putImageData(aviImageDataCam1Ref.current, 0, 0);
+          ctx.drawImage(tmp, 0, 0, w1, outH);
+        } catch {
+          // ignore
+        }
+      } else if (videoRefCam1.current && videoRefCam1.current.readyState >= 2) {
+        try {
+          ctx.drawImage(videoRefCam1.current, 0, 0, w1, outH);
+        } catch {
+          // ignore
+        }
+      }
+      ctx.drawImage(c1, 0, 0, w1, outH);
+
+      // Stamp Cam 1 label
+      const lbl1 = `CAM 1 | F#${currentFrame}`;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
+      ctx.fillRect(8, 8, lbl1.length * 7.2 + 14, 20);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = 'bold 11px monospace';
+      ctx.fillText(lbl1, 15, 22);
     }
-  }, []);
+
+    // Draw Camera 2 side-by-side if present
+    if (hasCam2 && c2) {
+      const x2 = w1 + gap;
+      if (isChunkedCam2 && aviBitmapCam2Ref.current) {
+        try {
+          ctx.drawImage(aviBitmapCam2Ref.current, x2, 0, drawW2, outH);
+        } catch {
+          // ignore
+        }
+      } else if (isChunkedCam2 && aviImageDataCam2Ref.current) {
+        try {
+          const tmp = document.createElement('canvas');
+          tmp.width = aviImageDataCam2Ref.current.width;
+          tmp.height = aviImageDataCam2Ref.current.height;
+          tmp.getContext('2d')?.putImageData(aviImageDataCam2Ref.current, 0, 0);
+          ctx.drawImage(tmp, x2, 0, drawW2, outH);
+        } catch {
+          // ignore
+        }
+      } else if (videoRefCam2.current && videoRefCam2.current.readyState >= 2) {
+        try {
+          ctx.drawImage(videoRefCam2.current, x2, 0, drawW2, outH);
+        } catch {
+          // ignore
+        }
+      }
+      ctx.drawImage(c2, x2, 0, drawW2, outH);
+
+      const syncCfg = normalizeStereoSyncConfig(triangulation.syncConfig, clip.fps, clipCam2.fps);
+      const snapSyncMode: StereoSyncMode = syncCfg.syncMode || 'exact-fps';
+      const snapHasAnchor = syncCfg.anchorFrameCam1 > 0 || syncCfg.anchorFrameCam2 > 0;
+      const snapAnchorOffset =
+        snapSyncMode === 'exact-fps' && snapHasAnchor
+          ? (syncCfg.anchorFrameCam2 - clipCam2.startFrame) / Math.max(0.001, syncCfg.fpsCam2) -
+            (syncCfg.anchorFrameCam1 - clip.startFrame) / Math.max(0.001, syncCfg.fpsCam1)
+          : 0;
+      const snapResidual =
+        snapSyncMode === 'span-lock' ? 0 : (syncCfg.subFrameResidualSec || 0) + snapAnchorOffset;
+      const snapTau = cameraFrameToEventTime(
+        'cam1',
+        currentFrame,
+        clip,
+        clipCam2,
+        snapSyncMode,
+        snapResidual
+      );
+      const mappedF2 = mapEventTimeToCameraFrames(
+        snapTau,
+        clip,
+        clipCam2,
+        snapSyncMode,
+        snapResidual
+      ).frameCam2;
+      const lbl2 = `CAM 2 | F#${mappedF2}`;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
+      ctx.fillRect(x2 + 8, 8, lbl2.length * 7.2 + 14, 20);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = 'bold 11px monospace';
+      ctx.fillText(lbl2, x2 + 15, 22);
+    }
+
+    return encodeCanvasToReportJpeg(offscreen, 1600, 0.9)?.dataUrl ?? null;
+  }, [currentFrame, isChunkedCam1, isChunkedCam2, videoUrlCam2, triangulation.syncConfig, clip, clipCam2]);
 
   useEffect(() => {
     onRegisterSnapshotGetter?.(captureSnapshot);
   }, [captureSnapshot, onRegisterSnapshotGetter]);
+
+  // Zero-disturbance offscreen batch stereo pair extractor
+  const extractStereoFrameAt = useCallback(
+    async (targetFrameCam1: number): Promise<string | null> => {
+      if (targetFrameCam1 === currentFrame) {
+        return captureSnapshot();
+      }
+      const syncCfg = normalizeStereoSyncConfig(triangulation.syncConfig, clip.fps, clipCam2.fps);
+      const batchSyncMode: StereoSyncMode = syncCfg.syncMode || 'exact-fps';
+      const batchHasAnchor = syncCfg.anchorFrameCam1 > 0 || syncCfg.anchorFrameCam2 > 0;
+      const batchAnchorOffset =
+        batchSyncMode === 'exact-fps' && batchHasAnchor
+          ? (syncCfg.anchorFrameCam2 - clipCam2.startFrame) / Math.max(0.001, syncCfg.fpsCam2) -
+            (syncCfg.anchorFrameCam1 - clip.startFrame) / Math.max(0.001, syncCfg.fpsCam1)
+          : 0;
+      const batchResidual =
+        batchSyncMode === 'span-lock' ? 0 : (syncCfg.subFrameResidualSec || 0) + batchAnchorOffset;
+      const targetTau = cameraFrameToEventTime(
+        'cam1',
+        targetFrameCam1,
+        clip,
+        clipCam2,
+        batchSyncMode,
+        batchResidual
+      );
+      const targetFrameCam2 = Math.max(
+        0,
+        mapEventTimeToCameraFrames(
+          targetTau,
+          clip,
+          clipCam2,
+          batchSyncMode,
+          batchResidual
+        ).frameCam2
+      );
+
+      const drawLoaderFrame = async (
+        loader: UnifiedFrameSource | null,
+        frameIdx: number,
+        ctx: CanvasRenderingContext2D,
+        dx: number,
+        dy: number,
+        dw: number,
+        dh: number
+      ): Promise<boolean> => {
+        if (!loader) return false;
+        try {
+          const bmp = await loader.getFrame(frameIdx);
+          if (bmp) {
+            ctx.drawImage(bmp, dx, dy, dw, dh);
+            return true;
+          }
+        } catch {
+          // fallback below
+        }
+        if (loader.getFrameImageData) {
+          try {
+            const img = await loader.getFrameImageData(frameIdx);
+            if (img) {
+              const tmp = document.createElement('canvas');
+              tmp.width = img.width;
+              tmp.height = img.height;
+              tmp.getContext('2d')?.putImageData(img, 0, 0);
+              ctx.drawImage(tmp, dx, dy, dw, dh);
+              return true;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        return false;
+      };
+
+      const w1 = canvasRefCam1.current?.width || 640;
+      const h1 = canvasRefCam1.current?.height || 480;
+      const hasCam2 = Boolean(aviLoaderCam2 || videoUrlCam2);
+      const gap = hasCam2 ? 12 : 0;
+      const offscreen = document.createElement('canvas');
+      offscreen.width = hasCam2 ? w1 * 2 + gap : w1;
+      offscreen.height = h1;
+      const ctx = offscreen.getContext('2d');
+      if (!ctx) return null;
+
+      ctx.fillStyle = '#0F172A';
+      ctx.fillRect(0, 0, offscreen.width, offscreen.height);
+
+      let drew1 = await drawLoaderFrame(aviLoaderCam1, targetFrameCam1, ctx, 0, 0, w1, h1);
+      if (!drew1 && videoUrlCam1) {
+        drew1 = await drawDetachedVideoFrameToContext({
+          videoUrl: normalizeVideoUrl(videoUrlCam1),
+          targetFrame: targetFrameCam1,
+          containerFps: containerFps1Ref.current,
+          ctx,
+          dx: 0,
+          dy: 0,
+          dw: w1,
+          dh: h1,
+        });
+      }
+      if (!drew1) {
+        return captureSnapshot();
+      }
+      if (hasCam2) {
+        const drew2 = await drawLoaderFrame(
+          aviLoaderCam2,
+          targetFrameCam2,
+          ctx,
+          w1 + gap,
+          0,
+          w1,
+          h1
+        );
+        if (!drew2 && videoUrlCam2) {
+          await drawDetachedVideoFrameToContext({
+            videoUrl: normalizeVideoUrl(videoUrlCam2),
+            targetFrame: targetFrameCam2,
+            containerFps: containerFps2Ref.current,
+            ctx,
+            dx: w1 + gap,
+            dy: 0,
+            dw: w1,
+            dh: h1,
+          });
+        }
+      }
+
+      // Draw tracked stereo points at this frame
+      for (const tr of tracks) {
+        if (!tr.visible) continue;
+        const st = tr.steps.find((s) => s.frame === targetFrameCam1);
+        if (!st) continue;
+        const p1x = st.cam1Px ?? st.px;
+        const p1y = st.cam1Py ?? st.py;
+        ctx.strokeStyle = tr.color || '#2563EB';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(p1x, p1y, 7, 0, Math.PI * 2);
+        ctx.stroke();
+
+        if (hasCam2 && st.cam2Px !== undefined && st.cam2Py !== undefined) {
+          ctx.beginPath();
+          ctx.arc(w1 + gap + st.cam2Px, st.cam2Py, 7, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+
+      const lbl1 = `CAM 1 | F#${targetFrameCam1}`;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
+      ctx.fillRect(8, 8, lbl1.length * 7.2 + 14, 20);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = 'bold 11px monospace';
+      ctx.fillText(lbl1, 15, 22);
+
+      if (hasCam2) {
+        const lbl2 = `CAM 2 | F#${targetFrameCam2}`;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
+        ctx.fillRect(w1 + gap + 8, 8, lbl2.length * 7.2 + 14, 20);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillText(lbl2, w1 + gap + 15, 22);
+      }
+
+      return encodeCanvasToReportJpeg(offscreen, 1600, 0.9)?.dataUrl ?? null;
+    },
+    [
+      currentFrame,
+      captureSnapshot,
+      triangulation,
+      clip.fps,
+      aviLoaderCam1,
+      aviLoaderCam2,
+      videoUrlCam1,
+      videoUrlCam2,
+      tracks,
+    ]
+  );
+
+  useEffect(() => {
+    onRegisterBatchFrameExtractor?.(extractStereoFrameAt);
+  }, [extractStereoFrameAt, onRegisterBatchFrameExtractor]);
 
   // Video Loaded Metadata Handlers (preserve user clip trims & use container FPS, never sensor FPS)
   const handleLoadedMetadataCam1 = useCallback(() => {
@@ -669,34 +1196,48 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     if (Number.isFinite(dur) && dur > 0) {
       const cFps = containerFps1Ref.current;
       const containerTotalFrames = Math.max(1, Math.round(dur * cFps));
-      const maxFrameIdx = containerTotalFrames - 1;
-      const isUninitializedDefault =
-        !clip.userTrimmed && clip.totalFrames === 10000 && clip.endFrame === 9999;
-
-      if (isUninitializedDefault) {
-        onUpdateClip({
-          totalFrames: containerTotalFrames,
-          startFrame: 0,
-          endFrame: maxFrameIdx,
-          playbackFps: cFps,
-        });
+      if (onHydrateCameraMetadata) {
+        onHydrateCameraMetadata('cam1', { totalFrames: containerTotalFrames, playbackFps: cFps });
       } else {
-        const clampedStart = Math.max(0, Math.min(maxFrameIdx, clip.startFrame));
-        const clampedEnd = Math.max(clampedStart, Math.min(maxFrameIdx, clip.endFrame));
-        if (
-          containerTotalFrames !== clip.totalFrames ||
-          clampedStart !== clip.startFrame ||
-          clampedEnd !== clip.endFrame
-        ) {
+        const maxFrameIdx = containerTotalFrames - 1;
+        const isUninitializedDefault =
+          !clip.userTrimmed &&
+          (!clip.initialized || (clip.totalFrames === 10000 && clip.endFrame === 9999));
+
+        if (isUninitializedDefault) {
           onUpdateClip({
             totalFrames: containerTotalFrames,
-            startFrame: clampedStart,
-            endFrame: clampedEnd,
+            startFrame: 0,
+            endFrame: maxFrameIdx,
+            playbackFps: cFps,
           });
+        } else {
+          const clampedStart = Math.max(0, Math.min(maxFrameIdx, clip.startFrame));
+          const clampedEnd = Math.max(clampedStart, Math.min(maxFrameIdx, clip.endFrame));
+          if (
+            containerTotalFrames !== clip.totalFrames ||
+            clampedStart !== clip.startFrame ||
+            clampedEnd !== clip.endFrame
+          ) {
+            onUpdateClip({
+              totalFrames: containerTotalFrames,
+              startFrame: clampedStart,
+              endFrame: clampedEnd,
+            });
+          }
         }
       }
     }
-  }, [isChunkedCam1, clip.totalFrames, clip.startFrame, clip.endFrame, clip.userTrimmed, onUpdateClip]);
+  }, [
+    isChunkedCam1,
+    clip.totalFrames,
+    clip.startFrame,
+    clip.endFrame,
+    clip.userTrimmed,
+    clip.initialized,
+    onHydrateCameraMetadata,
+    onUpdateClip,
+  ]);
 
   const handleLoadedMetadataCam2 = useCallback(() => {
     const v = videoRefCam2.current;
@@ -714,35 +1255,48 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     if (Number.isFinite(dur) && dur > 0) {
       const cFps2 = containerFps2Ref.current;
       const containerTotalFrames2 = Math.max(1, Math.round(dur * cFps2));
-      const maxFrameIdx2 = containerTotalFrames2 - 1;
-      const existing = triangulation.clipCam2;
-      const isUninitialized =
-        !existing || (!existing.userTrimmed && existing.totalFrames === 10000 && existing.endFrame === 9999);
+      if (onHydrateCameraMetadata) {
+        onHydrateCameraMetadata('cam2', { totalFrames: containerTotalFrames2, playbackFps: cFps2 });
+      } else {
+        const maxFrameIdx2 = containerTotalFrames2 - 1;
+        const existing = triangulation.clipCam2;
+        const isUninitialized =
+          !existing ||
+          (!existing.userTrimmed &&
+            (!existing.initialized || (existing.totalFrames === 10000 && existing.endFrame === 9999)));
 
-      const nextStart = isUninitialized ? 0 : Math.max(0, Math.min(maxFrameIdx2, existing.startFrame));
-      const nextEnd = isUninitialized
-        ? maxFrameIdx2
-        : Math.max(nextStart, Math.min(maxFrameIdx2, existing.endFrame));
+        const nextStart = isUninitialized ? 0 : Math.max(0, Math.min(maxFrameIdx2, existing.startFrame));
+        const nextEnd = isUninitialized
+          ? maxFrameIdx2
+          : Math.max(nextStart, Math.min(maxFrameIdx2, existing.endFrame));
 
-      if (
-        !existing ||
-        existing.totalFrames !== containerTotalFrames2 ||
-        existing.startFrame !== nextStart ||
-        existing.endFrame !== nextEnd
-      ) {
-        onUpdateTriangulation({
-          clipCam2: {
-            ...clipCam2,
-            startFrame: nextStart,
-            endFrame: nextEnd,
-            totalFrames: containerTotalFrames2,
-            playbackFps: cFps2,
-            ...(existing?.userTrimmed ? { userTrimmed: true } : {}),
-          },
-        });
+        if (
+          !existing ||
+          existing.totalFrames !== containerTotalFrames2 ||
+          existing.startFrame !== nextStart ||
+          existing.endFrame !== nextEnd
+        ) {
+          onUpdateTriangulation({
+            clipCam2: {
+              ...clipCam2,
+              startFrame: nextStart,
+              endFrame: nextEnd,
+              totalFrames: containerTotalFrames2,
+              playbackFps: cFps2,
+              initialized: true,
+              ...(existing?.userTrimmed ? { userTrimmed: true } : {}),
+            },
+          });
+        }
       }
     }
-  }, [isChunkedCam2, triangulation.clipCam2, clipCam2, onUpdateTriangulation]);
+  }, [
+    isChunkedCam2,
+    triangulation.clipCam2,
+    clipCam2,
+    onHydrateCameraMetadata,
+    onUpdateTriangulation,
+  ]);
 
   // Attach SeekControllers whenever native <video> elements mount or media switches
   useEffect(() => {
@@ -753,28 +1307,47 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     seekControllerCam2Ref.current.attach(!isChunkedCam2 && videoUrlCam2 ? videoRefCam2.current : null);
   }, [videoUrlCam2, isChunkedCam2]);
 
-  // Authoritative Play/Pause Toggles (no HTML5 v1.play()/v2.playbackRate — driven strictly by Master Clock RAF)
+  // Authoritative Play/Pause Toggles (driven strictly by DualFrameDecodeBarrier + Master Event-Time Clock)
   const handleTogglePlayBoth = useCallback(() => {
     if (isPlayingBoth) {
+      dualBarrierRef.current.abort();
       setIsPlayingBoth(false);
       mediaDiagnostics.stopInvariantTracking('cam1');
       mediaDiagnostics.stopInvariantTracking('cam2');
       return;
     }
-    if (stereoWindow.unionDurationSec <= 1e-9) return;
+    if (eventSpanInfo.masterDurationSec <= 1e-9) return;
     if (videoRefCam1.current) videoRefCam1.current.pause();
     if (videoRefCam2.current) videoRefCam2.current.pause();
     setIsPlayingCam1(false);
     setIsPlayingCam2(false);
 
-    if (masterTestTimeRef.current >= stereoWindow.unionEndSec - 1e-6) {
-      setMasterClockToTime(stereoWindow.unionStartSec);
+    if (
+      currentFrameRef.current >= clip.endFrame &&
+      currentFrameCam2Ref.current >= endFrameCam2
+    ) {
+      lastInternalCam1FrameRef.current = clip.startFrame;
+      lastReportedFrameRef.current = clip.startFrame;
+      onFrameChange(clip.startFrame);
+      currentFrameCam2Ref.current = startFrameCam2;
+      setCurrentFrameCam2(startFrameCam2);
+      masterTestTimeRef.current = 0;
+      setMasterTestTimeSec(0);
     }
     setIsPlayingBoth(true);
-  }, [isPlayingBoth, stereoWindow.unionDurationSec, stereoWindow.unionEndSec, stereoWindow.unionStartSec, setMasterClockToTime]);
+  }, [
+    isPlayingBoth,
+    eventSpanInfo.masterDurationSec,
+    clip.startFrame,
+    clip.endFrame,
+    startFrameCam2,
+    endFrameCam2,
+    onFrameChange,
+  ]);
 
   const handleTogglePlayCam1 = useCallback(() => {
     if (isPlayingCam1) {
+      dualBarrierRef.current.abort();
       setIsPlayingCam1(false);
       mediaDiagnostics.stopInvariantTracking('cam1');
       return;
@@ -793,6 +1366,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
 
   const handleTogglePlayCam2 = useCallback(() => {
     if (isPlayingCam2) {
+      dualBarrierRef.current.abort();
       setIsPlayingCam2(false);
       mediaDiagnostics.stopInvariantTracking('cam2');
       return;
@@ -814,10 +1388,232 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     setPlaybackSpeed(newSpeed);
   }, []);
 
-  // Unified Lockstep Master Physical Clock RAF Ticker (Play Both, Solo Cam 1, Solo Cam 2)
-  // Works identically across HTML5 <video>, UnifiedFrameSource (.avi/.mov/.gif/image sequence), and mixed pairs.
+  // Mutable playback/clip/sync config ref read inside runLockstep so frame updates or
+  // live speed/loop/clip adjustments NEVER tear down or abort DualFrameDecodeBarrier (Fix C1).
+  const playbackConfigRef = useRef({
+    clip,
+    clipCam2,
+    fpsCam1,
+    fpsCam2,
+    syncMode,
+    effectiveSubFrameResidualSec,
+    masterDurationSec: eventSpanInfo.masterDurationSec,
+    playbackSpeed,
+    isLooping,
+    isChunkedCam1,
+    isChunkedCam2,
+    onFrameChange,
+  });
+  playbackConfigRef.current = {
+    clip,
+    clipCam2,
+    fpsCam1,
+    fpsCam2,
+    syncMode,
+    effectiveSubFrameResidualSec,
+    masterDurationSec: eventSpanInfo.masterDurationSec,
+    playbackSpeed,
+    isLooping,
+    isChunkedCam1,
+    isChunkedCam2,
+    onFrameChange,
+  };
+
+  const renderOverlayRef = useRef<(canvas: HTMLCanvasElement | null, camId: 'cam1' | 'cam2') => void>(() => {});
+  const wasPlayingBothRef = useRef<boolean>(false);
+  const activePlaybackTauRef = useRef<number>(0);
+
+  // Lockstep DualFrameDecodeBarrier Async Playback Engine (Play Both)
+  // Keyed STRICTLY on [isPlayingBoth, aviLoaderCam1, aviLoaderCam2, videoUrlCam1, videoUrlCam2]
+  // so frame commits NEVER abort or restart the decode barrier loop (Fix C1).
   useEffect(() => {
-    if (!isPlayingBoth && !isPlayingCam1 && !isPlayingCam2) return;
+    if (!isPlayingBoth) {
+      wasPlayingBothRef.current = false;
+      return;
+    }
+
+    const startCfg = playbackConfigRef.current;
+    // Initialize tauSec ONLY on the false -> true playback start edge
+    if (!wasPlayingBothRef.current) {
+      wasPlayingBothRef.current = true;
+      let initialTau = masterTestTimeRef.current;
+      if (!Number.isFinite(initialTau) || initialTau < 0) {
+        initialTau = cameraFrameToEventTime(
+          'cam1',
+          currentFrameRef.current,
+          startCfg.clip,
+          startCfg.clipCam2,
+          startCfg.syncMode,
+          startCfg.effectiveSubFrameResidualSec
+        );
+      }
+      if (initialTau >= startCfg.masterDurationSec - 1e-6) {
+        initialTau = 0;
+      }
+      activePlaybackTauRef.current = initialTau;
+    }
+
+    let cancelled = false;
+    const barrier = dualBarrierRef.current;
+
+    const decodeCam1 = async (targetF1: number): Promise<'decoded' | 'skipped' | 'error'> => {
+      const cfg = playbackConfigRef.current;
+      if (cfg.isChunkedCam1 && aviLoaderCam1?.metadata) {
+        try {
+          if (typeof aviLoaderCam1.getFrame === 'function') {
+            const bmp = await aviLoaderCam1.getFrame(targetF1);
+            if (!cancelled) {
+              if (bmp) {
+                aviBitmapCam1Ref.current = bmp;
+                aviImageDataCam1Ref.current = null;
+              } else {
+                aviBitmapCam1Ref.current = null;
+                aviImageDataCam1Ref.current = await aviLoaderCam1.getFrameImageData(targetF1);
+              }
+            }
+            return 'decoded';
+          }
+          const img = await aviLoaderCam1.getFrameImageData(targetF1);
+          if (!cancelled) {
+            aviBitmapCam1Ref.current = null;
+            aviImageDataCam1Ref.current = img;
+          }
+          return 'decoded';
+        } catch {
+          return 'error';
+        }
+      }
+      if (!cfg.isChunkedCam1 && videoUrlCam1 && videoRefCam1.current) {
+        const seekTime1 = Math.max(0.0005, targetF1 / containerFps1Ref.current);
+        const outcome = await seekControllerCam1Ref.current.seek(seekTime1);
+        return outcome === 'error' ? 'error' : outcome === 'skipped' ? 'skipped' : 'decoded';
+      }
+      return 'skipped';
+    };
+
+    const decodeCam2 = async (targetF2: number): Promise<'decoded' | 'skipped' | 'error'> => {
+      const cfg = playbackConfigRef.current;
+      if (cfg.isChunkedCam2 && aviLoaderCam2?.metadata) {
+        try {
+          if (typeof aviLoaderCam2.getFrame === 'function') {
+            const bmp = await aviLoaderCam2.getFrame(targetF2);
+            if (!cancelled) {
+              if (bmp) {
+                aviBitmapCam2Ref.current = bmp;
+                aviImageDataCam2Ref.current = null;
+              } else {
+                aviBitmapCam2Ref.current = null;
+                aviImageDataCam2Ref.current = await aviLoaderCam2.getFrameImageData(targetF2);
+              }
+            }
+            return 'decoded';
+          }
+          const img = await aviLoaderCam2.getFrameImageData(targetF2);
+          if (!cancelled) {
+            aviBitmapCam2Ref.current = null;
+            aviImageDataCam2Ref.current = img;
+          }
+          return 'decoded';
+        } catch {
+          return 'error';
+        }
+      }
+      if (!cfg.isChunkedCam2 && videoUrlCam2 && videoRefCam2.current) {
+        const seekTime2 = Math.max(0.0005, targetF2 / containerFps2Ref.current);
+        const outcome = await seekControllerCam2Ref.current.seek(seekTime2);
+        return outcome === 'error' ? 'error' : outcome === 'skipped' ? 'skipped' : 'decoded';
+      }
+      return 'skipped';
+    };
+
+    const sleep = (ms: number) => new Promise<void>((res) => setTimeout(res, ms));
+
+    const runLockstep = async () => {
+      let lastWallMs = performance.now();
+      let tauSec = activePlaybackTauRef.current;
+
+      while (!cancelled) {
+        const cfg = playbackConfigRef.current;
+        const primaryFps = Math.max(cfg.fpsCam1, cfg.fpsCam2);
+        const frameBudgetMs = Math.max(
+          12,
+          Math.round(1000 / Math.min(60, Math.max(1, primaryFps * cfg.playbackSpeed)))
+        );
+
+        const mapped = mapEventTimeToCameraFrames(
+          tauSec,
+          cfg.clip,
+          cfg.clipCam2,
+          cfg.syncMode,
+          cfg.effectiveSubFrameResidualSec
+        );
+
+        const barrierRes = await barrier.acquireAndDecode(
+          mapped.frameCam1,
+          mapped.frameCam2,
+          decodeCam1,
+          decodeCam2
+        );
+        if (cancelled || barrierRes.aborted) break;
+
+        // Paint BOTH cameras in lockstep immediately and commit synchronized frame state
+        lastInternalCam1FrameRef.current = mapped.frameCam1;
+        lastReportedFrameRef.current = mapped.frameCam1;
+        currentFrameRef.current = mapped.frameCam1;
+        currentFrameCam2Ref.current = mapped.frameCam2;
+        masterTestTimeRef.current = mapped.tauSec;
+        activePlaybackTauRef.current = mapped.tauSec;
+
+        renderOverlayRef.current(canvasRefCam1.current, 'cam1');
+        renderOverlayRef.current(canvasRefCam2.current, 'cam2');
+
+        cfg.onFrameChange(mapped.frameCam1);
+        setCurrentFrameCam2(mapped.frameCam2);
+        setMasterTestTimeSec(mapped.tauSec);
+
+        // Pace smoothly when hardware decode finishes faster than target frame interval
+        const remainingWait = frameBudgetMs - barrierRes.elapsedMs;
+        if (remainingWait > 2) {
+          await sleep(remainingWait);
+          if (cancelled) break;
+        }
+
+        const nowMs = performance.now();
+        const wallDtSec = Math.max(1 / 120, Math.min(0.1, (nowMs - lastWallMs) / 1000));
+        lastWallMs = nowMs;
+
+        const latestCfg = playbackConfigRef.current;
+        const latestPrimaryFps = Math.max(latestCfg.fpsCam1, latestCfg.fpsCam2);
+        const stepSec = Math.max(
+          1 / Math.max(1, latestPrimaryFps),
+          computeAdaptiveClockStepSec(wallDtSec, latestPrimaryFps, latestCfg.playbackSpeed)
+        );
+        tauSec += stepSec;
+
+        if (tauSec > latestCfg.masterDurationSec + 1e-6) {
+          if (latestCfg.isLooping) {
+            tauSec = 0;
+          } else {
+            activePlaybackTauRef.current = latestCfg.masterDurationSec;
+            setIsPlayingBoth(false);
+            break;
+          }
+        }
+        activePlaybackTauRef.current = tauSec;
+      }
+    };
+
+    void runLockstep();
+
+    return () => {
+      cancelled = true;
+      barrier.abort();
+    };
+  }, [isPlayingBoth, aviLoaderCam1, aviLoaderCam2, videoUrlCam1, videoUrlCam2]);
+
+  // Solo Cam 1 / Solo Cam 2 RAF Ticker (independent single-camera transport)
+  useEffect(() => {
+    if (isPlayingBoth || (!isPlayingCam1 && !isPlayingCam2)) return;
 
     let rafId = 0;
     let lastTs: number | null = null;
@@ -833,22 +1629,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
       const realDtSec = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
 
-      if (isPlayingBoth) {
-        const primaryFps = Math.max(fpsCam1, fpsCam2);
-        const dtTest = computeAdaptiveClockStepSec(realDtSec, primaryFps, playbackSpeed);
-        let nextT = masterTestTimeRef.current + dtTest;
-
-        if (nextT >= stereoWindow.unionEndSec) {
-          if (isLooping) {
-            nextT = stereoWindow.unionStartSec;
-          } else {
-            setMasterClockToTime(stereoWindow.unionEndSec);
-            setIsPlayingBoth(false);
-            return;
-          }
-        }
-        setMasterClockToTime(nextT);
-      } else if (isPlayingCam1) {
+      if (isPlayingCam1) {
         const dtTest1 = computeAdaptiveClockStepSec(realDtSec, fpsCam1, playbackSpeed);
         soloCam1Float += dtTest1 * fpsCam1;
         if (soloCam1Float >= clip.endFrame) {
@@ -910,14 +1691,12 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     clip.endFrame,
     startFrameCam2,
     endFrameCam2,
-    stereoWindow.unionStartSec,
-    stereoWindow.unionEndSec,
-    setMasterClockToTime,
     onFrameChange,
   ]);
 
-  // Route ALL HTML5 <video> seeks (both lockstep playback and scrubbing) through per-camera SeekController
+  // Route HTML5 <video> seeks during paused scrubbing or solo playback (Play Both uses DualFrameDecodeBarrier directly)
   useEffect(() => {
+    if (isPlayingBoth) return;
     if (!isChunkedCam1 && videoUrlCam1 && videoRefCam1.current) {
       const seekTime1 = Math.max(0.0005, currentFrame / containerFps1);
       void seekControllerCam1Ref.current.seek(seekTime1);
@@ -928,6 +1707,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     }
     lastReportedFrameRef.current = currentFrame;
   }, [
+    isPlayingBoth,
     currentFrame,
     currentFrameCam2,
     containerFps1,
@@ -941,6 +1721,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   // Safe video reload ONLY when videoUrlCam1 changes (never re-runs on frame or FPS changes)
   useEffect(() => {
     const v1 = videoRefCam1.current;
+    seekControllerCam1Ref.current.cancel();
     if (v1 && videoUrlCam1 && !isChunkedCam1) {
       v1.pause();
       setIsPlayingBoth(false);
@@ -965,6 +1746,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
       }
 
       return () => {
+        seekControllerCam1Ref.current.cancel();
         v1.removeEventListener('loadeddata', handleReady);
       };
     }
@@ -973,6 +1755,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   // Safe video reload ONLY when videoUrlCam2 changes (fixes Audit 2 Cam 2 freeze bug)
   useEffect(() => {
     const v2 = videoRefCam2.current;
+    seekControllerCam2Ref.current.cancel();
     if (v2 && videoUrlCam2 && !isChunkedCam2) {
       v2.pause();
       setIsPlayingBoth(false);
@@ -997,6 +1780,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
       }
 
       return () => {
+        seekControllerCam2Ref.current.cancel();
         v2.removeEventListener('loadeddata', handleReady);
       };
     }
@@ -1093,22 +1877,39 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
         }
       }
 
-      // 1. Draw origin crosshair & coordinate axes for this camera
+      // 1. Draw origin crosshair & coordinate axes for this camera (honoring independent axisAngleRad tilt)
       const origin = camId === 'cam1' ? triangulation.originCam1 : triangulation.originCam2;
+      const axisTiltRad =
+        camId === 'cam1'
+          ? triangulation.cam1Metric?.axisAngleRad || 0
+          : triangulation.cam2Metric?.axisAngleRad || 0;
+      const cosA = Math.cos(axisTiltRad);
+      const sinA = Math.sin(axisTiltRad);
+      const axLen = 28;
       ctx.strokeStyle = camId === 'cam1' ? 'rgba(30, 58, 95, 0.85)' : 'rgba(5, 150, 105, 0.85)';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.moveTo(origin.x - 24, origin.y);
-      ctx.lineTo(origin.x + 24, origin.y);
-      ctx.moveTo(origin.x, origin.y - 24);
-      ctx.lineTo(origin.x, origin.y + 24);
+      // +X / +Z axis rotated by axisTiltRad (matching pixelToWorld sign convention)
+      ctx.moveTo(origin.x - axLen * cosA, origin.y + axLen * sinA);
+      ctx.lineTo(origin.x + axLen * cosA, origin.y - axLen * sinA);
+      // +Y axis rotated by axisTiltRad
+      ctx.moveTo(origin.x + axLen * sinA, origin.y + axLen * cosA);
+      ctx.lineTo(origin.x - axLen * sinA, origin.y - axLen * cosA);
       ctx.stroke();
 
       // Axis labels
       ctx.fillStyle = camId === 'cam1' ? '#1e3a5f' : '#047857';
       ctx.font = 'bold 11px monospace';
-      ctx.fillText(camId === 'cam1' ? '+X' : '+Z', origin.x + 28, origin.y + 4);
-      ctx.fillText('+Y', origin.x - 6, origin.y - 28);
+      ctx.fillText(
+        camId === 'cam1' ? '+X' : '+Z',
+        origin.x + (axLen + 4) * cosA,
+        origin.y - (axLen + 4) * sinA + 4
+      );
+      ctx.fillText(
+        '+Y',
+        origin.x - (axLen + 4) * sinA - 6,
+        origin.y - (axLen + 4) * cosA
+      );
 
       // 1b. Interactive Calibration Stick (100mm / shock sticker / known reference)
       const calStick = camId === 'cam1' ? calStickCam1 : calStickCam2;
@@ -1171,32 +1972,83 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
         ctx.restore();
       }
 
-      // 2. Trajectory lines
-      if (showTrails && steps.length > 1) {
-        ctx.strokeStyle = activeTrack.color || '#3b82f6';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        let started = false;
-        for (const s of steps) {
-          const pt = camId === 'cam1' ? s.cam1 : s.cam2;
-          if (!pt) continue;
-          if (!started) {
-            ctx.moveTo(pt.px, pt.py);
-            started = true;
-          } else {
-            ctx.lineTo(pt.px, pt.py);
+      // 2. Trajectory lines (prefer separated raw per-camera stream when populated, else fused steps)
+      const rawCamObs = camId === 'cam1' ? activeTrack.stepsCam1 : activeTrack.stepsCam2;
+      const hasRawStream = Boolean(rawCamObs && rawCamObs.length > 0);
+      if (showTrails) {
+        if (hasRawStream && rawCamObs!.length > 1) {
+          const sortedCamObs = [...rawCamObs!].sort((a, b) => a.frame - b.frame);
+          ctx.strokeStyle = activeTrack.color || '#3b82f6';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          sortedCamObs.forEach((obs, i) => {
+            if (i === 0) ctx.moveTo(obs.px, obs.py);
+            else ctx.lineTo(obs.px, obs.py);
+          });
+          ctx.stroke();
+        } else if (steps.length > 1) {
+          ctx.strokeStyle = activeTrack.color || '#3b82f6';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          let started = false;
+          for (const s of steps) {
+            const pt = camId === 'cam1' ? s.cam1 : s.cam2;
+            if (!pt) continue;
+            if (!started) {
+              ctx.moveTo(pt.px, pt.py);
+              started = true;
+            } else {
+              ctx.lineTo(pt.px, pt.py);
+            }
           }
+          ctx.stroke();
         }
-        ctx.stroke();
       }
 
       // 3. Draw Reticles for tracked points on this camera
+      const activeCamFrame = camId === 'cam1' ? currentFrame : currentFrameCam2;
+      if (hasRawStream) {
+        rawCamObs!.forEach((obs) => {
+          const isCur = obs.frame === activeCamFrame;
+          ctx.strokeStyle = isCur ? '#ef4444' : activeTrack.color || '#3b82f6';
+          ctx.lineWidth = isCur ? 2 : 1.25;
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.arc(obs.px, obs.py, isCur ? 6.5 : 4, 0, Math.PI * 2);
+          ctx.stroke();
+
+          const tick = isCur ? 12 : 7;
+          const gap = isCur ? 3.5 : 2;
+          ctx.beginPath();
+          ctx.moveTo(obs.px - tick, obs.py);
+          ctx.lineTo(obs.px - gap, obs.py);
+          ctx.moveTo(obs.px + gap, obs.py);
+          ctx.lineTo(obs.px + tick, obs.py);
+          ctx.moveTo(obs.px, obs.py - tick);
+          ctx.lineTo(obs.px, obs.py - gap);
+          ctx.moveTo(obs.px, obs.py + gap);
+          ctx.lineTo(obs.px, obs.py + tick);
+          ctx.stroke();
+
+          if (isCur) {
+            ctx.fillStyle = '#ef4444';
+            ctx.font = 'bold 10px monospace';
+            ctx.fillText(`F#${obs.frame}`, obs.px + 10, obs.py - 10);
+          }
+        });
+      }
+
       steps.forEach((s) => {
         const pt = camId === 'cam1' ? s.cam1 : s.cam2;
         if (!pt) return;
-
-        const isCur = s.frame === currentFrame;
         const isInterpolated = camId === 'cam2' ? s.isInterpolatedCam2 : s.isInterpolatedCam1;
+        // Skip non-interpolated points if already drawn from separated rawCamObs
+        if (hasRawStream && !isInterpolated) return;
+
+        const isCur =
+          camId === 'cam1'
+            ? (s.sourceCam1Frame ?? s.frame) === currentFrame
+            : (s.sourceCam2Frame ?? s.cam2Frame ?? s.frame) === currentFrameCam2;
 
         // Reticle colors
         const strokeColor = isCur ? '#ef4444' : isInterpolated ? '#d97706' : (activeTrack.color || '#3b82f6');
@@ -1234,7 +2086,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           ctx.fillStyle = '#ef4444';
           ctx.font = 'bold 10px monospace';
           const labelText = isInterpolated
-            ? `P#${s.frame} [~Spline]`
+            ? `P#${s.frame} [PCHIP]`
             : `P#${s.frame}`;
           ctx.fillText(labelText, pt.px + 10, pt.py - 10);
         }
@@ -1282,7 +2134,10 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     [
       triangulation,
       steps,
+      activeTrack.stepsCam1,
+      activeTrack.stepsCam2,
       currentFrame,
+      currentFrameCam2,
       showTrails,
       activeTrack.color,
       activeCameraHover,
@@ -1296,19 +2151,32 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     ]
   );
 
-  // Trigger render on frame or state change
+  renderOverlayRef.current = renderOverlay;
+
+  // Synchronous canvas overlay repaint on frame, pointer, zoom, or track state change (Fix H1)
   useEffect(() => {
     renderOverlay(canvasRefCam1.current, 'cam1');
     renderOverlay(canvasRefCam2.current, 'cam2');
-  }, [renderOverlay, currentFrame, steps, canvasSizeCam1, canvasSizeCam2, calStickCam1, calStickCam2]);
+  }, [
+    renderOverlay,
+    currentFrame,
+    currentFrameCam2,
+    steps,
+    canvasSizeCam1,
+    canvasSizeCam2,
+    calStickCam1,
+    calStickCam2,
+  ]);
 
-  // Decode frame on demand for Camera 1 when aviLoaderCam1 (UnifiedFrameSource) is active
+  // Decode frame on demand for Camera 1 when aviLoaderCam1 (UnifiedFrameSource) is active.
+  // Decoupled from mouse/zoom/overlay renders and paused during lockstep Play Both (Fix H1).
   useEffect(() => {
     if (!isChunkedCam1 || !aviLoaderCam1?.metadata) {
       aviBitmapCam1Ref.current = null;
       aviImageDataCam1Ref.current = null;
       return;
     }
+    if (isPlayingBoth) return;
     setCam1Error(null);
     setCanvasSizeCam1({
       width: aviLoaderCam1.metadata.width || 640,
@@ -1326,21 +2194,25 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           aviBitmapCam1Ref.current = null;
           aviImageDataCam1Ref.current = await aviLoaderCam1.getFrameImageData(currentFrame);
         }
-        renderOverlay(canvasRefCam1.current, 'cam1');
+        if (!cancelled) {
+          renderOverlayRef.current(canvasRefCam1.current, 'cam1');
+        }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [isChunkedCam1, aviLoaderCam1, currentFrame, renderOverlay]);
+  }, [isChunkedCam1, aviLoaderCam1, currentFrame, toneMapRevCam1, isPlayingBoth]);
 
-  // Decode frame on demand for Camera 2 when aviLoaderCam2 (UnifiedFrameSource) is active
+  // Decode frame on demand for Camera 2 when aviLoaderCam2 (UnifiedFrameSource) is active.
+  // Decoupled from mouse/zoom/overlay renders and paused during lockstep Play Both (Fix H1).
   useEffect(() => {
     if (!isChunkedCam2 || !aviLoaderCam2?.metadata) {
       aviBitmapCam2Ref.current = null;
       aviImageDataCam2Ref.current = null;
       return;
     }
+    if (isPlayingBoth) return;
     setCam2Error(null);
     setCanvasSizeCam2({
       width: aviLoaderCam2.metadata.width || 640,
@@ -1358,13 +2230,15 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           aviBitmapCam2Ref.current = null;
           aviImageDataCam2Ref.current = await aviLoaderCam2.getFrameImageData(currentFrameCam2);
         }
-        renderOverlay(canvasRefCam2.current, 'cam2');
+        if (!cancelled) {
+          renderOverlayRef.current(canvasRefCam2.current, 'cam2');
+        }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [isChunkedCam2, aviLoaderCam2, currentFrameCam2, renderOverlay]);
+  }, [isChunkedCam2, aviLoaderCam2, currentFrameCam2, toneMapRevCam2, isPlayingBoth]);
 
   // Video element repaint listener so paused frames always draw on Cam 1 & Cam 2
   useEffect(() => {
@@ -1418,7 +2292,9 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     return { px, py };
   };
 
-  // Place or update a 3D Stereo point on Cam 1 or Cam 2 with anchor-aligned multi-rate physical timestamps & DLT triangulation
+  // Place or update a 3D Stereo point on Cam 1 or Cam 2
+  // Routes strictly to separated per-camera streams (stepsCam1 / stepsCam2) when onRecordStereoObservation is wired,
+  // preventing the Frame 19 -> Frame 71 cross-camera collision bug.
   const commitStereoPointAtFrame = (
     camId: 'cam1' | 'cam2',
     px: number,
@@ -1426,9 +2302,43 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     targetFrame: number,
     allowAutoAdvance: boolean
   ) => {
-    const t1 = frameToPhysicalTestTime(targetFrame, anchorCam1, fpsCam1) + (clip.startTime || 0);
-    const t2 = frameToPhysicalTestTime(currentFrameCam2, anchorCam2, fpsCam2) + (clipCam2.startTime || 0);
-    const existing = steps.find((s) => s.frame === targetFrame);
+    if (onRecordStereoObservation) {
+      // Fix C7: Honor explicit targetFrame for BOTH Cam 1 and Cam 2 (critical when dragging an earlier Cam 2 point)
+      const obsFrame = targetFrame;
+      const ptsArr = camId === 'cam1' ? clip.frameTimestampsSec : clipCam2.frameTimestampsSec;
+      const ptsSec =
+        ptsArr && obsFrame >= 0 && obsFrame < ptsArr.length && Number.isFinite(ptsArr[obsFrame])
+          ? ptsArr[obsFrame]
+          : undefined;
+
+      onRecordStereoObservation(camId, {
+        frame: obsFrame,
+        px,
+        py,
+        ...(ptsSec !== undefined ? { ptsSec } : {}),
+      });
+
+      if (allowAutoAdvance && autoAdvance) {
+        if (camId === 'cam1') {
+          if (currentFrame + clip.stepSize <= clip.endFrame) {
+            onFrameChange(currentFrame + clip.stepSize);
+          }
+        } else {
+          if (currentFrameCam2 + clipCam2.stepSize <= endFrameCam2) {
+            const nextF2 = currentFrameCam2 + clipCam2.stepSize;
+            currentFrameCam2Ref.current = nextF2;
+            setCurrentFrameCam2(nextF2);
+          }
+        }
+      }
+      return;
+    }
+
+    const t1Frame = camId === 'cam1' ? targetFrame : currentFrame;
+    const t2Frame = camId === 'cam2' ? targetFrame : currentFrameCam2;
+    const t1 = frameToPhysicalTestTime(t1Frame, anchorCam1, fpsCam1) + (clip.startTime || 0);
+    const t2 = frameToPhysicalTestTime(t2Frame, anchorCam2, fpsCam2) + (clipCam2.startTime || 0);
+    const existing = steps.find((s) => s.frame === t1Frame);
 
     let newCam1 = existing?.cam1 || null;
     let newCam2 = existing?.cam2 || null;
@@ -1522,32 +2432,37 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     let worldY = existing?.y ?? 0;
     let worldZ = existing?.z ?? 0;
     let residual: number | null = null;
+    let stepRejected = false;
 
     if (newCam1 && newCam2) {
-      const dlt = buildDefaultDLT(
-        triangulation.method,
-        triangulation.pixelsPerMeterCam1,
-        triangulation.pixelsPerMeterCam2,
-        triangulation.originCam1,
-        triangulation.originCam2,
-        triangulation.baselineMeters,
-        triangulation.convergenceAngleDeg
-      );
-
-      const tri = triangulateDLT(
-        newCam1.px,
-        newCam1.py,
-        triangulation.dltCam1 || dlt.dltCam1,
-        newCam2.px,
-        newCam2.py,
-        triangulation.dltCam2 || dlt.dltCam2
-      );
-
-      if (tri) {
-        worldX = tri.x;
-        worldY = tri.y;
-        worldZ = tri.z;
-        residual = tri.residual;
+      const dltRes = resolveCalibratedDLTMatrices(triangulation);
+      if (dltRes.valid && dltRes.dltCam1 && dltRes.dltCam2) {
+        const tri = triangulateDLT(
+          newCam1.px,
+          newCam1.py,
+          dltRes.dltCam1,
+          newCam2.px,
+          newCam2.py,
+          dltRes.dltCam2
+        );
+        if (tri) {
+          worldX = tri.x;
+          worldY = tri.y;
+          worldZ = tri.z;
+          residual = tri.residual;
+        } else {
+          stepRejected = true;
+          worldX = NaN;
+          worldY = NaN;
+          worldZ = NaN;
+          residual = null;
+        }
+      } else {
+        stepRejected = true;
+        worldX = NaN;
+        worldY = NaN;
+        worldZ = NaN;
+        residual = null;
       }
     } else if (camId === 'cam1') {
       worldX = (px - triangulation.originCam1.x) / triangulation.pixelsPerMeterCam1;
@@ -1573,6 +2488,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
       cam2Frame: currentFrameCam2,
       isInterpolatedCam1,
       isInterpolatedCam2,
+      rejected: stepRejected || undefined,
       temporalDeltaSeconds: temporalDelta,
       x: worldX,
       y: worldY,
@@ -1643,23 +2559,26 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
         return;
       }
 
-      // Check existing marked point on this camera
+      // Check existing marked point on this camera's own native stream (Fix C7)
       const ptRadius = Math.max(2.0, 10 / Math.max(0.5, camZoom));
-      const existingPtStep = steps.find((s) => {
-        const pt = camId === 'cam1' ? s.cam1 : s.cam2;
-        return pt && Math.hypot(px - pt.px, py - pt.py) < ptRadius;
-      });
-      if (existingPtStep) {
-        onBeginHistoryAction?.(`Drag ${camId.toUpperCase()} Point F#${existingPtStep.frame}`);
-        setDragStickTarget({ camId, type: 'point', frame: existingPtStep.frame });
-        onFrameChange(existingPtStep.frame);
+      const hitPoint = resolveStereoHitTestPoint(camId, px, py, ptRadius, activeTrack);
+      if (hitPoint) {
+        onBeginHistoryAction?.(`Drag ${camId.toUpperCase()} Point F#${hitPoint.frame}`);
+        setDragStickTarget({ camId, type: 'point', frame: hitPoint.frame });
+        if (camId === 'cam1') {
+          onFrameChange(hitPoint.frame);
+        } else {
+          currentFrameCam2Ref.current = hitPoint.frame;
+          setCurrentFrameCam2(hitPoint.frame);
+        }
         return;
       }
     }
 
-    // Holding Shift -> Immediate Sub-Pixel Stereo Point Mark
+    // Holding Shift -> Immediate Sub-Pixel Stereo Point Mark on this camera's own current frame
     if (e.shiftKey || isShiftPressed) {
-      commitStereoPointAtFrame(camId, px, py, currentFrame, true);
+      const nativeFrame = camId === 'cam1' ? currentFrame : currentFrameCam2;
+      commitStereoPointAtFrame(camId, px, py, nativeFrame, true);
       return;
     }
 
@@ -1692,7 +2611,8 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           warningTimerRef.current = setTimeout(() => setShowShiftWarning(false), 2600);
         } else {
           const { px, py } = getStereoCanvasCoords(e, camId);
-          commitStereoPointAtFrame(camId, px, py, currentFrame, true);
+          const nativeFrame = camId === 'cam1' ? currentFrame : currentFrameCam2;
+          commitStereoPointAtFrame(camId, px, py, nativeFrame, true);
         }
       }
       return;
@@ -1936,8 +2856,8 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   return (
     <div id="dual-video-player-stage" className="flex flex-col h-full bg-[#F1F3F5] select-none">
       {/* Compact 28px Stereo Sub-Header */}
-      <div className="h-[28px] bg-[#E2E8F0] border-b border-[#CBD5E1] px-2.5 flex items-center justify-between gap-2 text-[11px] shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
+      <div className="min-h-[28px] bg-[#E2E8F0] border-b border-[#CBD5E1] px-2.5 py-0.5 flex flex-wrap items-center justify-between gap-1.5 text-[11px] shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           <span className="font-bold text-[#1E293B] flex items-center gap-1.5 shrink-0">
             <Camera className="w-3.5 h-3.5 text-[#2563EB]" />
             <span>3D Stereo Rig</span>
@@ -1949,6 +2869,122 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
               {triangulation.method.replace(/-/g, ' ')}
             </strong>
           </div>
+
+          {/* Exact FPS Lock vs Event Span Lock quick switcher */}
+          <div className="flex bg-white border border-[#CBD5E1] p-0.5 rounded-[3px] text-[9.5px] font-mono">
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateTriangulation({
+                  syncConfig: { ...canonicalSync, syncMode: 'exact-fps' },
+                })
+              }
+              className={`px-1.5 py-0.2 rounded-[2px] font-bold cursor-pointer ${
+                syncMode === 'exact-fps'
+                  ? 'bg-[#1e3a5f] text-white'
+                  : 'text-[#475569] hover:bg-[#F1F3F5]'
+              }`}
+              title="Exact FPS Lock anchored at Start Frames (tau=0)"
+            >
+              FPS Lock
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateTriangulation({
+                  syncConfig: { ...canonicalSync, syncMode: 'span-lock' },
+                })
+              }
+              className={`px-1.5 py-0.2 rounded-[2px] font-bold cursor-pointer ${
+                syncMode === 'span-lock'
+                  ? 'bg-[#1e3a5f] text-white'
+                  : 'text-[#475569] hover:bg-[#F1F3F5]'
+              }`}
+              title="Start-to-End Event Span Lock (normalized u in [0,1])"
+            >
+              Span Lock
+            </button>
+          </div>
+
+          {/* Revision #5: Subtle 1-click hint when Cam 1 & Cam 2 clip durations differ under Exact FPS Lock */}
+          {spanMismatchInfo.hasMismatch && (
+            <button
+              id="btn-span-mismatch-hint"
+              type="button"
+              onClick={() =>
+                onUpdateTriangulation({
+                  syncConfig: { ...canonicalSync, syncMode: 'span-lock' },
+                })
+              }
+              className="flex items-center gap-1 bg-amber-50 hover:bg-amber-100 border border-amber-400 rounded-[3px] px-1.5 py-0.5 text-[9.5px] font-mono text-amber-900 font-semibold cursor-pointer"
+              title={`Clip durations differ (${spanMismatchInfo.durationCam1Sec.toFixed(3)}s vs ${spanMismatchInfo.durationCam2Sec.toFixed(3)}s). Click to switch to Event Span Lock.`}
+            >
+              <span>
+                Span {spanMismatchInfo.durationCam1Sec.toFixed(2)}s vs {spanMismatchInfo.durationCam2Sec.toFixed(2)}s &rarr; Span Lock
+              </span>
+            </button>
+          )}
+
+          {/* Revision #3: Live Metric Scale Parity Diagnostic Pill + 1-click Auto-Align Cam 2 Origin */}
+          {triangulation.metricParity && triangulation.metricParity.overlapSampleCount > 0 && (
+            <div className="flex items-center gap-1 bg-white border border-[#CBD5E1] rounded-[3px] px-1.5 py-0.5 text-[9.5px] font-mono text-[#1E293B]">
+              <span
+                title={`Shared Axis (${triangulation.metricParity.sharedAxisLabel}) — Absolute RMS: ${(triangulation.metricParity.sharedAxisRmsMm ?? 0).toFixed(2)} mm | Displacement RMS: ${(triangulation.metricParity.displacementRmsMm ?? 0).toFixed(2)} mm (n=${triangulation.metricParity.overlapSampleCount})`}
+              >
+                Parity: Abs {(triangulation.metricParity.sharedAxisRmsMm ?? 0).toFixed(1)}mm | Disp{' '}
+                <strong
+                  className={
+                    (triangulation.metricParity.displacementRmsMm ?? 0) <= 5.0
+                      ? 'text-emerald-700'
+                      : 'text-amber-700'
+                  }
+                >
+                  {(triangulation.metricParity.displacementRmsMm ?? 0).toFixed(1)}mm
+                </strong>
+              </span>
+              {triangulation.metricParity.originOffsetOnly && onAutoAlignCam2Origin && (
+                <button
+                  id="btn-auto-align-cam2-origin"
+                  type="button"
+                  onClick={onAutoAlignCam2Origin}
+                  className="ml-1 px-1.5 py-0.2 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[2px] text-[9px] font-bold cursor-pointer"
+                  title="Scale matches cleanly (Disp RMS <= 5 mm) but origins are offset. Click to auto-align Cam 2 origin to Cam 1 at tau = 0."
+                >
+                  Auto-Align Cam 2 Origin
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Cadence Diagnostic Badge (4+1 irregular cadence detection + optional local step-ratio recovery toggle) */}
+          {(triangulation.cadenceCam1?.irregularCadenceDetected ||
+            triangulation.cadenceCam2?.irregularCadenceDetected) && (
+            <button
+              id="btn-cadence-recovery-toggle"
+              type="button"
+              onClick={() =>
+                onUpdateTriangulation({
+                  syncConfig: {
+                    ...canonicalSync,
+                    useLocalCadenceRecovery: !canonicalSync.useLocalCadenceRecovery,
+                  },
+                })
+              }
+              className={`flex items-center gap-1 rounded-[3px] px-1.5 py-0.5 text-[9.5px] font-mono font-bold border cursor-pointer ${
+                canonicalSync.useLocalCadenceRecovery
+                  ? 'bg-emerald-50 border-emerald-500 text-emerald-900'
+                  : 'bg-amber-50 border-amber-400 text-amber-900'
+              }`}
+              title="Irregular 4+1 frame cadence detected. Click to toggle Local Step-Ratio Dropped-Frame Recovery."
+            >
+              <Activity className="w-3 h-3" />
+              <span>
+                {canonicalSync.useLocalCadenceRecovery
+                  ? 'Cadence Recovery: ON'
+                  : 'Irregular Cadence (4+1) — Fix'}
+              </span>
+            </button>
+          )}
 
           {isMultiRate ? (
             <div className="flex items-center gap-1 bg-amber-50 border border-amber-300 rounded-[3px] px-1.5 py-0.5 text-[10px] font-mono text-amber-900 font-bold">
@@ -1969,7 +3005,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
               type="button"
               onClick={onOpenTriangulationModal}
               className="h-[22px] flex items-center gap-1 px-2 rounded-[3px] bg-white hover:bg-[#F8FAFC] border border-[#CBD5E1] text-[#1E293B] text-[10.5px] font-semibold transition-colors cursor-pointer"
-              title="Configure Stereo Geometry, Frame Rates & Sub-Frame Spline Sync"
+              title="Configure Stereo Geometry, Frame Rates & Sub-Frame PCHIP Sync"
             >
               <Sliders className="w-3 h-3 text-[#2563EB]" />
               <span>DLT / Sync Setup</span>
@@ -2012,6 +3048,30 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
               Cam 2
             </button>
           </div>
+
+          {onSnapToReport && (
+            <button
+              type="button"
+              onClick={() => {
+                const url = captureSnapshot();
+                if (!url) return;
+                onSnapToReport({
+                  dataUrl: url,
+                  mimeType: url.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png',
+                  kind: 'stereo-pair',
+                  title: `Stereo Pair Frame ${currentFrame}`,
+                  caption: `Synchronized side-by-side Cam 1 & Cam 2 stereo frame at F#${currentFrame} (t = ${masterTestTimeSec.toFixed(4)} s).`,
+                  frameIndex: currentFrame,
+                  timestampSec: masterTestTimeSec,
+                });
+              }}
+              className="px-2 py-0.5 bg-white hover:bg-blue-50 border border-[#CBD5E1] hover:border-[#2563EB] text-[#1E293B] hover:text-[#1D4ED8] rounded-[2px] text-[10px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+              title="Queue synchronized Cam 1 + Cam 2 stereo snapshot for Official PDF Report (Ctrl+Shift+S)"
+            >
+              <Camera className="w-3 h-3 text-[#2563EB]" />
+              <span>+ Snap Stereo</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -2228,6 +3288,31 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
                     Shift+Click
                   </span>
                 )}
+                {aviLoaderCam1?.supportsToneMapping && toneMapCam1 && (
+                  <RawToneMapPopover
+                    compact
+                    label="Levels"
+                    toneMap={toneMapCam1}
+                    onChange={(updates) => {
+                      if (!aviLoaderCam1.setToneMap) return;
+                      const next = aviLoaderCam1.setToneMap(updates);
+                      setToneMapCam1(next);
+                      setToneMapRevCam1((v) => v + 1);
+                    }}
+                    onAutoContrast={async () => {
+                      if (!aviLoaderCam1.autoContrast) return;
+                      const next = await aviLoaderCam1.autoContrast(currentFrame);
+                      setToneMapCam1(next);
+                      setToneMapRevCam1((v) => v + 1);
+                    }}
+                    onResetLinear={() => {
+                      if (!aviLoaderCam1.setToneMap) return;
+                      const next = aviLoaderCam1.setToneMap(createLinearToneMap(toneMapCam1.bitDepth));
+                      setToneMapCam1(next);
+                      setToneMapRevCam1((v) => v + 1);
+                    }}
+                  />
+                )}
                 <button
                   type="button"
                   onClick={() => fileInputCam1Ref.current?.click()}
@@ -2257,6 +3342,17 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
                   onOpenFormatsModal={onOpenFormatsModal}
                   onDismiss={onClearCodecDiagnosticCam1}
                 />
+              )}
+              {pendingMrawCam1 && !codecDiagnosticCam1 && (
+                <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#0F1216]/85 p-3 overflow-y-auto">
+                  <PhotronMrawSidecarCard
+                    pending={pendingMrawCam1}
+                    cameraLabel="CAM 1"
+                    onAttachSidecar={(cihFile) => onAttachMrawSidecarCam1?.(cihFile)}
+                    onApplyManualSpecs={(specs) => onApplyMrawManualSpecsCam1?.(specs)}
+                    onDismiss={() => onDismissPendingMrawCam1?.()}
+                  />
+                </div>
               )}
               {videoUrlCam1 || isChunkedCam1 ? (
                 <>
@@ -2589,6 +3685,31 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
                     Shift+Click
                   </span>
                 )}
+                {aviLoaderCam2?.supportsToneMapping && toneMapCam2 && (
+                  <RawToneMapPopover
+                    compact
+                    label="Levels"
+                    toneMap={toneMapCam2}
+                    onChange={(updates) => {
+                      if (!aviLoaderCam2.setToneMap) return;
+                      const next = aviLoaderCam2.setToneMap(updates);
+                      setToneMapCam2(next);
+                      setToneMapRevCam2((v) => v + 1);
+                    }}
+                    onAutoContrast={async () => {
+                      if (!aviLoaderCam2.autoContrast) return;
+                      const next = await aviLoaderCam2.autoContrast(currentFrameCam2);
+                      setToneMapCam2(next);
+                      setToneMapRevCam2((v) => v + 1);
+                    }}
+                    onResetLinear={() => {
+                      if (!aviLoaderCam2.setToneMap) return;
+                      const next = aviLoaderCam2.setToneMap(createLinearToneMap(toneMapCam2.bitDepth));
+                      setToneMapCam2(next);
+                      setToneMapRevCam2((v) => v + 1);
+                    }}
+                  />
+                )}
                 <button
                   type="button"
                   onClick={() => fileInputCam2Ref.current?.click()}
@@ -2618,6 +3739,17 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
                   onOpenFormatsModal={onOpenFormatsModal}
                   onDismiss={onClearCodecDiagnosticCam2}
                 />
+              )}
+              {pendingMrawCam2 && !codecDiagnosticCam2 && (
+                <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#0F1216]/85 p-3 overflow-y-auto">
+                  <PhotronMrawSidecarCard
+                    pending={pendingMrawCam2}
+                    cameraLabel="CAM 2"
+                    onAttachSidecar={(cihFile) => onAttachMrawSidecarCam2?.(cihFile)}
+                    onApplyManualSpecs={(specs) => onApplyMrawManualSpecsCam2?.(specs)}
+                    onDismiss={() => onDismissPendingMrawCam2?.()}
+                  />
+                </div>
               )}
               {videoUrlCam2 || isChunkedCam2 ? (
                 <>
@@ -2786,9 +3918,37 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
                 <span className={`w-1.5 h-1.5 rounded-full ${isShiftPressed ? 'bg-[#D97706]' : 'bg-[#2563EB]'}`} />
                 <span>Loupe 8× ({activeCameraHover === 'cam1' ? 'CAM 1' : 'CAM 2'})</span>
               </span>
-              <span className="font-mono text-[9px] text-[#334155] bg-white px-1 rounded-[2px] border border-[#CBD5E1]">
-                {isShiftPressed ? 'SHIFT' : 'Sub-px'}
-              </span>
+              <div className="flex items-center gap-1">
+                {onSnapToReport && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const lc = loupeCanvasRef.current;
+                      if (!lc) return;
+                      const encoded = encodeCanvasToReportJpeg(lc, 1600, 0.9);
+                      if (!encoded) return;
+                      onSnapToReport({
+                        dataUrl: encoded.dataUrl,
+                        mimeType: encoded.mimeType,
+                        width: encoded.width,
+                        height: encoded.height,
+                        kind: 'fiducial-zoom',
+                        title: `8x Stereo Loupe (${activeCameraHover === 'cam1' ? 'CAM 1' : 'CAM 2'} F#${currentFrame})`,
+                        caption: `Sub-pixel 8x reticle capture on ${activeCameraHover === 'cam1' ? 'Camera 1' : 'Camera 2'} at (${mouseCoord.x.toFixed(2)}, ${mouseCoord.y.toFixed(2)}) px.`,
+                        frameIndex: currentFrame,
+                        timestampSec: masterTestTimeSec,
+                      });
+                    }}
+                    className="pointer-events-auto bg-white hover:bg-blue-50 border border-[#CBD5E1] hover:border-[#2563EB] text-[#1E293B] px-1 rounded-[2px] text-[9px] font-semibold cursor-pointer"
+                    title="Capture 8x Stereo Loupe to Report Queue"
+                  >
+                    +Snap
+                  </button>
+                )}
+                <span className="font-mono text-[9px] text-[#334155] bg-white px-1 rounded-[2px] border border-[#CBD5E1]">
+                  {isShiftPressed ? 'SHIFT' : 'Sub-px'}
+                </span>
+              </div>
             </div>
             <div className="relative w-32 h-32 bg-[#0F172A] rounded-[2px] border border-[#CBD5E1] overflow-hidden">
               <canvas
@@ -2845,12 +4005,12 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
                   const n = Math.max(0, parseInt(e.target.value, 10) || 0);
                   onUpdateTriangulation({
                     syncConfig: {
+                      ...canonicalSync,
                       anchorFrameCam1: n,
                       anchorFrameCam2: anchorCam2,
                       fpsCam1,
                       fpsCam2,
                       toleranceSec: syncToleranceSec,
-                      playbackMaster: triangulation.syncConfig?.playbackMaster || 'both',
                     },
                   });
                 }}
@@ -2866,12 +4026,12 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
                   const m = Math.max(0, parseInt(e.target.value, 10) || 0);
                   onUpdateTriangulation({
                     syncConfig: {
+                      ...canonicalSync,
                       anchorFrameCam1: anchorCam1,
                       anchorFrameCam2: m,
                       fpsCam1,
                       fpsCam2,
                       toleranceSec: syncToleranceSec,
-                      playbackMaster: triangulation.syncConfig?.playbackMaster || 'both',
                     },
                   });
                 }}
@@ -2889,20 +4049,109 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
               onClick={() => {
                 onUpdateTriangulation({
                   syncConfig: {
+                    ...canonicalSync,
                     anchorFrameCam1: currentFrame,
                     anchorFrameCam2: currentFrameCam2,
                     fpsCam1,
                     fpsCam2,
                     toleranceSec: syncToleranceSec,
-                    playbackMaster: triangulation.syncConfig?.playbackMaster || 'both',
                   },
                 });
+                setIrigSyncNotice(null);
               }}
               className="px-2 py-1 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[3px] text-[10px] font-semibold transition-colors cursor-pointer"
               title="Lock current Cam 1 and Cam 2 frames as synchronized anchor pair"
             >
               Set Anchor to Current ({currentFrame} &harr; {currentFrameCam2})
             </button>
+          </div>
+
+          {/* Phase 4: 1-Click IRIG-B Automatic 3D Stereo Sync Row */}
+          <div className="bg-[#181B20] border border-[#334155] rounded-[2px] p-2 text-[#E2E8F0] space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-mono text-[10px] tabular-nums">
+                <div className="font-bold text-white uppercase tracking-wider">
+                  IRIG-B Timecode Auto-Sync
+                </div>
+                <div className="text-[#94A3B8]">
+                  C1: {aviLoaderCam1?.metadata?.irigTiming?.triggerTimecode || 'N/A'} | C2:{' '}
+                  {aviLoaderCam2?.metadata?.irigTiming?.triggerTimecode || 'N/A'}
+                </div>
+              </div>
+              <button
+                id="btn-popover-auto-sync-irig"
+                type="button"
+                disabled={
+                  !aviLoaderCam1?.metadata?.irigTiming || !aviLoaderCam2?.metadata?.irigTiming
+                }
+                onClick={() => {
+                  const res = computeIrigStereoAutoSync(
+                    aviLoaderCam1?.metadata?.irigTiming,
+                    aviLoaderCam2?.metadata?.irigTiming,
+                    fpsCam1,
+                    fpsCam2
+                  );
+                  if (!res.valid) {
+                    setIrigSyncNotice({
+                      kind: 'warn',
+                      text: res.reason || 'IRIG-B capture windows do not overlap.',
+                    });
+                    return;
+                  }
+                  onUpdateTriangulation({
+                    fpsCam1: res.fpsCam1,
+                    fpsCam2: res.fpsCam2,
+                    timeOffsetCam2Sec: res.residualSec,
+                    syncConfig: {
+                      anchorFrameCam1: res.anchorFrameCam1,
+                      anchorFrameCam2: res.anchorFrameCam2,
+                      fpsCam1: res.fpsCam1,
+                      fpsCam2: res.fpsCam2,
+                      toleranceSec: syncToleranceSec,
+                      playbackMaster: triangulation.syncConfig?.playbackMaster || 'both',
+                      subFrameResidualSec: res.residualSec,
+                      irigOriginIso: res.irigOriginIso,
+                      irigOriginEpochSec: res.irigOriginEpochSec,
+                      irigSyncActive: true,
+                    },
+                  });
+                  onFrameChange(res.anchorFrameCam1);
+                  setIrigSyncNotice({
+                    kind: 'ok',
+                    text: `Synced F#${res.anchorFrameCam1} <-> F#${res.anchorFrameCam2} | t=0: ${res.irigOriginIso} | dt=${(res.residualSec * 1000).toFixed(4)} ms`,
+                  });
+                }}
+                className={`px-2 py-1 rounded-[2px] font-mono text-[10px] font-bold border transition-colors shrink-0 ${
+                  aviLoaderCam1?.metadata?.irigTiming && aviLoaderCam2?.metadata?.irigTiming
+                    ? 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white border-[#1D4ED8] cursor-pointer'
+                    : 'bg-[#232730] text-[#64748B] border-[#334155] cursor-not-allowed'
+                }`}
+              >
+                Auto-Sync via IRIG-B
+              </button>
+            </div>
+            {triangulation.syncConfig?.irigOriginIso && (
+              <div className="font-mono text-[10px] text-[#93C5FD] tabular-nums border-t border-[#334155] pt-1">
+                IRIG-B t=0: <strong className="text-white">{triangulation.syncConfig.irigOriginIso}</strong>
+                {triangulation.syncConfig.subFrameResidualSec !== undefined && (
+                  <span>
+                    {' '}
+                    &bull; &Delta;t = {(triangulation.syncConfig.subFrameResidualSec * 1000).toFixed(4)} ms
+                  </span>
+                )}
+              </div>
+            )}
+            {irigSyncNotice && (
+              <div
+                className={`font-mono text-[10px] px-1.5 py-1 rounded-[2px] border ${
+                  irigSyncNotice.kind === 'ok'
+                    ? 'bg-[#0F291E] border-[#10B981]/50 text-[#A7F3D0]'
+                    : 'bg-[#292012] border-[#F59E0B]/50 text-[#FDE68A]'
+                }`}
+              >
+                {irigSyncNotice.text}
+              </div>
+            )}
           </div>
 
           {/* Per-Camera Solo Transport & Frame Offset Steppers */}
@@ -3010,12 +4259,12 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           <input
             id="dual-master-scrubber"
             type="range"
-            min={stereoWindow.unionStartSec}
-            max={isSingleFrameMaster ? stereoWindow.unionStartSec + 1 : stereoWindow.unionEndSec}
+            min={0}
+            max={isSingleFrameMaster ? 1 : eventSpanInfo.masterDurationSec}
             step={Math.max(1e-5, 1 / Math.max(fpsCam1, fpsCam2))}
             value={Math.min(
-              isSingleFrameMaster ? stereoWindow.unionStartSec : stereoWindow.unionEndSec,
-              Math.max(stereoWindow.unionStartSec, masterTestTimeSec)
+              isSingleFrameMaster ? 0 : eventSpanInfo.masterDurationSec,
+              Math.max(0, masterTestTimeSec)
             )}
             disabled={isSingleFrameMaster}
             onChange={(e) => {
@@ -3025,7 +4274,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
               }
             }}
             className="flex-1 h-1.5 bg-[#CBD5E1] rounded-[2px] appearance-none cursor-pointer disabled:opacity-45 disabled:cursor-default"
-            title={`Master Physical Clock Scrubber (${stereoWindow.unionStartSec.toFixed(4)}s to ${stereoWindow.unionEndSec.toFixed(4)}s)`}
+            title={`Master Event-Time Clock Scrubber (0.0000s to ${eventSpanInfo.masterDurationSec.toFixed(4)}s)`}
           />
 
           <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px] tabular-nums">
@@ -3056,9 +4305,9 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => setMasterClockToTime(stereoWindow.unionStartSec)}
+              onClick={() => setMasterClockToTime(0)}
               className="p-1 rounded-[3px] bg-white hover:bg-[#E2E8F0] border border-[#CBD5E1] text-[#1E293B] cursor-pointer"
-              title="Jump to Start of Union Clip Window"
+              title="Jump to Start of Event Window"
             >
               <SkipBack className="w-3.5 h-3.5" />
             </button>
@@ -3099,9 +4348,9 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
 
             <button
               type="button"
-              onClick={() => setMasterClockToTime(stereoWindow.unionEndSec)}
+              onClick={() => setMasterClockToTime(eventSpanInfo.masterDurationSec)}
               className="p-1 rounded-[3px] bg-white hover:bg-[#E2E8F0] border border-[#CBD5E1] text-[#1E293B] cursor-pointer"
-              title="Jump to End of Union Clip Window"
+              title="Jump to End of Event Window"
             >
               <SkipForward className="w-3.5 h-3.5" />
             </button>

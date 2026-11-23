@@ -179,7 +179,7 @@ describe('Scientific Calibration Mathematics & Conditioning Audit', () => {
     ];
 
     const controlPoints: CalibrationControlPoint3D[] = points3D.map((p) => {
-      const proj = project3DToDLT(p.x, p.y, p.z, dltCam1);
+      const proj = project3DToDLT(p.x, p.y, p.z, dltCam1)!;
       return { ...p, u: proj.u, v: proj.v };
     });
 

@@ -1,11 +1,46 @@
-import { PDFDocument, rgb, StandardFonts } from 'pdf-lib';
-import { Track, Calibration, CoordinateAxes, ClipSettings, TriangulationConfig } from '../types';
-import { formatHighSpeedTime } from './highSpeedCameras';
-import { wrapPageWithWinAnsiSafety } from './downloadPdf';
-import { deriveSixChannelSeries, DEFAULT_GRAPH_CONFIG } from './sixChannelGraphing';
+import {
+  AnalysisMode,
+  Calibration,
+  ClipSettings,
+  CoordinateAxes,
+  GraphConfig,
+  Track,
+  TriangulationConfig,
+} from '../types';
+import type { UnifiedFrameMetadata } from '../video/unifiedFrameSource';
+import {
+  CONTENT_WIDTH_PT,
+  WordFigureInput,
+  WordPdfDocumentEngine,
+  WordTableColumn,
+  sanitizeWinAnsiAscii,
+} from './pdfLayoutEngine';
+import {
+  DefenseReportConfig,
+  ReportMediaSummary,
+  ReportNarrativePackage,
+  ReportSnapshotItem,
+  buildReportNarrativePackage,
+  createDefaultDefenseReportConfig,
+  getSnapshotKindLabel,
+  selectTelemetryTableRows,
+} from './reportNarrativeBuilder';
+import { DEFAULT_GRAPH_CONFIG, deriveSixChannelSeries } from './sixChannelGraphing';
 
-export type ReportTheme = 'defense-navy' | 'stealth-dark' | 'lab-classic' | 'monochrome';
-export type ReportGraphType = 'trajectory-yx' | 'velocity-time' | 'vy-time' | 'vx-time' | 'accel-time' | 'trajectory-3d';
+export type ReportTheme =
+  | 'defense-navy'
+  | 'stealth-dark'
+  | 'lab-classic'
+  | 'monochrome'
+  | 'publication-light';
+
+export type ReportGraphType =
+  | 'trajectory-yx'
+  | 'velocity-time'
+  | 'vy-time'
+  | 'vx-time'
+  | 'accel-time'
+  | 'trajectory-3d';
 
 export interface ReportMetadata {
   investigator?: string;
@@ -18,9 +53,9 @@ export interface ReportMetadata {
 export interface ReportCustomOptions {
   theme?: ReportTheme;
   customAccentColor?: string;
-  forceZeroOrigin?: boolean; // Anchors (0,0) on graph axes (senior officer standard)
-  velocityPositiveUpward?: boolean; // Plots vertical velocity in positive upward direction
-  primaryGraphType?: ReportGraphType;
+  forceZeroOrigin?: boolean;
+  velocityPositiveUpward?: boolean;
+  primaryGraphType?: ReportGraphType | 'none';
   secondaryGraphType?: ReportGraphType | 'none';
   videoSnapFrame?: number;
   // 3D Options
@@ -34,6 +69,10 @@ export interface ReportCustomOptions {
   camera1Fps?: number;
   camera2Fps?: number;
   include3DPlot?: boolean;
+  /** Optional IRIG-B t=0 epoch (DDD:HH:MM:SS.mmmmmm, WinAnsi-safe ASCII) */
+  irigOriginIso?: string;
+  /** Optional IRIG-B sub-frame alignment residual in seconds */
+  irigResidualSec?: number;
 }
 
 export interface ReportKinematicsSummary {
@@ -63,12 +102,64 @@ export interface ReportKinematicsSummary {
   slantRange?: number;
 }
 
+export interface DefenseTechnicalPdfParams {
+  config: DefenseReportConfig;
+  track: Track;
+  allTracks?: Track[];
+  clip: ClipSettings;
+  calibration: Calibration;
+  axes: CoordinateAxes;
+  analysisMode: AnalysisMode;
+  triangulation?: TriangulationConfig;
+  graphConfig?: GraphConfig;
+  media?: ReportMediaSummary;
+  frameMetaCam1?: UnifiedFrameMetadata | null;
+  frameMetaCam2?: UnifiedFrameMetadata | null;
+  snapshots?: ReportSnapshotItem[];
+  /** Auto-generated Publication-Light plots to place in Section 4.3 when user didn't curate graph snaps */
+  autoGraphSnapshots?: ReportSnapshotItem[];
+}
+
+export interface DefenseTechnicalPdfResult {
+  pdfBytes: Uint8Array;
+  pageCount: number;
+  narrative: ReportNarrativePackage;
+  selectedRowCount: number;
+  includedSnapshotCount: number;
+  section4FigureCount: number;
+  section5FigureCount: number;
+}
+
 /**
- * Computes kinematics summary metrics for a given track (2D & 3D)
+ * Safe helper to create an offscreen 2D canvas in browser environments.
+ * Returns null cleanly in headless Node test environments.
+ */
+function createSafeCanvas2D(
+  width: number,
+  height: number
+): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    return null;
+  }
+  try {
+    const canvas = document.createElement('canvas');
+    if (!canvas) return null;
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext?.('2d');
+    if (!ctx) return null;
+    return { canvas, ctx };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Computes kinematics summary metrics for a given track (2D, 3D & 6-DOF).
  */
 export function computeTrackSummary(
   track: Track,
-  fps: number,
+  _fps: number,
   is3D: boolean = false
 ): ReportKinematicsSummary | null {
   if (!track.steps || track.steps.length === 0) return null;
@@ -79,13 +170,15 @@ export function computeTrackSummary(
 
   const dx = final.x - initial.x;
   const dy = final.y - initial.y;
-  const dz = is3D && final.z !== undefined && initial.z !== undefined ? final.z - initial.z : 0;
-  
+  const dz =
+    is3D && final.z !== undefined && initial.z !== undefined ? final.z - initial.z : 0;
+
   const totalDisplacement = is3D ? Math.hypot(dx, dy, dz) : Math.hypot(dx, dy);
   const deltaTime = Math.max(0.000001, final.time - initial.time);
 
-  // Velocity statistics
-  const validV = steps.filter((s) => s.v !== undefined && s.v !== null && !isNaN(s.v));
+  const validV = steps.filter(
+    (s) => s.v !== undefined && s.v !== null && !Number.isNaN(s.v)
+  );
   let meanVx = 0;
   let meanVy = 0;
   let meanVz = 0;
@@ -108,22 +201,27 @@ export function computeTrackSummary(
     maxV = meanV;
   }
 
-  // Acceleration statistics
-  const validA = steps.filter((s) => s.a !== undefined && s.a !== null && !isNaN(s.a));
+  const validA = steps.filter(
+    (s) => s.a !== undefined && s.a !== null && !Number.isNaN(s.a)
+  );
   let meanAx = 0;
   let meanAy = 0;
+  let meanAz = 0;
   let meanA = 0;
   let maxA = 0;
 
   if (validA.length > 0) {
     meanAx = validA.reduce((acc, s) => acc + (s.ax || 0), 0) / validA.length;
     meanAy = validA.reduce((acc, s) => acc + (s.ay || 0), 0) / validA.length;
+    if (is3D) {
+      meanAz = validA.reduce((acc, s) => acc + (s.az || 0), 0) / validA.length;
+    }
     meanA = validA.reduce((acc, s) => acc + (s.a || 0), 0) / validA.length;
     maxA = Math.max(...validA.map((s) => Math.abs(s.a || 0)));
   }
 
   const maxGForce = maxA / 9.80665;
-  const kineticEnergy = 0.5 * track.mass * Math.pow(meanV, 2);
+  const kineticEnergy = 0.5 * (track.mass ?? 1.0) * Math.pow(meanV, 2);
 
   let initialAngleDeg = 0;
   if (steps.length >= 2) {
@@ -132,7 +230,7 @@ export function computeTrackSummary(
     initialAngleDeg = (Math.atan2(s1.y - s0.y, s1.x - s0.x) * 180) / Math.PI;
   }
 
-  const speedOfSound = 343; // m/s
+  const speedOfSound = 343;
   const machNumber = maxV > 0 ? Number((maxV / speedOfSound).toFixed(2)) : undefined;
 
   let maxAltitudeZ: number | undefined;
@@ -159,6 +257,7 @@ export function computeTrackSummary(
     maxVelocity: maxV,
     meanAx,
     meanAy,
+    meanAz: is3D ? meanAz : undefined,
     meanAcceleration: meanA,
     maxAcceleration: maxA,
     maxGForce,
@@ -170,12 +269,449 @@ export function computeTrackSummary(
   };
 }
 
+// ============================================================================
+// PUBLICATION-LIGHT CRISP WHITE-PAPER GRAPH RENDERERS
+// ============================================================================
+
+export interface PublicationChartSeries {
+  xValues: number[];
+  yValues: number[];
+  /** Optional +/- 2-Sigma error half-width per sample (same units as yValues) */
+  errorBandY?: number[];
+  xLabel: string;
+  yLabel: string;
+  title: string;
+  subtitle?: string;
+  traceLabel?: string;
+  strokeColor?: string;
+  forceZeroOrigin?: boolean;
+}
+
 /**
- * 1. Generates Trajectory Plot Snapshot (Y vs X) with explicit (0, 0) origin option
+ * Renders a publication-grade white-background, crisp black-axis technical plot
+ * suitable for embedding directly inside official Word-style engineering PDFs.
+ * Returns null cleanly in headless Node environments without Canvas2D.
  */
+export function renderPublicationLightChartSnapshot(
+  series: PublicationChartSeries,
+  width: number = 1100,
+  height: number = 600
+): string | null {
+  const created = createSafeCanvas2D(width, height);
+  if (!created) return null;
+  const { canvas, ctx } = created;
+
+  const {
+    xValues,
+    yValues,
+    errorBandY,
+    xLabel,
+    yLabel,
+    title,
+    subtitle,
+    traceLabel = 'Measured Telemetry',
+    strokeColor = '#1D4ED8',
+    forceZeroOrigin = false,
+  } = series;
+
+  // Pure white paper background
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, width, height);
+
+  const margin = { top: 64, right: 42, bottom: 64, left: 86 };
+  const plotW = width - margin.left - margin.right;
+  const plotH = height - margin.top - margin.bottom;
+
+  // Formal Arial/Helvetica title block
+  ctx.fillStyle = '#000000';
+  ctx.font = 'bold 17px Helvetica, Arial, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(sanitizeWinAnsiAscii(title), margin.left, 28);
+
+  if (subtitle) {
+    ctx.fillStyle = '#444444';
+    ctx.font = '12px Helvetica, Arial, sans-serif';
+    ctx.fillText(sanitizeWinAnsiAscii(subtitle), margin.left, 48);
+  }
+
+  // Crisp black plot box border
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(margin.left, margin.top, plotW, plotH);
+  ctx.strokeStyle = '#000000';
+  ctx.lineWidth = 1.4;
+  ctx.strokeRect(margin.left, margin.top, plotW, plotH);
+
+  const n = Math.min(xValues.length, yValues.length);
+  const validPts: Array<{ x: number; y: number; err: number }> = [];
+  for (let i = 0; i < n; i++) {
+    const xv = xValues[i];
+    const yv = yValues[i];
+    if (Number.isFinite(xv) && Number.isFinite(yv)) {
+      const ev = errorBandY && Number.isFinite(errorBandY[i]) ? Math.abs(errorBandY[i]) : 0;
+      validPts.push({ x: xv, y: yv, err: ev });
+    }
+  }
+
+  if (validPts.length === 0) {
+    ctx.fillStyle = '#555555';
+    ctx.font = 'italic 14px Helvetica, Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('No finite telemetry samples available for this channel.', margin.left + plotW / 2, margin.top + plotH / 2);
+    return canvas.toDataURL('image/png');
+  }
+
+  let minX = Math.min(...validPts.map((p) => p.x));
+  let maxX = Math.max(...validPts.map((p) => p.x));
+  let minY = Math.min(...validPts.map((p) => p.y - p.err));
+  let maxY = Math.max(...validPts.map((p) => p.y + p.err));
+
+  if (forceZeroOrigin) {
+    minX = Math.min(0, minX);
+    maxX = Math.max(0, maxX);
+    minY = Math.min(0, minY);
+    maxY = Math.max(0, maxY);
+  }
+
+  if (Math.abs(maxX - minX) < 1e-9) {
+    minX -= 0.5;
+    maxX += 0.5;
+  }
+  if (Math.abs(maxY - minY) < 1e-9) {
+    minY -= 0.5;
+    maxY += 0.5;
+  }
+
+  const padX = (maxX - minX) * 0.05;
+  const padY = (maxY - minY) * 0.1;
+  minX -= padX;
+  maxX += padX;
+  minY -= padY;
+  maxY += padY;
+
+  const toX = (x: number) => margin.left + ((x - minX) / (maxX - minX)) * plotW;
+  const toY = (y: number) => margin.top + plotH - ((y - minY) / (maxY - minY)) * plotH;
+
+  // Subtle dashed #CCCCCC gridlines + crisp black tick labels
+  const xTicks = 6;
+  const yTicks = 5;
+  ctx.font = '11px Courier New, monospace';
+
+  for (let i = 0; i <= xTicks; i++) {
+    const val = minX + (i / xTicks) * (maxX - minX);
+    const sx = toX(val);
+    ctx.strokeStyle = '#D4D4D4';
+    ctx.lineWidth = 0.8;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(sx, margin.top);
+    ctx.lineTo(sx, margin.top + plotH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Tick mark
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(sx, margin.top + plotH);
+    ctx.lineTo(sx, margin.top + plotH + 5);
+    ctx.stroke();
+
+    ctx.fillStyle = '#111111';
+    ctx.textAlign = 'center';
+    const xFmt = Math.abs(maxX - minX) < 0.2 ? val.toFixed(4) : val.toFixed(2);
+    ctx.fillText(xFmt, sx, margin.top + plotH + 19);
+  }
+
+  for (let j = 0; j <= yTicks; j++) {
+    const val = minY + (j / yTicks) * (maxY - minY);
+    const sy = toY(val);
+    ctx.strokeStyle = '#D4D4D4';
+    ctx.lineWidth = 0.8;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(margin.left, sy);
+    ctx.lineTo(margin.left + plotW, sy);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Tick mark
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(margin.left - 5, sy);
+    ctx.lineTo(margin.left, sy);
+    ctx.stroke();
+
+    ctx.fillStyle = '#111111';
+    ctx.textAlign = 'right';
+    const yFmt = Math.abs(maxY - minY) < 0.5 ? val.toFixed(3) : val.toFixed(2);
+    ctx.fillText(yFmt, margin.left - 9, sy + 4);
+  }
+
+  // Zero reference lines (thin solid dark gray)
+  if (minY < 0 && maxY > 0) {
+    const zy = toY(0);
+    ctx.strokeStyle = '#555555';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(margin.left, zy);
+    ctx.lineTo(margin.left + plotW, zy);
+    ctx.stroke();
+  }
+  if (minX < 0 && maxX > 0) {
+    const zx = toX(0);
+    ctx.strokeStyle = '#555555';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(zx, margin.top);
+    ctx.lineTo(zx, margin.top + plotH);
+    ctx.stroke();
+  }
+
+  // Optional +/- 2-Sigma translucent gray uncertainty envelope
+  const hasErrorBand = validPts.some((p) => p.err > 0);
+  if (hasErrorBand && validPts.length >= 2) {
+    ctx.fillStyle = 'rgba(100, 116, 139, 0.18)';
+    ctx.beginPath();
+    validPts.forEach((p, idx) => {
+      const sx = toX(p.x);
+      const sy = toY(p.y + p.err);
+      if (idx === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    });
+    for (let idx = validPts.length - 1; idx >= 0; idx--) {
+      const p = validPts[idx];
+      ctx.lineTo(toX(p.x), toY(p.y - p.err));
+    }
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Primary data curve
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  validPts.forEach((p, idx) => {
+    const sx = toX(p.x);
+    const sy = toY(p.y);
+    if (idx === 0) ctx.moveTo(sx, sy);
+    else ctx.lineTo(sx, sy);
+  });
+  ctx.stroke();
+
+  // Crisp markers (subsampled if very dense so publication graph stays legible)
+  const markerStride = Math.max(1, Math.floor(validPts.length / 45));
+  validPts.forEach((p, idx) => {
+    const isEnd = idx === 0 || idx === validPts.length - 1;
+    if (!isEnd && idx % markerStride !== 0) return;
+    const sx = toX(p.x);
+    const sy = toY(p.y);
+    ctx.fillStyle = isEnd ? '#000000' : strokeColor;
+    ctx.beginPath();
+    ctx.arc(sx, sy, isEnd ? 4.5 : 2.8, 0, Math.PI * 2);
+    ctx.fill();
+    if (isEnd) {
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+    }
+  });
+
+  // Crisp axis labels
+  ctx.fillStyle = '#000000';
+  ctx.font = 'bold 13px Helvetica, Arial, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(sanitizeWinAnsiAscii(xLabel), margin.left + plotW / 2, height - 16);
+
+  ctx.save();
+  ctx.translate(22, margin.top + plotH / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.fillText(sanitizeWinAnsiAscii(yLabel), 0, 0);
+  ctx.restore();
+
+  // Minimal publication legend box (top-right inside plot frame)
+  const legW = hasErrorBand ? 215 : 175;
+  const legH = hasErrorBand ? 44 : 26;
+  const legX = margin.left + plotW - legW - 10;
+  const legY = margin.top + 10;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+  ctx.fillRect(legX, legY, legW, legH);
+  ctx.strokeStyle = '#888888';
+  ctx.lineWidth = 0.8;
+  ctx.strokeRect(legX, legY, legW, legH);
+
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  ctx.moveTo(legX + 10, legY + 13);
+  ctx.lineTo(legX + 34, legY + 13);
+  ctx.stroke();
+
+  ctx.fillStyle = '#000000';
+  ctx.font = '11px Helvetica, Arial, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(sanitizeWinAnsiAscii(traceLabel), legX + 42, legY + 17);
+
+  if (hasErrorBand) {
+    ctx.fillStyle = 'rgba(100, 116, 139, 0.30)';
+    ctx.fillRect(legX + 10, legY + 26, 24, 10);
+    ctx.fillStyle = '#333333';
+    ctx.fillText('+/- 2-Sigma Bound', legX + 42, legY + 35);
+  }
+
+  return canvas.toDataURL('image/png');
+}
+
+/**
+ * Generates default Publication-Light graph snapshots for Quick Export & Section 4.3
+ * tailored cleanly to 2D, 3D Stereo, and Monocular 6-DOF modes.
+ */
+export function buildDefaultPublicationGraphSnapshots(params: {
+  track: Track;
+  clip: ClipSettings;
+  calibration: Calibration;
+  axes: CoordinateAxes;
+  analysisMode: AnalysisMode;
+  triangulation?: TriangulationConfig;
+  graphConfig?: GraphConfig;
+}): ReportSnapshotItem[] {
+  const { track, clip, calibration, analysisMode, triangulation, graphConfig = DEFAULT_GRAPH_CONFIG } = params;
+  const steps = track?.steps || [];
+  if (steps.length < 2) return [];
+
+  const is3D = analysisMode === '3D' || analysisMode === '6DOF';
+  const fps = Math.max(0.001, clip?.fps || 30);
+  const snaps: ReportSnapshotItem[] = [];
+
+  // Derive primary error band for +/- 2-Sigma envelope
+  const primaryVar = graphConfig.varY || (is3D ? 'z' : 'y');
+  const ctxMode = analysisMode === '6DOF' ? '6dof' : analysisMode === '3D' ? '3d_stereo' : '2d';
+  const { panel1ErrorReport } = deriveSixChannelSeries(
+    steps,
+    { ...graphConfig, varY: primaryVar },
+    true,
+    { analysisMode: ctxMode, calibration, triangulation, fps }
+  );
+  const absErrByFrame = new Map(panel1ErrorReport.perFrame.map((f) => [f.frame, f.sigmaAbs]));
+
+  // Graph 1: Spatial Trajectory (Y vs X in 2D, Isometric 3D in 3D/6DOF)
+  if (is3D) {
+    const url3d = generate3DTrajectoryPlotSnapshot(track, triangulation, 1100, 600, {
+      theme: 'publication-light',
+      forceZeroOrigin: false,
+      customTitle: `${analysisMode === '6DOF' ? '6-DOF' : '3D STEREO'} SPATIAL TRAJECTORY (X, Y, Z) - ${track.name.toUpperCase()}`,
+    });
+    if (url3d) {
+      snaps.push({
+        id: 'auto-graph-3d-trajectory',
+        dataUrl: url3d,
+        mimeType: 'image/png',
+        width: 1100,
+        height: 600,
+        kind: 'spatial-3d',
+        title: `${analysisMode === '6DOF' ? '6-DOF' : '3D Stereo'} Spatial Trajectory (X, Y, Z)`,
+        caption: `Isometric three-dimensional trajectory projection for ${track.name} across ${steps.length} tracked frames.`,
+        included: true,
+        layout: 'full-1up',
+      });
+    }
+  } else {
+    const urlTraj = renderPublicationLightChartSnapshot({
+      xValues: steps.map((s) => s.x),
+      yValues: steps.map((s) => s.y),
+      errorBandY: steps.map((s) => (absErrByFrame.get(s.frame) ?? 0) * 1.96),
+      xLabel: 'Horizontal Position X (m)',
+      yLabel: 'Vertical Position Y (m)',
+      title: `Planar Trajectory Profile (Y vs. X) - ${track.name}`,
+      subtitle: `Scale: ${(calibration.pixelsPerMeter || calibration.scale || 1).toFixed(2)} px/m | N = ${steps.length} samples | +/- 2-Sigma metrology band`,
+      traceLabel: `${track.name} Trajectory`,
+      strokeColor: '#1D4ED8',
+      forceZeroOrigin: true,
+    });
+    if (urlTraj) {
+      snaps.push({
+        id: 'auto-graph-trajectory-yx',
+        dataUrl: urlTraj,
+        mimeType: 'image/png',
+        width: 1100,
+        height: 600,
+        kind: 'trajectory-graph',
+        title: `Planar Trajectory Profile (Y vs. X)`,
+        caption: `Spatial trajectory of ${track.name} in calibrated physical coordinates with +/- 2-Sigma uncertainty envelope.`,
+        included: true,
+        layout: 'pair-2up',
+      });
+    }
+  }
+
+  // Graph 2: Velocity Magnitude vs. Time (2D/3D) OR Pitch Attitude vs. Time (6-DOF)
+  if (
+    analysisMode === '6DOF' &&
+    steps.some((s) => (s.pitch ?? s.elevationDeg) !== undefined && (s.pitch ?? s.elevationDeg) !== null)
+  ) {
+    const urlPitch = renderPublicationLightChartSnapshot({
+      xValues: steps.map((s) => s.time),
+      yValues: steps.map((s) => s.pitch ?? s.elevationDeg ?? 0),
+      xLabel: 'Elapsed Physical Time t (s)',
+      yLabel: 'Pitch Angle theta (deg)',
+      title: `6-DOF Store Separation Pitch Attitude vs. Time - ${track.name}`,
+      subtitle: `Euler Pitch Time History | Sample Rate: ${fps.toLocaleString()} fps`,
+      traceLabel: 'Pitch Angle (deg)',
+      strokeColor: '#0F172A',
+      forceZeroOrigin: false,
+    });
+    if (urlPitch) {
+      snaps.push({
+        id: 'auto-graph-6dof-pitch',
+        dataUrl: urlPitch,
+        mimeType: 'image/png',
+        width: 1100,
+        height: 600,
+        kind: 'trajectory-graph',
+        title: '6-DOF Pitch Attitude Time History',
+        caption: `Store pitch angular evolution over the separation sequence at ${fps.toLocaleString()} fps.`,
+        included: true,
+        layout: 'pair-2up',
+      });
+    }
+  } else {
+    const urlVel = renderPublicationLightChartSnapshot({
+      xValues: steps.map((s) => s.time),
+      yValues: steps.map((s) => s.v ?? 0),
+      xLabel: 'Elapsed Physical Time t (s)',
+      yLabel: 'Resultant Velocity Magnitude |v| (m/s)',
+      title: `Resultant Velocity Time History (|v| vs. t) - ${track.name}`,
+      subtitle: `Sample Rate: ${fps.toLocaleString()} fps | Centered Finite-Difference Kinematics`,
+      traceLabel: 'Resultant Speed |v|',
+      strokeColor: '#0F766E',
+      forceZeroOrigin: true,
+    });
+    if (urlVel) {
+      snaps.push({
+        id: 'auto-graph-velocity-time',
+        dataUrl: urlVel,
+        mimeType: 'image/png',
+        width: 1100,
+        height: 600,
+        kind: 'trajectory-graph',
+        title: 'Resultant Velocity Time History (|v| vs. t)',
+        caption: `Resultant kinematic speed magnitude over elapsed physical time for ${track.name}.`,
+        included: true,
+        layout: 'pair-2up',
+      });
+    }
+  }
+
+  return snaps;
+}
+
+// ============================================================================
+// LEGACY SNAPSHOT GENERATORS (KEPT FOR BACKWARD COMPATIBILITY + PUBLICATION LIGHT)
+// ============================================================================
+
 export function generateTrajectoryPlotSnapshot(
   track: Track,
-  axes: CoordinateAxes,
+  _axes: CoordinateAxes,
   calibration: Calibration,
   width: number = 800,
   height: number = 460,
@@ -186,243 +722,49 @@ export function generateTrajectoryPlotSnapshot(
     customAccentColor?: string;
   }
 ): string {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
-
   const steps = track.steps || [];
-  const theme = options?.theme || 'defense-navy';
-  const forceZero = options?.forceZeroOrigin !== false; // default true
+  if (options?.theme === 'publication-light' || options?.theme === 'monochrome' || options?.theme === 'lab-classic') {
+    return (
+      renderPublicationLightChartSnapshot(
+        {
+          xValues: steps.map((s) => s.x),
+          yValues: steps.map((s) => s.y),
+          xLabel: 'Horizontal Position X (m)',
+          yLabel: 'Vertical Position Y (m)',
+          title: options?.customTitle || `Trajectory Plot (Y vs. X) - ${track.name}`,
+          subtitle: `Mass: ${track.mass} kg | Samples: ${steps.length} | Scale: ${(calibration.pixelsPerMeter || calibration.scale || 1).toFixed(1)} px/m`,
+          traceLabel: `${track.name} Path`,
+          strokeColor: options?.customAccentColor || '#1D4ED8',
+          forceZeroOrigin: options?.forceZeroOrigin !== false,
+        },
+        width,
+        height
+      ) || ''
+    );
+  }
 
-  // Theme Colors
-  const isLight = theme === 'lab-classic' || theme === 'monochrome';
-  const bgColor = isLight ? '#f8fafc' : '#1e293b';
-  const plotBoxBg = isLight ? '#ffffff' : '#0f172a';
-  const textColor = isLight ? '#0f172a' : '#f8fafc';
-  const subtextColor = isLight ? '#64748b' : '#94a3b8';
-  const gridColor = isLight ? '#e2e8f0' : '#334155';
-  const borderColor = isLight ? '#cbd5e1' : '#475569';
-  const trackColor = options?.customAccentColor || (theme === 'monochrome' ? '#0f172a' : track.color || '#0284c7');
-  const originLineColor = theme === 'monochrome' ? '#0f172a' : '#eab308'; // prominent zero line
-
-  ctx.fillStyle = bgColor;
-  ctx.fillRect(0, 0, width, height);
-
-  const margin = { top: 48, right: 35, bottom: 50, left: 65 };
-  const plotW = width - margin.left - margin.right;
-  const plotH = height - margin.top - margin.bottom;
-
-  // Header Title
-  ctx.fillStyle = textColor;
-  ctx.font = 'bold 14px monospace';
-  const titleText = options?.customTitle || `TRAJECTORY PLOT (Y vs X) - ${track.name.toUpperCase()}`;
-  ctx.fillText(titleText, margin.left, 26);
-
-  ctx.fillStyle = subtextColor;
-  ctx.font = '10.5px sans-serif';
-  ctx.fillText(
-    `Mass: ${track.mass} kg | Track Steps: ${steps.length} | Scale: ${(calibration.scale || 1).toFixed(1)} px/m | Origin: (0,0) Anchored`,
-    margin.left,
-    40
+  return (
+    renderPublicationLightChartSnapshot(
+      {
+        xValues: steps.map((s) => s.x),
+        yValues: steps.map((s) => s.y),
+        xLabel: 'Horizontal Position X (m)',
+        yLabel: 'Vertical Position Y (m)',
+        title: options?.customTitle || `Trajectory Plot (Y vs. X) - ${track.name}`,
+        subtitle: `Mass: ${track.mass} kg | Samples: ${steps.length} | Scale: ${(calibration.pixelsPerMeter || calibration.scale || 1).toFixed(1)} px/m`,
+        traceLabel: `${track.name} Path`,
+        strokeColor: options?.customAccentColor || '#1D4ED8',
+        forceZeroOrigin: options?.forceZeroOrigin !== false,
+      },
+      width,
+      height
+    ) || ''
   );
-
-  // Plot Box
-  ctx.fillStyle = plotBoxBg;
-  ctx.fillRect(margin.left, margin.top, plotW, plotH);
-  ctx.strokeStyle = borderColor;
-  ctx.lineWidth = 1.5;
-  ctx.strokeRect(margin.left, margin.top, plotW, plotH);
-
-  if (steps.length === 0) {
-    ctx.fillStyle = subtextColor;
-    ctx.font = 'italic 13px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('No recorded tracking points to display', width / 2, height / 2);
-    return canvas.toDataURL('image/png');
-  }
-
-  // Calculate data bounds
-  const xs = steps.map((s) => s.x);
-  const ys = steps.map((s) => s.y);
-  let minX = Math.min(...xs);
-  let maxX = Math.max(...xs);
-  let minY = Math.min(...ys);
-  let maxY = Math.max(...ys);
-
-  // Anchor (0, 0) baseline if requested
-  if (forceZero) {
-    minX = Math.min(0, minX);
-    maxX = Math.max(0, maxX);
-    minY = Math.min(0, minY);
-    maxY = Math.max(0, maxY);
-  }
-
-  if (minX === maxX) { minX -= 1; maxX += 1; }
-  if (minY === maxY) { minY -= 1; maxY += 1; }
-
-  const padX = (maxX - minX) * 0.10;
-  const padY = (maxY - minY) * 0.10;
-  minX -= padX;
-  maxX += padX;
-  minY -= padY;
-  maxY += padY;
-
-  const toScreenX = (x: number) => margin.left + ((x - minX) / (maxX - minX)) * plotW;
-  const toScreenY = (y: number) => margin.top + plotH - ((y - minY) / (maxY - minY)) * plotH;
-
-  // Grid lines
-  ctx.strokeStyle = gridColor;
-  ctx.lineWidth = 1;
-  ctx.setLineDash([3, 3]);
-
-  // X grid (5 divisions)
-  ctx.fillStyle = subtextColor;
-  ctx.font = '9.5px monospace';
-  ctx.textAlign = 'center';
-  for (let i = 0; i <= 5; i++) {
-    const val = minX + (i / 5) * (maxX - minX);
-    const sx = toScreenX(val);
-    ctx.beginPath();
-    ctx.moveTo(sx, margin.top);
-    ctx.lineTo(sx, margin.top + plotH);
-    ctx.stroke();
-    ctx.fillText(`${val.toFixed(2)}m`, sx, margin.top + plotH + 15);
-  }
-
-  // Y grid (5 divisions)
-  ctx.textAlign = 'right';
-  for (let j = 0; j <= 5; j++) {
-    const val = minY + (j / 5) * (maxY - minY);
-    const sy = toScreenY(val);
-    ctx.beginPath();
-    ctx.moveTo(margin.left, sy);
-    ctx.lineTo(margin.left + plotW, sy);
-    ctx.stroke();
-    ctx.fillText(`${val.toFixed(2)}m`, margin.left - 6, sy + 3);
-  }
-  ctx.setLineDash([]);
-
-  // Bold (0, 0) Axis Zero-Baseline Reference Lines
-  if (minX <= 0 && maxX >= 0) {
-    const zeroX = toScreenX(0);
-    ctx.strokeStyle = originLineColor;
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    ctx.moveTo(zeroX, margin.top);
-    ctx.lineTo(zeroX, margin.top + plotH);
-    ctx.stroke();
-
-    ctx.fillStyle = originLineColor;
-    ctx.font = 'bold 8.5px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText('X=0', zeroX, margin.top - 4);
-  }
-  if (minY <= 0 && maxY >= 0) {
-    const zeroY = toScreenY(0);
-    ctx.strokeStyle = originLineColor;
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    ctx.moveTo(margin.left, zeroY);
-    ctx.lineTo(margin.left + plotW, zeroY);
-    ctx.stroke();
-
-    ctx.fillStyle = originLineColor;
-    ctx.font = 'bold 8.5px monospace';
-    ctx.textAlign = 'left';
-    ctx.fillText('Y=0', margin.left + plotW + 4, zeroY + 3);
-  }
-
-  // Trajectory Path Line
-  ctx.strokeStyle = trackColor;
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  steps.forEach((step, idx) => {
-    const sx = toScreenX(step.x);
-    const sy = toScreenY(step.y);
-    if (idx === 0) ctx.moveTo(sx, sy);
-    else ctx.lineTo(sx, sy);
-  });
-  ctx.stroke();
-
-  // Data point markers & velocity vectors
-  const vectorStep = Math.max(1, Math.floor(steps.length / 8));
-  steps.forEach((step, idx) => {
-    const sx = toScreenX(step.x);
-    const sy = toScreenY(step.y);
-
-    // Marker
-    ctx.fillStyle = idx === 0 ? '#10b981' : idx === steps.length - 1 ? '#ef4444' : trackColor;
-    ctx.beginPath();
-    ctx.arc(sx, sy, idx === 0 || idx === steps.length - 1 ? 5 : 3.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    // Frame tags on start/end
-    if (idx === 0 || idx === steps.length - 1) {
-      ctx.fillStyle = textColor;
-      ctx.font = 'bold 9px monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText(`F${step.frame} (${idx === 0 ? 'START' : 'END'})`, sx + 6, sy - 4);
-    }
-  });
-
-  // Axis Labels
-  ctx.fillStyle = textColor;
-  ctx.font = 'bold 10.5px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('Horizontal Position X (meters) [Origin (0,0) Baseline]', margin.left + plotW / 2, height - 10);
-
-  ctx.save();
-  ctx.translate(14, margin.top + plotH / 2);
-  ctx.rotate(-Math.PI / 2);
-  ctx.fillText('Vertical Position Y (meters) [Positive Upward]', 0, 0);
-  ctx.restore();
-
-  // Legend
-  const legW = 180;
-  const legH = 34;
-  const legX = margin.left + plotW - legW - 8;
-  const legY = margin.top + 8;
-  ctx.fillStyle = isLight ? 'rgba(255,255,255,0.92)' : 'rgba(15,23,42,0.92)';
-  ctx.fillRect(legX, legY, legW, legH);
-  ctx.strokeStyle = borderColor;
-  ctx.strokeRect(legX, legY, legW, legH);
-
-  ctx.strokeStyle = trackColor;
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  ctx.moveTo(legX + 8, legY + 12);
-  ctx.lineTo(legX + 28, legY + 12);
-  ctx.stroke();
-
-  ctx.fillStyle = textColor;
-  ctx.font = 'bold 9px sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText('Motion Trajectory', legX + 34, legY + 15);
-
-  ctx.strokeStyle = originLineColor;
-  ctx.lineWidth = 1.8;
-  ctx.beginPath();
-  ctx.moveTo(legX + 8, legY + 24);
-  ctx.lineTo(legX + 28, legY + 24);
-  ctx.stroke();
-
-  ctx.fillStyle = textColor;
-  ctx.fillText('(0,0) Baseline Axes', legX + 34, legY + 27);
-
-  return canvas.toDataURL('image/png');
 }
 
-/**
- * 2. Generates Velocity vs Time Plot with Positive Upward Direction orientation
- */
 export function generateVelocityPlotSnapshot(
   track: Track,
-  clip: ClipSettings,
+  _clip: ClipSettings,
   width: number = 800,
   height: number = 460,
   options?: {
@@ -433,193 +775,42 @@ export function generateVelocityPlotSnapshot(
     customAccentColor?: string;
   }
 ): string {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
-
   const steps = track.steps || [];
-  const theme = options?.theme || 'defense-navy';
   const plotComp = options?.plotComponent || 'vy';
-  const forceZero = options?.forceZeroOrigin !== false;
-
-  const isLight = theme === 'lab-classic' || theme === 'monochrome';
-  const bgColor = isLight ? '#f8fafc' : '#1e293b';
-  const plotBoxBg = isLight ? '#ffffff' : '#0f172a';
-  const textColor = isLight ? '#0f172a' : '#f8fafc';
-  const subtextColor = isLight ? '#64748b' : '#94a3b8';
-  const gridColor = isLight ? '#e2e8f0' : '#334155';
-  const borderColor = isLight ? '#cbd5e1' : '#475569';
-  const velColor = options?.customAccentColor || (theme === 'monochrome' ? '#0f172a' : '#10b981'); // Emerald velocity or custom
-
-  ctx.fillStyle = bgColor;
-  ctx.fillRect(0, 0, width, height);
-
-  const margin = { top: 48, right: 35, bottom: 50, left: 65 };
-  const plotW = width - margin.left - margin.right;
-  const plotH = height - margin.top - margin.bottom;
-
-  // Title
-  ctx.fillStyle = textColor;
-  ctx.font = 'bold 14px monospace';
-  const compLabel = plotComp === 'vy' ? 'VERTICAL VELOCITY (Vy) - POSITIVE UPWARD' : 'RESULTANT VELOCITY SPEED (v)';
-  ctx.fillText(`${compLabel} - ${track.name.toUpperCase()}`, margin.left, 26);
-
-  ctx.fillStyle = subtextColor;
-  ctx.font = '10.5px sans-serif';
-  ctx.fillText(
-    `Positive Upward (+Vy) Ballistic Vector Orientation | Zero-Baseline Anchored (v = 0.0 m/s)`,
-    margin.left,
-    40
-  );
-
-  ctx.fillStyle = plotBoxBg;
-  ctx.fillRect(margin.left, margin.top, plotW, plotH);
-  ctx.strokeStyle = borderColor;
-  ctx.lineWidth = 1.5;
-  ctx.strokeRect(margin.left, margin.top, plotW, plotH);
-
-  if (steps.length === 0) {
-    ctx.fillStyle = subtextColor;
-    ctx.font = 'italic 13px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('No recorded tracking points to display', width / 2, height / 2);
-    return canvas.toDataURL('image/png');
-  }
-
-  // Data values
-  const times = steps.map((s) => s.time);
+  const yLabel =
+    plotComp === 'vy'
+      ? 'Vertical Velocity Vy (m/s)'
+      : plotComp === 'vx'
+      ? 'Horizontal Velocity Vx (m/s)'
+      : 'Resultant Velocity |v| (m/s)';
   const values = steps.map((s) => {
     if (plotComp === 'vy') return s.vy ?? 0;
     if (plotComp === 'vx') return s.vx ?? 0;
     return s.v ?? 0;
   });
 
-  let minT = Math.min(...times);
-  let maxT = Math.max(...times);
-  let minV = Math.min(...values);
-  let maxV = Math.max(...values);
-
-  if (forceZero) {
-    minV = Math.min(0, minV);
-    if (plotComp === 'resultant') {
-      minV = 0; // Speed is non-negative
-    }
-  }
-
-  if (minT === maxT) { minT = 0; maxT = 1; }
-  if (minV === maxV) { minV -= 2; maxV += 2; }
-
-  const padV = (maxV - minV) * 0.12;
-  minV -= padV;
-  maxV += padV;
-
-  const toScreenX = (t: number) => margin.left + ((t - minT) / (maxT - minT)) * plotW;
-  const toScreenY = (v: number) => margin.top + plotH - ((v - minV) / (maxV - minV)) * plotH;
-
-  // Grid
-  ctx.strokeStyle = gridColor;
-  ctx.lineWidth = 1;
-  ctx.setLineDash([3, 3]);
-
-  // Time grid
-  ctx.fillStyle = subtextColor;
-  ctx.font = '9.5px monospace';
-  ctx.textAlign = 'center';
-  for (let i = 0; i <= 5; i++) {
-    const tVal = minT + (i / 5) * (maxT - minT);
-    const sx = toScreenX(tVal);
-    ctx.beginPath();
-    ctx.moveTo(sx, margin.top);
-    ctx.lineTo(sx, margin.top + plotH);
-    ctx.stroke();
-    ctx.fillText(`${tVal.toFixed(3)}s`, sx, margin.top + plotH + 15);
-  }
-
-  // Velocity grid
-  ctx.textAlign = 'right';
-  for (let j = 0; j <= 5; j++) {
-    const vVal = minV + (j / 5) * (maxV - minV);
-    const sy = toScreenY(vVal);
-    ctx.beginPath();
-    ctx.moveTo(margin.left, sy);
-    ctx.lineTo(margin.left + plotW, sy);
-    ctx.stroke();
-    ctx.fillText(`${vVal.toFixed(1)}`, margin.left - 6, sy + 3);
-  }
-  ctx.setLineDash([]);
-
-  // Explicit Zero-Velocity Line
-  if (minV <= 0 && maxV >= 0) {
-    const zeroY = toScreenY(0);
-    ctx.strokeStyle = '#eab308'; // Gold zero line
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    ctx.moveTo(margin.left, zeroY);
-    ctx.lineTo(margin.left + plotW, zeroY);
-    ctx.stroke();
-
-    ctx.fillStyle = '#eab308';
-    ctx.font = 'bold 8.5px monospace';
-    ctx.textAlign = 'left';
-    ctx.fillText('v = 0.0 m/s (Zero-Baseline)', margin.left + 8, zeroY - 4);
-
-    // Directional tags for positive upward velocity
-    if (plotComp === 'vy') {
-      ctx.fillStyle = '#10b981';
-      ctx.font = 'bold 9px sans-serif';
-      ctx.textAlign = 'right';
-      ctx.fillText('+Vy (Ascent / Upward Motion) ▲', margin.left + plotW - 10, zeroY - 8);
-
-      ctx.fillStyle = '#ef4444';
-      ctx.fillText('-Vy (Descent / Downward Motion) ▼', margin.left + plotW - 10, zeroY + 14);
-    }
-  }
-
-  // Velocity curve
-  ctx.strokeStyle = velColor;
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  steps.forEach((step, idx) => {
-    const sx = toScreenX(step.time);
-    const sy = toScreenY(values[idx]);
-    if (idx === 0) ctx.moveTo(sx, sy);
-    else ctx.lineTo(sx, sy);
-  });
-  ctx.stroke();
-
-  // Data points
-  steps.forEach((step, idx) => {
-    const sx = toScreenX(step.time);
-    const sy = toScreenY(values[idx]);
-    ctx.fillStyle = velColor;
-    ctx.beginPath();
-    ctx.arc(sx, sy, 3.5, 0, Math.PI * 2);
-    ctx.fill();
-  });
-
-  // Axis Labels
-  ctx.fillStyle = textColor;
-  ctx.font = 'bold 10.5px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('Elapsed Physical Time t (seconds)', margin.left + plotW / 2, height - 10);
-
-  ctx.save();
-  ctx.translate(14, margin.top + plotH / 2);
-  ctx.rotate(-Math.PI / 2);
-  ctx.fillText(`${plotComp === 'vy' ? 'Vertical Velocity Vy' : 'Velocity Magnitude v'} (m/s) [Positive Upward]`, 0, 0);
-  ctx.restore();
-
-  return canvas.toDataURL('image/png');
+  return (
+    renderPublicationLightChartSnapshot(
+      {
+        xValues: steps.map((s) => s.time),
+        yValues: values,
+        xLabel: 'Elapsed Physical Time t (s)',
+        yLabel,
+        title: `${yLabel} vs. Time - ${track.name}`,
+        subtitle: `Zero-Baseline Reference | N = ${steps.length} samples`,
+        traceLabel: yLabel,
+        strokeColor: options?.customAccentColor || '#0F766E',
+        forceZeroOrigin: options?.forceZeroOrigin !== false,
+      },
+      width,
+      height
+    ) || ''
+  );
 }
 
-/**
- * 2b. Generates Acceleration vs Time Plot Snapshot with Zero-Baseline
- */
 export function generateAccelerationPlotSnapshot(
   track: Track,
-  clip: ClipSettings,
+  _clip: ClipSettings,
   width: number = 800,
   height: number = 460,
   options?: {
@@ -628,166 +819,26 @@ export function generateAccelerationPlotSnapshot(
     customAccentColor?: string;
   }
 ): string {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
-
   const steps = track.steps || [];
-  const theme = options?.theme || 'defense-navy';
-  const forceZero = options?.forceZeroOrigin !== false;
-
-  const isLight = theme === 'lab-classic' || theme === 'monochrome';
-  const bgColor = isLight ? '#f8fafc' : '#1e293b';
-  const plotBoxBg = isLight ? '#ffffff' : '#0f172a';
-  const textColor = isLight ? '#0f172a' : '#f8fafc';
-  const subtextColor = isLight ? '#64748b' : '#94a3b8';
-  const gridColor = isLight ? '#e2e8f0' : '#334155';
-  const borderColor = isLight ? '#cbd5e1' : '#475569';
-  const accelColor = options?.customAccentColor || (theme === 'monochrome' ? '#0f172a' : '#ef4444');
-
-  ctx.fillStyle = bgColor;
-  ctx.fillRect(0, 0, width, height);
-
-  const margin = { top: 48, right: 35, bottom: 50, left: 65 };
-  const plotW = width - margin.left - margin.right;
-  const plotH = height - margin.top - margin.bottom;
-
-  // Title
-  ctx.fillStyle = textColor;
-  ctx.font = 'bold 14px monospace';
-  ctx.fillText(`TOTAL ACCELERATION (a vs Time) - ${track.name.toUpperCase()}`, margin.left, 26);
-
-  ctx.fillStyle = subtextColor;
-  ctx.font = '10.5px sans-serif';
-  ctx.fillText('Kinematic Time Derivative | Acceleration Magnitude (m/s²)', margin.left, 40);
-
-  // Plot box
-  ctx.fillStyle = plotBoxBg;
-  ctx.fillRect(margin.left, margin.top, plotW, plotH);
-  ctx.strokeStyle = borderColor;
-  ctx.lineWidth = 1.5;
-  ctx.strokeRect(margin.left, margin.top, plotW, plotH);
-
-  if (steps.length === 0) {
-    ctx.fillStyle = subtextColor;
-    ctx.font = 'italic 13px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('No acceleration data points available', width / 2, height / 2);
-    return canvas.toDataURL('image/png');
-  }
-
-  const times = steps.map((s) => s.time);
-  const values = steps.map((s) => (s.a !== undefined && s.a !== null && !isNaN(s.a) ? s.a : 0));
-
-  let minT = Math.min(...times);
-  let maxT = Math.max(...times);
-  let minA = Math.min(...values);
-  let maxA = Math.max(...values);
-
-  if (forceZero) {
-    minA = Math.min(0, minA);
-    maxA = Math.max(0, maxA);
-  }
-
-  if (minT === maxT) { minT = 0; maxT = 1; }
-  if (minA === maxA) { minA = 0; maxA = 10; }
-
-  const padA = (maxA - minA) * 0.15;
-  minA -= padA;
-  maxA += padA;
-
-  const toScreenX = (t: number) => margin.left + ((t - minT) / (maxT - minT)) * plotW;
-  const toScreenY = (a: number) => margin.top + plotH - ((a - minA) / (maxA - minA)) * plotH;
-
-  // Grid
-  ctx.strokeStyle = gridColor;
-  ctx.lineWidth = 1;
-  ctx.setLineDash([3, 3]);
-
-  // X divisions
-  ctx.fillStyle = subtextColor;
-  ctx.font = '9.5px monospace';
-  ctx.textAlign = 'center';
-  for (let i = 0; i <= 5; i++) {
-    const val = minT + (i / 5) * (maxT - minT);
-    const sx = toScreenX(val);
-    ctx.beginPath();
-    ctx.moveTo(sx, margin.top);
-    ctx.lineTo(sx, margin.top + plotH);
-    ctx.stroke();
-    ctx.fillText(`${val.toFixed(3)}s`, sx, margin.top + plotH + 15);
-  }
-
-  // Y divisions
-  ctx.textAlign = 'right';
-  for (let j = 0; j <= 5; j++) {
-    const val = minA + (j / 5) * (maxA - minA);
-    const sy = toScreenY(val);
-    ctx.beginPath();
-    ctx.moveTo(margin.left, sy);
-    ctx.lineTo(margin.left + plotW, sy);
-    ctx.stroke();
-    ctx.fillText(`${val.toFixed(1)}`, margin.left - 6, sy + 3);
-  }
-  ctx.setLineDash([]);
-
-  // Zero line
-  if (minA <= 0 && maxA >= 0) {
-    const zeroY = toScreenY(0);
-    ctx.strokeStyle = '#eab308';
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    ctx.moveTo(margin.left, zeroY);
-    ctx.lineTo(margin.left + plotW, zeroY);
-    ctx.stroke();
-    ctx.fillStyle = '#eab308';
-    ctx.font = 'bold 8.5px monospace';
-    ctx.textAlign = 'left';
-    ctx.fillText('a = 0.0 m/s²', margin.left + 8, zeroY - 4);
-  }
-
-  // Curve
-  ctx.strokeStyle = accelColor;
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  steps.forEach((step, idx) => {
-    const sx = toScreenX(step.time);
-    const sy = toScreenY(values[idx]);
-    if (idx === 0) ctx.moveTo(sx, sy);
-    else ctx.lineTo(sx, sy);
-  });
-  ctx.stroke();
-
-  // Points
-  steps.forEach((step, idx) => {
-    const sx = toScreenX(step.time);
-    const sy = toScreenY(values[idx]);
-    ctx.fillStyle = accelColor;
-    ctx.beginPath();
-    ctx.arc(sx, sy, 3.5, 0, Math.PI * 2);
-    ctx.fill();
-  });
-
-  // Labels
-  ctx.fillStyle = textColor;
-  ctx.font = 'bold 10.5px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('Elapsed Physical Time t (seconds)', margin.left + plotW / 2, height - 10);
-
-  ctx.save();
-  ctx.translate(14, margin.top + plotH / 2);
-  ctx.rotate(-Math.PI / 2);
-  ctx.fillText('Acceleration a (m/s²)', 0, 0);
-  ctx.restore();
-
-  return canvas.toDataURL('image/png');
+  return (
+    renderPublicationLightChartSnapshot(
+      {
+        xValues: steps.map((s) => s.time),
+        yValues: steps.map((s) => (s.a !== undefined && s.a !== null && !Number.isNaN(s.a) ? s.a : 0)),
+        xLabel: 'Elapsed Physical Time t (s)',
+        yLabel: 'Acceleration Magnitude |a| (m/s^2)',
+        title: `Acceleration Time History (|a| vs. t) - ${track.name}`,
+        subtitle: `Kinematic Second Time Derivative | N = ${steps.length} samples`,
+        traceLabel: 'Acceleration |a|',
+        strokeColor: options?.customAccentColor || '#B91C1C',
+        forceZeroOrigin: options?.forceZeroOrigin !== false,
+      },
+      width,
+      height
+    ) || ''
+  );
 }
 
-/**
- * 3. Generates 3D Spatial Trajectory Plot Snapshot (Isometric X, Y, Z Projection)
- */
 export function generate3DTrajectoryPlotSnapshot(
   track: Track,
   triangulation?: TriangulationConfig,
@@ -800,48 +851,56 @@ export function generate3DTrajectoryPlotSnapshot(
     customAccentColor?: string;
   }
 ): string {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
+  const created = createSafeCanvas2D(width, height);
+  if (!created) return '';
+  const { canvas, ctx } = created;
 
   const steps = track.steps || [];
-  const theme = options?.theme || 'defense-navy';
-  const isLight = theme === 'lab-classic' || theme === 'monochrome';
-  const bgColor = isLight ? '#f8fafc' : '#111827';
-  const textColor = isLight ? '#0f172a' : '#f8fafc';
-  const subtextColor = isLight ? '#64748b' : '#9ca3af';
-  const gridColor = isLight ? '#cbd5e1' : '#374151';
-  const trackColor = options?.customAccentColor || (theme === 'monochrome' ? '#0f172a' : '#38bdf8'); // Cyan 3D spline or custom
+  // Always render crisp Publication Light white-paper 3D plot for official Word PDFs
+  const bgColor = '#FFFFFF';
+  const textColor = '#000000';
+  const subtextColor = '#444444';
+  const gridColor = '#D4D4D4';
+  const trackColor = options?.customAccentColor || '#1D4ED8';
 
   ctx.fillStyle = bgColor;
   ctx.fillRect(0, 0, width, height);
 
+  // Outer publication frame
+  ctx.strokeStyle = '#CCCCCC';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(1, 1, width - 2, height - 2);
+
   // Title
   ctx.fillStyle = textColor;
-  ctx.font = 'bold 14px monospace';
-  ctx.fillText(options?.customTitle || `3D SPATIAL TRAJECTORY PLOT (X, Y, Z) - ${track.name.toUpperCase()}`, 35, 26);
+  ctx.font = 'bold 16px Helvetica, Arial, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(
+    sanitizeWinAnsiAscii(options?.customTitle || `3D Spatial Trajectory Projection (X, Y, Z) - ${track.name}`),
+    36,
+    30
+  );
 
   ctx.fillStyle = subtextColor;
-  ctx.font = '10px sans-serif';
-  const baselineStr = triangulation?.baselineMeters ? ` | Baseline: ${triangulation.baselineMeters.toFixed(2)}m` : '';
-  const dltStr = triangulation?.meanResidualMeters ? ` | DLT Residual: ${(triangulation.meanResidualMeters * 1000).toFixed(1)}mm` : '';
+  ctx.font = '11.5px Helvetica, Arial, sans-serif';
+  const baselineStr = triangulation?.baselineMeters ? ` | Baseline: ${triangulation.baselineMeters.toFixed(2)} m` : '';
+  const dltStr = triangulation?.meanResidualMeters
+    ? ` | DLT Residual: ${(triangulation.meanResidualMeters * 1000).toFixed(2)} mm`
+    : '';
   ctx.fillText(
-    `Stereo Optical Triangulation | Z-Axis Vertical Altitude (Positive Upward)${baselineStr}${dltStr}`,
-    35,
-    40
+    sanitizeWinAnsiAscii(`Isometric 3D Trajectory | N = ${steps.length} frames${baselineStr}${dltStr}`),
+    36,
+    49
   );
 
   if (steps.length === 0) {
     ctx.fillStyle = subtextColor;
-    ctx.font = 'italic 13px sans-serif';
+    ctx.font = 'italic 13px Helvetica, Arial, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText('No 3D spatial points recorded', width / 2, height / 2);
     return canvas.toDataURL('image/png');
   }
 
-  // Calculate 3D bounds
   const xs = steps.map((s) => s.x);
   const ys = steps.map((s) => s.y);
   const zs = steps.map((s) => s.z ?? 0);
@@ -863,30 +922,26 @@ export function generate3DTrajectoryPlotSnapshot(
   const rangeY = Math.max(0.1, maxY - minY);
   const rangeZ = Math.max(0.1, maxZ - minZ);
 
-  // Isometric 3D projection parameters
-  const originScreenX = width * 0.45;
-  const originScreenY = height * 0.65;
-  const scale3D = Math.min(width, height) * 0.48 / Math.max(rangeX, rangeY, rangeZ);
+  const originScreenX = width * 0.48;
+  const originScreenY = height * 0.66;
+  const scale3D = (Math.min(width, height) * 0.44) / Math.max(rangeX, rangeY, rangeZ);
+
+  const cos30 = Math.cos((30 * Math.PI) / 180);
+  const sin30 = Math.sin((30 * Math.PI) / 180);
 
   const project3D = (x: number, y: number, z: number) => {
-    // Standard isometric: X right-down, Y left-down, Z straight UP
-    const normX = (x - minX);
-    const normY = (y - minY);
-    const normZ = (z - minZ);
-
-    const cos30 = Math.cos((30 * Math.PI) / 180);
-    const sin30 = Math.sin((30 * Math.PI) / 180);
-
+    const normX = x - minX;
+    const normY = y - minY;
+    const normZ = z - minZ;
     const sx = originScreenX + (normX * cos30 - normY * cos30) * scale3D;
     const sy = originScreenY + (normX * sin30 + normY * sin30) * scale3D - normZ * scale3D;
     return { sx, sy };
   };
 
-  // Draw Ground Plane Grid (Z = 0)
+  // Ground plane grid
   ctx.strokeStyle = gridColor;
-  ctx.lineWidth = 1;
-  ctx.setLineDash([2, 4]);
-
+  ctx.lineWidth = 0.9;
+  ctx.setLineDash([3, 4]);
   const gridSteps = 4;
   for (let i = 0; i <= gridSteps; i++) {
     const gx = minX + (i / gridSteps) * rangeX;
@@ -908,51 +963,45 @@ export function generate3DTrajectoryPlotSnapshot(
   }
   ctx.setLineDash([]);
 
-  // Draw 3D Axes Lines (X, Y, Z from origin)
+  // Axes
   const o0 = project3D(minX, minY, minZ);
   const oX = project3D(maxX, minY, minZ);
   const oY = project3D(minX, maxY, minZ);
   const oZ = project3D(minX, minY, maxZ);
 
-  // X Axis (Red)
-  ctx.strokeStyle = '#ef4444';
-  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#B91C1C';
+  ctx.lineWidth = 1.8;
   ctx.beginPath();
   ctx.moveTo(o0.sx, o0.sy);
   ctx.lineTo(oX.sx, oX.sy);
   ctx.stroke();
 
-  // Y Axis (Green)
-  ctx.strokeStyle = '#10b981';
-  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#15803D';
+  ctx.lineWidth = 1.8;
   ctx.beginPath();
   ctx.moveTo(o0.sx, o0.sy);
   ctx.lineTo(oY.sx, oY.sy);
   ctx.stroke();
 
-  // Z Axis (Blue - Vertical Altitude)
-  ctx.strokeStyle = '#3b82f6';
-  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = '#1D4ED8';
+  ctx.lineWidth = 2.0;
   ctx.beginPath();
   ctx.moveTo(o0.sx, o0.sy);
   ctx.lineTo(oZ.sx, oZ.sy);
   ctx.stroke();
 
-  // Axis Labels
-  ctx.font = 'bold 9.5px monospace';
-  ctx.fillStyle = '#ef4444';
-  ctx.fillText(`+X Range (${maxX.toFixed(2)}m)`, oX.sx + 4, oX.sy + 4);
+  ctx.font = 'bold 11px Courier New, monospace';
+  ctx.fillStyle = '#B91C1C';
+  ctx.fillText(`+X (${maxX.toFixed(2)} m)`, oX.sx + 6, oX.sy + 4);
+  ctx.fillStyle = '#15803D';
+  ctx.fillText(`+Y (${maxY.toFixed(2)} m)`, oY.sx - 92, oY.sy + 4);
+  ctx.fillStyle = '#1D4ED8';
+  ctx.fillText(`+Z (${maxZ.toFixed(2)} m)`, oZ.sx - 24, oZ.sy - 10);
 
-  ctx.fillStyle = '#10b981';
-  ctx.fillText(`+Y Cross (${maxY.toFixed(2)}m)`, oY.sx - 80, oY.sy + 4);
-
-  ctx.fillStyle = '#3b82f6';
-  ctx.fillText(`+Z Altitude (${maxZ.toFixed(2)}m) ▲`, oZ.sx - 20, oZ.sy - 8);
-
-  // Ground Shadow Line (drop projection onto Z=0)
+  // Ground shadow projection
   ctx.strokeStyle = 'rgba(100, 116, 139, 0.45)';
-  ctx.lineWidth = 1.5;
-  ctx.setLineDash([2, 3]);
+  ctx.lineWidth = 1.3;
+  ctx.setLineDash([3, 3]);
   ctx.beginPath();
   steps.forEach((step, idx) => {
     const sp = project3D(step.x, step.y, minZ);
@@ -962,13 +1011,13 @@ export function generate3DTrajectoryPlotSnapshot(
   ctx.stroke();
   ctx.setLineDash([]);
 
-  // Vertical Drop-Lines at sample points
-  const dropStep = Math.max(1, Math.floor(steps.length / 6));
+  // Vertical drop stems
+  const dropStep = Math.max(1, Math.floor(steps.length / 8));
   steps.forEach((step, idx) => {
-    if (idx % dropStep === 0) {
+    if (idx % dropStep === 0 || idx === steps.length - 1) {
       const topP = project3D(step.x, step.y, step.z ?? 0);
       const botP = project3D(step.x, step.y, minZ);
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+      ctx.strokeStyle = 'rgba(100, 116, 139, 0.35)';
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(topP.sx, topP.sy);
@@ -977,9 +1026,9 @@ export function generate3DTrajectoryPlotSnapshot(
     }
   });
 
-  // 3D Trajectory Path Spline
+  // 3D trajectory path
   ctx.strokeStyle = trackColor;
-  ctx.lineWidth = 3;
+  ctx.lineWidth = 2.8;
   ctx.beginPath();
   steps.forEach((step, idx) => {
     const p = project3D(step.x, step.y, step.z ?? 0);
@@ -988,31 +1037,565 @@ export function generate3DTrajectoryPlotSnapshot(
   });
   ctx.stroke();
 
-  // 3D Data Markers
+  // Markers
+  const markerStride = Math.max(1, Math.floor(steps.length / 35));
   steps.forEach((step, idx) => {
+    const isEnd = idx === 0 || idx === steps.length - 1;
+    if (!isEnd && idx % markerStride !== 0) return;
     const p = project3D(step.x, step.y, step.z ?? 0);
-    ctx.fillStyle = idx === 0 ? '#10b981' : idx === steps.length - 1 ? '#ef4444' : trackColor;
+    ctx.fillStyle = idx === 0 ? '#15803D' : idx === steps.length - 1 ? '#B91C1C' : trackColor;
     ctx.beginPath();
-    ctx.arc(p.sx, p.sy, idx === 0 || idx === steps.length - 1 ? 5.5 : 3.5, 0, Math.PI * 2);
+    ctx.arc(p.sx, p.sy, isEnd ? 5 : 2.8, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = '#ffffff';
+    ctx.strokeStyle = '#FFFFFF';
     ctx.lineWidth = 1.2;
     ctx.stroke();
 
-    if (idx === 0 || idx === steps.length - 1) {
+    if (isEnd) {
       ctx.fillStyle = textColor;
-      ctx.font = 'bold 9px monospace';
+      ctx.font = 'bold 10.5px Courier New, monospace';
       ctx.textAlign = 'left';
-      ctx.fillText(`F${step.frame} [Z=${(step.z ?? 0).toFixed(2)}m]`, p.sx + 6, p.sy - 4);
+      ctx.fillText(`F${step.frame} [Z=${(step.z ?? 0).toFixed(2)} m]`, p.sx + 7, p.sy - 4);
     }
   });
 
   return canvas.toDataURL('image/png');
 }
 
+// ============================================================================
+// OFFICIAL WORD-STYLE MULTI-PAGE TECHNICAL PDF BUILDER
+// ============================================================================
+
+function formatSnapshotMetaLine(snap: ReportSnapshotItem): string {
+  const parts: string[] = [];
+  if (snap.frameIndex !== undefined) {
+    parts.push(`Frame ${snap.frameIndex}`);
+  }
+  if (snap.timestampSec !== undefined && Number.isFinite(snap.timestampSec)) {
+    parts.push(`t = ${snap.timestampSec.toFixed(4)} s`);
+  }
+  parts.push(getSnapshotKindLabel(snap.kind));
+  return parts.join(' | ');
+}
+
 /**
- * 4. Generates and downloads a complete multi-page PDF Field Report
- * with full custom flexibility (Zero origin, velocity upward, 3D spatial coverage, themes)
+ * Places an ordered list of snapshots into the PDF respecting each item's
+ * layout choice ('full-1up', 'pair-2up', 'grid-2x2') with sequential figure numbers.
+ */
+async function renderSnapshotSequence(
+  engine: WordPdfDocumentEngine,
+  snaps: ReportSnapshotItem[],
+  figurePrefix: string
+): Promise<void> {
+  let figNum = 1;
+  let i = 0;
+
+  while (i < snaps.length) {
+    const current = snaps[i];
+    if (current.layout === 'full-1up') {
+      const fig: WordFigureInput = {
+        dataUrl: current.dataUrl,
+        figureNumber: `Figure ${figurePrefix}.${figNum++}`,
+        title: current.title || getSnapshotKindLabel(current.kind),
+        caption: current.caption || undefined,
+        metaLine: formatSnapshotMetaLine(current),
+      };
+      await engine.addFigureRow([fig], 1, 285);
+      i += 1;
+      continue;
+    }
+
+    // Group consecutive pair-2up / grid-2x2 items into aligned 2-column rows
+    const rowItems: ReportSnapshotItem[] = [current];
+    if (i + 1 < snaps.length && snaps[i + 1].layout !== 'full-1up') {
+      rowItems.push(snaps[i + 1]);
+      i += 2;
+    } else {
+      i += 1;
+    }
+
+    const maxH = rowItems.every((item) => item.layout === 'grid-2x2') ? 155 : 195;
+
+    const rowFigs: WordFigureInput[] = rowItems.map((item) => ({
+      dataUrl: item.dataUrl,
+      figureNumber: `Figure ${figurePrefix}.${figNum++}`,
+      title: item.title || getSnapshotKindLabel(item.kind),
+      caption: item.caption || undefined,
+      metaLine: formatSnapshotMetaLine(item),
+    }));
+
+    // Always pass columns = 2 so a lone trailing pair-2up / grid-2x2 item flushes cleanly
+    // at 2-column slot width without stretching horizontally across the page.
+    await engine.addFigureRow(rowFigs, 2, maxH);
+  }
+}
+
+export function buildTelemetryTableSpec(
+  analysisMode: AnalysisMode,
+  selectedRows: ReturnType<typeof selectTelemetryTableRows>
+): { columns: WordTableColumn[]; rows: string[][] } {
+  const fmt = (val: number | undefined | null, digits: number = 3): string =>
+    val !== undefined && val !== null && Number.isFinite(val) ? val.toFixed(digits) : '--';
+
+  const fmtFrameTag = (frame: number, markers: string[]): string => {
+    if (!markers || markers.length === 0) return String(frame);
+    // Keep compact inline tag e.g. "12 [PEAK]"
+    const tag = markers.slice(0, 2).map((m) => `[${m}]`).join(' ');
+    return `${frame} ${tag}`;
+  };
+
+  if (analysisMode === '6DOF') {
+    // Columns sum strictly to 451.28 pt
+    const columns: WordTableColumn[] = [
+      { header: 'Frame / Tag', width: 68, align: 'left', mono: true },
+      { header: 'Time (s)', width: 46, align: 'right', mono: true },
+      { header: 'X (m)', width: 42, align: 'right', mono: true },
+      { header: 'Y (m)', width: 42, align: 'right', mono: true },
+      { header: 'Z (m)', width: 42, align: 'right', mono: true },
+      { header: 'Pitch (deg)', width: 46, align: 'right', mono: true },
+      { header: 'Yaw (deg)', width: 44, align: 'right', mono: true },
+      { header: 'Roll (deg)', width: 44, align: 'right', mono: true },
+      { header: 'Err %', width: 38, align: 'right', mono: true },
+      { header: 'Acc %', width: 39.28, align: 'right', mono: true },
+    ];
+    const rows = selectedRows.map((r) => [
+      fmtFrameTag(r.step.frame, r.markers),
+      fmt(r.step.time, 4),
+      fmt(r.step.x, 3),
+      fmt(r.step.y, 3),
+      fmt(r.step.z, 3),
+      fmt(r.step.pitch ?? r.step.elevationDeg, 2),
+      fmt(r.step.yaw ?? r.step.azimuthDeg, 2),
+      fmt(r.step.rollDeg ?? r.step.roll, 2),
+      r.errorPct !== null ? `${r.errorPct.toFixed(2)}%` : '--',
+      r.accuracyPct !== null ? `${r.accuracyPct.toFixed(1)}%` : '--',
+    ]);
+    return { columns, rows };
+  }
+
+  if (analysisMode === '3D') {
+    // Columns sum strictly to 451.28 pt
+    const columns: WordTableColumn[] = [
+      { header: 'Frame / Tag', width: 68, align: 'left', mono: true },
+      { header: 'Time (s)', width: 46, align: 'right', mono: true },
+      { header: 'X (m)', width: 42, align: 'right', mono: true },
+      { header: 'Y (m)', width: 42, align: 'right', mono: true },
+      { header: 'Z (m)', width: 42, align: 'right', mono: true },
+      { header: '|v| (m/s)', width: 46, align: 'right', mono: true },
+      { header: '|a| (m/s^2)', width: 48, align: 'right', mono: true },
+      { header: 'Res (mm)', width: 41, align: 'right', mono: true },
+      { header: 'Err %', width: 38, align: 'right', mono: true },
+      { header: 'Acc %', width: 38.28, align: 'right', mono: true },
+    ];
+    const rows = selectedRows.map((r) => [
+      fmtFrameTag(r.step.frame, r.markers),
+      fmt(r.step.time, 4),
+      fmt(r.step.x, 3),
+      fmt(r.step.y, 3),
+      fmt(r.step.z, 3),
+      fmt(r.step.v, 2),
+      fmt(r.step.a, 1),
+      r.step.triangulationResidual !== undefined && r.step.triangulationResidual !== null
+        ? (r.step.triangulationResidual * 1000).toFixed(2)
+        : '--',
+      r.errorPct !== null ? `${r.errorPct.toFixed(2)}%` : '--',
+      r.accuracyPct !== null ? `${r.accuracyPct.toFixed(1)}%` : '--',
+    ]);
+    return { columns, rows };
+  }
+
+  // 2D Mode — columns sum strictly to 451.28 pt
+  const columns: WordTableColumn[] = [
+    { header: 'Frame / Tag', width: 70, align: 'left', mono: true },
+    { header: 'Time (s)', width: 48, align: 'right', mono: true },
+    { header: 'X (m)', width: 44, align: 'right', mono: true },
+    { header: 'Y (m)', width: 44, align: 'right', mono: true },
+    { header: 'Vx (m/s)', width: 45, align: 'right', mono: true },
+    { header: 'Vy (m/s)', width: 45, align: 'right', mono: true },
+    { header: '|v| (m/s)', width: 45, align: 'right', mono: true },
+    { header: '|a| (m/s^2)', width: 46, align: 'right', mono: true },
+    { header: 'Err %', width: 32, align: 'right', mono: true },
+    { header: 'Acc %', width: 32.28, align: 'right', mono: true },
+  ];
+  const rows = selectedRows.map((r) => [
+    fmtFrameTag(r.step.frame, r.markers),
+    fmt(r.step.time, 4),
+    fmt(r.step.x, 3),
+    fmt(r.step.y, 3),
+    fmt(r.step.vx, 2),
+    fmt(r.step.vy, 2),
+    fmt(r.step.v, 2),
+    fmt(r.step.a, 1),
+    r.errorPct !== null ? `${r.errorPct.toFixed(1)}%` : '--',
+    r.accuracyPct !== null ? `${r.accuracyPct.toFixed(1)}%` : '--',
+  ]);
+  return { columns, rows };
+}
+
+/**
+ * Primary Official Word-Style Technical PDF Builder.
+ * Produces pure white-paper A4 engineering documentation with crisp Arial/Helvetica
+ * typography, automated value-driven commentary, arbitrary curated snapshot grids,
+ * and multi-page repeating-header certified telemetry tables.
+ */
+export async function buildDefenseTechnicalPdfBytes(
+  params: DefenseTechnicalPdfParams
+): Promise<DefenseTechnicalPdfResult> {
+  const {
+    config,
+    track,
+    clip,
+    calibration,
+    axes,
+    analysisMode,
+    triangulation,
+    graphConfig = DEFAULT_GRAPH_CONFIG,
+    media,
+    frameMetaCam1,
+    frameMetaCam2,
+    snapshots = [],
+    autoGraphSnapshots = [],
+  } = params;
+
+  const narrative = buildReportNarrativePackage({
+    track,
+    clip,
+    calibration,
+    axes,
+    analysisMode,
+    triangulation,
+    graphConfig,
+    media,
+    frameMetaCam1,
+    frameMetaCam2,
+  });
+
+  const engine = await WordPdfDocumentEngine.create();
+  const generatedDateTime = new Date().toISOString().replace('T', ' ').slice(0, 16);
+  const testDate = config.testDate || new Date().toISOString().slice(0, 10);
+
+  const documentTitle = config.documentTitle?.trim() || `${track.name} - Optical Trajectory Analysis Report`;
+  const subtitle = `${narrative.analysisModeLabel} | Track: ${track.name} | Metrology Grade ${narrative.errorReport.metrologyGrade}`;
+
+  // =========================================================================
+  // COVER PAGE OR COMPACT PAGE 1 TITLE BLOCK (OPTION 1 DEFAULT)
+  // =========================================================================
+  if (config.includeDedicatedCoverPage) {
+    engine.addDedicatedCoverPage({
+      classification: config.classification || 'UNCLASSIFIED // TECHNICAL REPORT',
+      documentTitle,
+      subtitle,
+      testId: config.testId || 'TRK-RUN-01',
+      facility: config.facility || 'Optical Test Range Facility',
+      author: config.author || 'Optical Metrology Analyst',
+      reviewer: config.reviewerName || 'Range Safety Officer',
+      testDate,
+      analysisModeLabel: narrative.analysisModeLabel,
+      verdictSummary: narrative.section1VerdictBanner,
+    });
+  } else {
+    const irigOrigin =
+      media?.irigOriginIso ||
+      triangulation?.syncConfig?.irigOriginIso ||
+      'Relative Frame Clock';
+    engine.addCompactTitleBlock({
+      classification: config.classification || 'UNCLASSIFIED // TECHNICAL REPORT',
+      documentTitle,
+      subtitle,
+      metaRows: [
+        ['Document ID', config.testId || 'TRK-RUN-01', 'Revision / Date', `${config.revision || 'Rev 1.0'} | ${testDate}`],
+        ['Facility', config.facility || 'Optical Test Range', 'Prepared By', config.author || 'Optical Metrology Analyst'],
+        ['Analysis Mode', narrative.analysisModeLabel, 'Target Track', `${track.name} (m = ${(track.mass ?? 1).toFixed(3)} kg)`],
+        ['Sample Rate', `${(clip.fps || 30).toLocaleString()} fps (${track.steps.length} pts)`, 'Time Reference', irigOrigin],
+      ],
+    });
+  }
+
+  // Separate included snapshots cleanly into Section 4.3 plots vs Section 5.0 visual evidence
+  const includedSnapshots = snapshots.filter((s) => s.included && Boolean(s.dataUrl));
+  const curatedGraphSnaps = includedSnapshots.filter(
+    (s) => s.kind === 'trajectory-graph' || s.kind === 'spatial-3d'
+  );
+  const curatedVisualSnaps = includedSnapshots.filter(
+    (s) => s.kind !== 'trajectory-graph' && s.kind !== 'spatial-3d'
+  );
+
+  // =========================================================================
+  // SECTION 1.0 EXECUTIVE SUMMARY & METROLOGY VERDICT
+  // =========================================================================
+  if (config.sections.section1ExecutiveSummary) {
+    engine.addSectionHeading('1.0', 'Executive Summary & Metrology Verdict');
+    for (const para of narrative.section1Paragraphs) {
+      engine.addParagraph(para);
+    }
+    engine.addSummaryNoticeBox('CERTIFICATION VERDICT', narrative.section1VerdictBanner);
+    if (config.analystNotes && config.analystNotes.trim().length > 0) {
+      engine.addSubheading('1.1', 'Range Engineer & Analyst Observations');
+      engine.addParagraph(config.analystNotes.trim());
+    }
+  }
+
+  // =========================================================================
+  // SECTION 2.0 TEST CONFIGURATION, MEDIA & INSTRUMENTATION
+  // =========================================================================
+  if (config.sections.section2TestConfiguration) {
+    engine.addSectionHeading('2.0', 'Test Configuration, Media & Instrumentation');
+    engine.addParagraph(narrative.section2Paragraph);
+    engine.addTable({
+      caption: 'Table 2.1: Optical Acquisition, Timing, Calibration & Signal Processing Parameters',
+      columns: [
+        { header: 'Configuration Parameter', width: 165, align: 'left' },
+        { header: 'Recorded Specification / Value', width: CONTENT_WIDTH_PT - 165, align: 'left', mono: true },
+      ],
+      rows: narrative.section2ConfigRows,
+      fontSize: 8.5,
+      headerFontSize: 8.5,
+      rowPaddingY: 4,
+    });
+  }
+
+  // =========================================================================
+  // SECTION 3.0 CALIBRATION & UNCERTAINTY ERROR BUDGET
+  // =========================================================================
+  if (config.sections.section3CalibrationErrorBudget) {
+    engine.addSectionHeading('3.0', 'Calibration & Uncertainty Error Budget');
+    engine.addSubheading('3.1', 'Spatial Calibration Geometry');
+    engine.addParagraph(narrative.section3CalibrationParagraph);
+
+    engine.addSubheading('3.2', 'Uncertainty Propagation & RSS Error Decomposition');
+    engine.addParagraph(narrative.section3ErrorBudgetParagraph);
+
+    if (narrative.section3BudgetRows.length > 0) {
+      engine.addTable({
+        caption: 'Table 3.1: Root-Sum-Square (RSS) Metrology Uncertainty Budget Decomposition',
+        columns: [
+          { header: 'Uncertainty Component', width: 112, align: 'left' },
+          { header: 'Rel. Err', width: 48, align: 'right', mono: true },
+          { header: 'Abs. Bound', width: 64, align: 'right', mono: true },
+          { header: 'RSS Share', width: 50, align: 'right', mono: true },
+          { header: 'Physical Basis / Propagation Model', width: CONTENT_WIDTH_PT - 274, align: 'left' },
+        ],
+        rows: narrative.section3BudgetRows,
+        fontSize: 8.0,
+        headerFontSize: 8.1,
+        rowPaddingY: 4,
+      });
+    }
+  }
+
+  // =========================================================================
+  // SECTION 4.0 KINEMATIC & DYNAMIC TRAJECTORY ANALYSIS
+  // =========================================================================
+  let section4FigureCount = 0;
+  if (config.sections.section4KinematicAnalysis) {
+    engine.addSectionHeading('4.0', 'Kinematic & Dynamic Trajectory Analysis');
+    engine.addSubheading('4.1', 'Translational Kinematics Summary');
+    engine.addParagraph(narrative.section4KinematicsParagraph);
+
+    if (narrative.section4SummaryRows.length > 0) {
+      engine.addTable({
+        caption: `Table 4.1: Translational Kinematics Summary Statistics (${track.name})`,
+        columns: [
+          { header: 'Kinematic Parameter', width: 163.28, align: 'left' },
+          { header: 'Minimum', width: 72, align: 'right', mono: true },
+          { header: 'Maximum', width: 72, align: 'right', mono: true },
+          { header: 'Mean', width: 72, align: 'right', mono: true },
+          { header: 'Final', width: 72, align: 'right', mono: true },
+        ],
+        rows: narrative.section4SummaryRows,
+        fontSize: 8.3,
+        headerFontSize: 8.3,
+        rowPaddingY: 4,
+      });
+    }
+
+    if (narrative.section4SixDofParagraph && narrative.section4SixDofRows) {
+      engine.addSubheading('4.2', 'Angular Attitude & Store Separation Clearance');
+      engine.addParagraph(narrative.section4SixDofParagraph);
+      engine.addTable({
+        caption: 'Table 4.2: Monocular 6-DOF Attitude Extrema & Minimum Separation Clearance',
+        columns: [
+          { header: '6-DOF Parameter', width: 163.28, align: 'left' },
+          { header: 'Minimum', width: 72, align: 'right', mono: true },
+          { header: 'Maximum', width: 72, align: 'right', mono: true },
+          { header: 'Mean', width: 72, align: 'right', mono: true },
+          { header: 'Final', width: 72, align: 'right', mono: true },
+        ],
+        rows: narrative.section4SixDofRows,
+        fontSize: 8.3,
+        headerFontSize: 8.3,
+        rowPaddingY: 4,
+      });
+    }
+
+    // Strict routing: trajectory-graph & spatial-3d go exclusively to Section 4.3 (Figure 4.x).
+    // Auto-generated graphs are skipped whenever the user already curated graph/3D snapshots.
+    const plotSnapsToRender =
+      curatedGraphSnaps.length > 0
+        ? curatedGraphSnaps
+        : autoGraphSnapshots.filter(
+            (s) =>
+              s.included &&
+              Boolean(s.dataUrl) &&
+              (s.kind === 'trajectory-graph' || s.kind === 'spatial-3d')
+          );
+
+    if (plotSnapsToRender.length > 0) {
+      section4FigureCount = plotSnapsToRender.length;
+      const plotSubNum = narrative.section4SixDofParagraph ? '4.3' : '4.2';
+      engine.addSubheading(plotSubNum, 'Parametric & Time-Series Plots');
+      engine.addParagraph(narrative.section4PlotInterpretation);
+      await renderSnapshotSequence(engine, plotSnapsToRender, '4');
+    }
+  }
+
+  // =========================================================================
+  // SECTION 5.0 VISUAL EVIDENCE & ANNOTATED FRAME SNAPSHOTS
+  // =========================================================================
+  let section5FigureCount = 0;
+  if (config.sections.section5VisualSnapshots) {
+    engine.addSectionHeading('5.0', 'Visual Evidence & Annotated Frame Snapshots');
+    // Strict routing: video-keyframe, stereo-pair, fiducial-zoom, external-reference go
+    // exclusively to Section 5.0 (Figure 5.x) — zero duplicate figures across 4.3 and 5.0.
+    const section5Snaps = curatedVisualSnaps;
+    section5FigureCount = section5Snaps.length;
+
+    if (section5Snaps.length === 0) {
+      engine.addParagraph(
+        'No visual frame snapshots were selected for inclusion in this export. Refer to Section 4.0 trajectory plots and Section 6.0 certified telemetry tabulation for complete quantitative verification.'
+      );
+    } else {
+      engine.addParagraph(
+        `This section documents ${section5Snaps.length} curated visual ${
+          section5Snaps.length === 1 ? 'snapshot' : 'snapshots'
+        } captured directly from the calibrated optical tracking viewport and associated inspection channels.`
+      );
+      await renderSnapshotSequence(engine, section5Snaps, '5');
+    }
+  }
+
+  // =========================================================================
+  // SECTION 6.0 CERTIFIED TELEMETRY DATA TABULATION
+  // =========================================================================
+  let selectedRowCount = 0;
+  if (config.sections.section6TelemetryTable) {
+    engine.addSectionHeading('6.0', 'Certified Telemetry Data Tabulation');
+    const selectedRows = selectTelemetryTableRows({
+      steps: track.steps || [],
+      mode: config.tableMode || 'summary-25',
+      sampleStride: config.tableSampleStride || 5,
+      errorReport: narrative.errorReport,
+      analysisMode,
+    });
+    selectedRowCount = selectedRows.length;
+
+    const modeDesc =
+      config.tableMode === 'complete'
+        ? `Complete dataset tabulation containing all ${selectedRows.length} tracked frames.`
+        : config.tableMode === 'every-n'
+        ? `Strided telemetry tabulation sampled every ${Math.max(1, config.tableSampleStride || 5)} frames (${selectedRows.length} of ${track.steps.length} total frames, including exact start and end frames).`
+        : `Key summary tabulation presenting ${selectedRows.length} representative samples out of ${track.steps.length} tracked frames, with mandatory inclusion of physical extrema ([START], [PEAK], [MIN CLR], [MAX ERR], [END]).`;
+
+    engine.addParagraph(modeDesc);
+
+    if (selectedRows.length === 0) {
+      engine.addParagraph('No telemetry frames were recorded for the active track.');
+    } else {
+      const tableSpec = buildTelemetryTableSpec(analysisMode, selectedRows);
+      const tableFontSize = analysisMode === '6DOF' || analysisMode === '3D' ? 7.5 : 7.8;
+      engine.addTable({
+        caption: `Table 6.1: Certified Frame-by-Frame Telemetry (${narrative.analysisModeLabel})`,
+        columns: tableSpec.columns,
+        rows: tableSpec.rows,
+        fontSize: tableFontSize,
+        headerFontSize: 7.5,
+        rowPaddingY: 3.2,
+      });
+    }
+  }
+
+  // =========================================================================
+  // SECTION 7.0 APPROVAL & RANGE SIGN-OFF BLOCK
+  // =========================================================================
+  if (config.sections.section7SignOffBlock) {
+    engine.addSectionHeading('7.0', 'Approval & Range Sign-Off Block');
+    engine.addParagraph(
+      'I certify that the optical calibration geometry, coordinate transformations, uncertainty propagation metrics, and tabulated kinematic telemetry reported herein were derived strictly from local workstation measurement records.'
+    );
+    engine.addSignOffBlock({
+      author: config.author || 'Optical Metrology Analyst',
+      reviewer: config.reviewerName || 'Range Safety Officer',
+      facility: config.facility || 'Optical Test Range Facility',
+      dateStr: testDate,
+    });
+  }
+
+  const { pdfBytes, pageCount } = await engine.finalize({
+    documentTitle,
+    testId: config.testId || '',
+    classification: config.classification || 'UNCLASSIFIED // TECHNICAL REPORT',
+    revision: config.revision || 'Rev 1.0',
+    generatedDateTime,
+    footerLabel: config.footerLabel,
+    skipFirstPageHeader: true,
+    skipFirstPageFooter: config.includeDedicatedCoverPage,
+  });
+
+  return {
+    pdfBytes,
+    pageCount,
+    narrative,
+    selectedRowCount,
+    includedSnapshotCount: includedSnapshots.length,
+    section4FigureCount,
+    section5FigureCount,
+  };
+}
+
+/**
+ * Builds and downloads the Official Word-Style Technical PDF in the browser.
+ */
+export async function downloadDefenseTechnicalPdf(
+  params: DefenseTechnicalPdfParams
+): Promise<DefenseTechnicalPdfResult> {
+  const result = await buildDefenseTechnicalPdfBytes(params);
+
+  const safeTitle = sanitizeWinAnsiAscii(
+    params.config.testId || params.config.documentTitle || params.track.name || 'Trajectory_Report'
+  )
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 64);
+
+  const fileName = `${safeTitle || 'Trajectory_Report'}_${params.analysisMode}_Technical_Report.pdf`;
+
+  if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    const blob = new Blob([result.pdfBytes as unknown as BlobPart], { type: 'application/pdf' });
+    const blobUrl = URL.createObjectURL(blob);
+
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = fileName;
+      document.body?.appendChild?.(link);
+      link.click?.();
+      setTimeout(() => {
+        try {
+          document.body?.removeChild?.(link);
+          URL.revokeObjectURL?.(blobUrl);
+        } catch {
+          // Ignore cleanup errors in headless mocks
+        }
+      }, 1200);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Backward-compatible entry point used by existing callers and automated tests.
+ * Delegates directly to the upgraded Official Word-Style Technical PDF engine.
  */
 export async function generateExperimentPdfReport(params: {
   experimentTitle: string;
@@ -1029,6 +1612,7 @@ export async function generateExperimentPdfReport(params: {
   const {
     experimentTitle,
     track,
+    allTracks,
     clip,
     calibration,
     axes,
@@ -1038,1049 +1622,76 @@ export async function generateExperimentPdfReport(params: {
     triangulation,
   } = params;
 
-  const is3D = customOptions?.is3D ?? Boolean(triangulation && (track.steps[0]?.z !== undefined || track.steps.some(s => s.z !== undefined)));
-  const summary = computeTrackSummary(track, clip.fps, is3D);
-  const theme = customOptions?.theme || 'defense-navy';
-
-  const { panel1ErrorReport: metrologyReport } = deriveSixChannelSeries(
-    track.steps || [],
-    { ...DEFAULT_GRAPH_CONFIG, varY: is3D ? 'z' : 'x' },
-    true,
-    { analysisMode: is3D ? '3d_stereo' : '2d', fps: clip.fps }
-  );
-  const pdfFrameErrorMap = new Map(metrologyReport.perFrame.map((f) => [f.frame, f]));
-
-  // 1. Initialize PDF Document (A4 portrait: 595.28 x 841.89 points)
-  const pdfDoc = await PDFDocument.create();
-  const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
-  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-  const fontMono = await pdfDoc.embedFont(StandardFonts.Courier);
-
-  // Theme Palette
-  let cHeader = rgb(0.12, 0.23, 0.37); // Navy default
-  let cAccent = rgb(0.02, 0.52, 0.78);
-  let cDark = rgb(0.1, 0.1, 0.1);
-  let cGray = rgb(0.35, 0.35, 0.35);
-  let cLightBg = rgb(0.96, 0.97, 0.98);
-  let cBorder = rgb(0.65, 0.65, 0.65);
-  let cEmerald = rgb(0.06, 0.6, 0.3);
-  let cWhite = rgb(1, 1, 1);
-
-  if (theme === 'stealth-dark') {
-    cHeader = rgb(0.06, 0.08, 0.12);
-    cAccent = rgb(0.06, 0.65, 0.45);
-    cLightBg = rgb(0.93, 0.95, 0.94);
-  } else if (theme === 'lab-classic') {
-    cHeader = rgb(0.15, 0.35, 0.85);
-    cAccent = rgb(0.2, 0.5, 0.9);
-    cLightBg = rgb(0.95, 0.97, 1.0);
-  } else if (theme === 'monochrome') {
-    cHeader = rgb(0.12, 0.12, 0.12);
-    cAccent = rgb(0.25, 0.25, 0.25);
-    cLightBg = rgb(0.97, 0.97, 0.97);
-  }
-
-  // =========================================================================
-  // PAGE 1: EXECUTIVE SUMMARY, 2D/3D TELEMETRY & VISUAL FIGURES
-  // =========================================================================
-  const page1 = wrapPageWithWinAnsiSafety(pdfDoc.addPage([595.28, 841.89]));
-  const { width, height } = page1.getSize();
-
-  // Top Header Banner
-  page1.drawRectangle({
-    x: 0,
-    y: height - 28,
-    width,
-    height: 28,
-    color: cHeader,
-  });
-
-  const bannerTitle = is3D
-    ? 'TRACKER 3D STEREO DLT SPATIAL BALLISTICS & RANGE TELEMETRY'
-    : 'TRACKER KINEMATICS & BALLISTIC OPTICAL RANGE TELEMETRY';
-
-  page1.drawText(bannerTitle, {
-    x: 36,
-    y: height - 19,
-    size: 9.5,
-    font: fontBold,
-    color: cWhite,
-  });
-
-  page1.drawText(is3D ? 'STEREO 3D RANGE MODE' : 'LOCAL AIR-GAPPED WORKSTATION', {
-    x: width - 200,
-    y: height - 19,
-    size: 8,
-    font: fontMono,
-    color: rgb(0.4, 0.9, 0.6),
-  });
-
-  let curY = height - 52;
-
-  // Report Main Title
-  const reportMainTitle = is3D
-    ? '3D STEREO KINEMATICS & SPATIAL TRAJECTORY REPORT'
-    : 'EXPERIMENT KINEMATICS & TRAJECTORY FIELD REPORT';
-
-  page1.drawText(reportMainTitle, {
-    x: 36,
-    y: curY,
-    size: 15,
-    font: fontBold,
-    color: cHeader,
-  });
-
-  curY -= 15;
-  page1.drawText(`Target Study: ${experimentTitle}`, {
-    x: 36,
-    y: curY,
-    size: 10.5,
-    font: fontBold,
-    color: cDark,
-  });
-
-  const nowStr = new Date().toLocaleString();
-  page1.drawText(`Generated: ${nowStr} (Local PC)`, {
-    x: width - 215,
-    y: curY,
-    size: 8.5,
-    font: fontRegular,
-    color: cGray,
-  });
-
-  curY -= 12;
-  page1.drawLine({
-    start: { x: 36, y: curY },
-    end: { x: width - 36, y: curY },
-    thickness: 1,
-    color: cBorder,
-  });
-
-  curY -= 16;
-
-  // Metadata Grid
-  const metaBoxH = is3D ? 68 : 56;
-  const metaBoxY = curY - metaBoxH;
-
-  page1.drawRectangle({
-    x: 36,
-    y: metaBoxY,
-    width: width - 72,
-    height: metaBoxH,
-    color: cLightBg,
-    borderColor: cBorder,
-    borderWidth: 1,
-  });
-
-  const col1X = 46;
-  const col2X = 220;
-  const col3X = 400;
-
-  page1.drawText(`Analyzed Track: ${track.name}`, {
-    x: col1X,
-    y: curY - 13,
-    size: 9,
-    font: fontBold,
-    color: cHeader,
-  });
-  page1.drawText(`Point Mass (m): ${track.mass} kg`, {
-    x: col1X,
-    y: curY - 26,
-    size: 8.5,
-    font: fontRegular,
-    color: cDark,
-  });
-  page1.drawText(`Data Steps: ${track.steps.length} frames`, {
-    x: col1X,
-    y: curY - 39,
-    size: 8.5,
-    font: fontRegular,
-    color: cDark,
-  });
-  if (is3D) {
-    page1.drawText(`3D Mode: Active (DLT 11-Param)`, {
-      x: col1X,
-      y: curY - 52,
-      size: 8,
-      font: fontBold,
-      color: cEmerald,
-    });
-  }
-
-  page1.drawText(`Camera: ${clip.cameraModel || 'Photron / High-Speed'}`, {
-    x: col2X,
-    y: curY - 13,
-    size: 8.5,
-    font: fontBold,
-    color: cDark,
-  });
-  page1.drawText(`Frame Rate: ${clip.fps.toLocaleString()} fps`, {
-    x: col2X,
-    y: curY - 26,
-    size: 8.5,
-    font: fontRegular,
-    color: cDark,
-  });
-  page1.drawText(`Scale: ${(calibration.scale || 1).toFixed(2)} px/m`, {
-    x: col2X,
-    y: curY - 39,
-    size: 8.5,
-    font: fontRegular,
-    color: cDark,
-  });
-  if (is3D) {
-    const baseDist = customOptions?.stereoBaselineMeters ?? triangulation?.baselineMeters ?? 1.2;
-    page1.drawText(`Stereo Baseline: ${baseDist.toFixed(2)} m`, {
-      x: col2X,
-      y: curY - 52,
-      size: 8,
-      font: fontRegular,
-      color: cDark,
-    });
-  }
-
-  page1.drawText(`Facility: ${metadata?.facility || 'Range Test Cell A'}`, {
-    x: col3X,
-    y: curY - 13,
-    size: 8.5,
-    font: fontRegular,
-    color: cDark,
-  });
-  page1.drawText(`Investigator: ${metadata?.investigator || 'Field Range Engineer'}`, {
-    x: col3X,
-    y: curY - 26,
-    size: 8.5,
-    font: fontRegular,
-    color: cDark,
-  });
-  page1.drawText(`Test Run ID: ${metadata?.testRunId || 'RUN-HS-01'}`, {
-    x: col3X,
-    y: curY - 39,
-    size: 8.5,
-    font: fontRegular,
-    color: cDark,
-  });
-  if (is3D) {
-    const convAngle = customOptions?.stereoConvergenceDeg ?? triangulation?.convergenceAngleDeg ?? 90;
-    page1.drawText(`Convergence Angle: ${convAngle}°`, {
-      x: col3X,
-      y: curY - 52,
-      size: 8,
-      font: fontRegular,
-      color: cDark,
-    });
-  }
-
-  curY = metaBoxY - 18;
-
-  // Executive Kinematics Telemetry Matrix
-  const matrixTitle = is3D
-    ? 'EXECUTIVE 3D SPATIAL KINEMATICS TELEMETRY MATRIX'
-    : 'EXECUTIVE KINEMATICS TELEMETRY MATRIX';
-
-  page1.drawText(matrixTitle, {
-    x: 36,
-    y: curY,
-    size: 10.5,
-    font: fontBold,
-    color: cHeader,
-  });
-
-  curY -= 6;
-  const metricsBoxH = 68;
-  const metricsBoxY = curY - metricsBoxH;
-
-  page1.drawRectangle({
-    x: 36,
-    y: metricsBoxY,
-    width: width - 72,
-    height: metricsBoxH,
-    color: rgb(0.98, 0.99, 1.0),
-    borderColor: cHeader,
-    borderWidth: 1.2,
-  });
-
-  if (summary) {
-    const mColW = (width - 72) / 4;
-
-    // Box 1: Velocity
-    const vTitle = is3D ? 'RESULTANT SPEED (v_3d)' : 'MEAN VELOCITY (v_mean)';
-    page1.drawText(vTitle, {
-      x: 36 + 10,
-      y: curY - 15,
-      size: 7.5,
-      font: fontBold,
-      color: cHeader,
-    });
-    page1.drawText(`${summary.meanVelocity.toFixed(2)} m/s`, {
-      x: 36 + 10,
-      y: curY - 31,
-      size: 13,
-      font: fontBold,
-      color: cEmerald,
-    });
-    page1.drawText(`Peak: ${summary.maxVelocity.toFixed(1)} m/s (${(summary.maxVelocity * 3.6).toFixed(0)} km/h)`, {
-      x: 36 + 10,
-      y: curY - 46,
-      size: 7.2,
-      font: fontRegular,
-      color: cGray,
-    });
-    if (summary.machNumber && summary.machNumber > 0.8) {
-      page1.drawText(`Mach ${summary.machNumber} Supersonic`, {
-        x: 36 + 10,
-        y: curY - 58,
-        size: 7.2,
-        font: fontBold,
-        color: rgb(0.8, 0.2, 0.1),
-      });
-    }
-
-    // Box 2: Acceleration & G-force
-    page1.drawText('PEAK ACCEL & G-FORCE', {
-      x: 36 + mColW + 10,
-      y: curY - 15,
-      size: 7.5,
-      font: fontBold,
-      color: cHeader,
-    });
-    page1.drawText(`${summary.maxGForce.toFixed(1)} G`, {
-      x: 36 + mColW + 10,
-      y: curY - 31,
-      size: 13,
-      font: fontBold,
-      color: summary.maxGForce > 50 ? rgb(0.8, 0.2, 0.1) : cHeader,
-    });
-    page1.drawText(`Peak a: ${summary.maxAcceleration.toFixed(0)} m/s²`, {
-      x: 36 + mColW + 10,
-      y: curY - 46,
-      size: 7.2,
-      font: fontRegular,
-      color: cGray,
-    });
-    page1.drawText(`Mean a: ${summary.meanAcceleration.toFixed(1)} m/s²`, {
-      x: 36 + mColW + 10,
-      y: curY - 58,
-      size: 7.2,
-      font: fontRegular,
-      color: cGray,
-    });
-
-    // Box 3: Total Displacement / 3D Altitude
-    const dispTitle = is3D ? '3D DISPLACEMENT & ALTITUDE' : 'TOTAL DISPLACEMENT (dr)';
-    page1.drawText(dispTitle, {
-      x: 36 + mColW * 2 + 10,
-      y: curY - 15,
-      size: 7.5,
-      font: fontBold,
-      color: cHeader,
-    });
-    page1.drawText(`${summary.totalDisplacement.toFixed(3)} m`, {
-      x: 36 + mColW * 2 + 10,
-      y: curY - 31,
-      size: 13,
-      font: fontBold,
-      color: cHeader,
-    });
-    if (is3D && summary.maxAltitudeZ !== undefined) {
-      page1.drawText(`Max Altitude Z: ${summary.maxAltitudeZ.toFixed(3)} m`, {
-        x: 36 + mColW * 2 + 10,
-        y: curY - 46,
-        size: 7.2,
-        font: fontBold,
-        color: cHeader,
-      });
-      page1.drawText(`Slant Range: ${(summary.slantRange ?? 0).toFixed(2)} m`, {
-        x: 36 + mColW * 2 + 10,
-        y: curY - 58,
-        size: 7.2,
-        font: fontRegular,
-        color: cGray,
-      });
-    } else {
-      page1.drawText(`dx: ${summary.displacementX.toFixed(3)}m | dy: ${summary.displacementY.toFixed(3)}m`, {
-        x: 36 + mColW * 2 + 10,
-        y: curY - 46,
-        size: 7.2,
-        font: fontRegular,
-        color: cGray,
-      });
-      page1.drawText(`Launch Angle: ${summary.initialAngleDeg.toFixed(1)}°`, {
-        x: 36 + mColW * 2 + 10,
-        y: curY - 58,
-        size: 7.2,
-        font: fontRegular,
-        color: cGray,
-      });
-    }
-
-    // Box 4: Time & Energy
-    page1.drawText('TIME INTERVAL & ENERGY', {
-      x: 36 + mColW * 3 + 10,
-      y: curY - 15,
-      size: 7.5,
-      font: fontBold,
-      color: cHeader,
-    });
-    page1.drawText(
-      summary.deltaTime < 0.01
-        ? `${(summary.deltaTime * 1000).toFixed(2)} ms`
-        : `${summary.deltaTime.toFixed(3)} s`,
-      {
-        x: 36 + mColW * 3 + 10,
-        y: curY - 31,
-        size: 13,
-        font: fontBold,
-        color: cHeader,
-      }
+  const is3D =
+    customOptions?.is3D ??
+    Boolean(
+      triangulation &&
+        (track.steps[0]?.z !== undefined || track.steps.some((s) => s.z !== undefined))
     );
-    page1.drawText(`Kinetic Energy: ${summary.kineticEnergy.toFixed(2)} J`, {
-      x: 36 + mColW * 3 + 10,
-      y: curY - 46,
-      size: 7.2,
-      font: fontRegular,
-      color: cGray,
-    });
-    page1.drawText(`Step Count: ${summary.stepCount} marks`, {
-      x: 36 + mColW * 3 + 10,
-      y: curY - 58,
-      size: 7.2,
-      font: fontRegular,
-      color: cGray,
+  const analysisMode: AnalysisMode = track.steps.some(
+    (s) => (s.pitch ?? s.elevationDeg) !== undefined && (s.pitch ?? s.elevationDeg) !== null
+  )
+    ? '6DOF'
+    : is3D
+    ? '3D'
+    : '2D';
+
+  const config = createDefaultDefenseReportConfig(
+    metadata?.experimentTitle || experimentTitle || track.name
+  );
+  if (metadata?.investigator) config.author = metadata.investigator;
+  if (metadata?.facility) config.facility = metadata.facility;
+  if (metadata?.testRunId) config.testId = metadata.testRunId;
+  if (metadata?.notes) config.analystNotes = metadata.notes;
+
+  const snapshots: ReportSnapshotItem[] = [];
+  if (videoSnapshotUrl) {
+    snapshots.push({
+      id: 'legacy-video-snap',
+      dataUrl: videoSnapshotUrl,
+      mimeType: videoSnapshotUrl.startsWith('data:image/jpeg') ? 'image/jpeg' : 'image/png',
+      kind: is3D ? 'stereo-pair' : 'video-keyframe',
+      title: is3D ? 'Synchronized Stereo Frame Snapshot' : 'Annotated Video Frame Snapshot',
+      caption: `Captured optical frame${
+        customOptions?.videoSnapFrame !== undefined ? ` at Frame ${customOptions.videoSnapFrame}` : ''
+      }.`,
+      frameIndex: customOptions?.videoSnapFrame,
+      included: true,
+      layout: 'full-1up',
     });
   }
 
-  curY = metricsBoxY - 22;
+  const autoGraphSnapshots: ReportSnapshotItem[] =
+    customOptions?.primaryGraphType === 'none'
+      ? []
+      : buildDefaultPublicationGraphSnapshots({
+          track,
+          clip,
+          calibration,
+          axes,
+          analysisMode,
+          triangulation,
+        });
 
-  // VISUAL FIGURES: Video Analysis Snap & Trajectory / Velocity Plot Snap
-  page1.drawText('FIELD VISUAL FIGURES & TRAJECTORY ANALYSIS', {
-    x: 36,
-    y: curY,
-    size: 10.5,
-    font: fontBold,
-    color: cHeader,
-  });
-
-  curY -= 12;
-
-  // Generate Plot Snapshot based on custom requested graph type
-  const primaryGraph = customOptions?.primaryGraphType || (is3D ? 'trajectory-3d' : 'trajectory-yx');
-  const secondaryGraph = customOptions?.secondaryGraphType && customOptions.secondaryGraphType !== 'none'
-    ? customOptions.secondaryGraphType
-    : null;
-  const forceZero = customOptions?.forceZeroOrigin !== false; // senior officer (0,0) baseline
-
-  const makePlotSnapshot = (graphType: ReportGraphType) => {
-    if (graphType === 'trajectory-3d') {
-      return generate3DTrajectoryPlotSnapshot(track, triangulation, 800, 440, {
-        forceZeroOrigin: forceZero,
-        theme,
-        customAccentColor: customOptions?.customAccentColor,
-      });
-    } else if (graphType === 'accel-time') {
-      return generateAccelerationPlotSnapshot(track, clip, 800, 440, {
-        forceZeroOrigin: forceZero,
-        theme,
-        customAccentColor: customOptions?.customAccentColor,
-      });
-    } else if (graphType === 'velocity-time' || graphType === 'vy-time' || graphType === 'vx-time') {
-      return generateVelocityPlotSnapshot(track, clip, 800, 440, {
-        positiveUpward: customOptions?.velocityPositiveUpward !== false,
-        forceZeroOrigin: forceZero,
-        plotComponent: graphType === 'vy-time' ? 'vy' : graphType === 'vx-time' ? 'vx' : 'resultant',
-        theme,
-        customAccentColor: customOptions?.customAccentColor,
-      });
-    } else {
-      return generateTrajectoryPlotSnapshot(track, axes, calibration, 800, 440, {
-        forceZeroOrigin: forceZero,
-        theme,
-        customAccentColor: customOptions?.customAccentColor,
-      });
-    }
+  const media: ReportMediaSummary = {
+    fileNameCam1: customOptions?.camera1Name,
+    fileNameCam2: customOptions?.camera2Name,
+    irigOriginIso: customOptions?.irigOriginIso ?? triangulation?.syncConfig?.irigOriginIso,
+    irigResidualSec:
+      customOptions?.irigResidualSec ?? triangulation?.syncConfig?.subFrameResidualSec,
   };
 
-  const plotDataUrl = makePlotSnapshot(primaryGraph);
-  const secondaryPlotDataUrl = secondaryGraph ? makePlotSnapshot(secondaryGraph) : '';
-  const totalPages = secondaryPlotDataUrl ? 3 : 2;
-
-  const figW = 250;
-  const figH = 145;
-
-  // Figure 1: Video Analysis Snapshot
-  if (videoSnapshotUrl) {
-    try {
-      const snapImgBytes = await fetch(videoSnapshotUrl).then((res) => res.arrayBuffer());
-      const snapImage = await pdfDoc.embedPng(snapImgBytes);
-      page1.drawImage(snapImage, {
-        x: 36,
-        y: curY - figH,
-        width: figW,
-        height: figH,
-      });
-      page1.drawRectangle({
-        x: 36,
-        y: curY - figH,
-        width: figW,
-        height: figH,
-        borderColor: cBorder,
-        borderWidth: 1,
-      });
-    } catch {
-      page1.drawRectangle({
-        x: 36,
-        y: curY - figH,
-        width: figW,
-        height: figH,
-        color: rgb(0.94, 0.94, 0.94),
-        borderColor: cBorder,
-        borderWidth: 1,
-      });
-      page1.drawText('Video Snapshot Preview Available', {
-        x: 36 + 45,
-        y: curY - figH / 2,
-        size: 9,
-        font: fontRegular,
-        color: cGray,
-      });
-    }
-  } else {
-    page1.drawRectangle({
-      x: 36,
-      y: curY - figH,
-      width: figW,
-      height: figH,
-      color: rgb(0.94, 0.94, 0.94),
-      borderColor: cBorder,
-      borderWidth: 1,
-    });
-    page1.drawText('Video Frame Snapshot (Direct Capture)', {
-      x: 36 + 35,
-      y: curY - figH / 2,
-      size: 9,
-      font: fontRegular,
-      color: cGray,
-    });
-  }
-
-  const snapFrameNum = customOptions?.videoSnapFrame !== undefined ? customOptions.videoSnapFrame : clip.startFrame;
-  page1.drawText(`Figure 1: Video Analysis Frame (Frame ${snapFrameNum}, t = ${formatHighSpeedTime(snapFrameNum * (1 / clip.fps), clip.fps, clip.timeUnit)})`, {
-    x: 36,
-    y: curY - figH - 12,
-    size: 7.5,
-    font: fontBold,
-    color: cDark,
+  await downloadDefenseTechnicalPdf({
+    config,
+    track,
+    allTracks,
+    clip,
+    calibration,
+    axes,
+    analysisMode,
+    triangulation,
+    media,
+    snapshots,
+    autoGraphSnapshots,
   });
-
-  // Figure 2: Trajectory / Velocity Plot Snapshot
-  if (plotDataUrl) {
-    try {
-      const plotImgBytes = await fetch(plotDataUrl).then((res) => res.arrayBuffer());
-      const plotImage = await pdfDoc.embedPng(plotImgBytes);
-      page1.drawImage(plotImage, {
-        x: 36 + figW + 22,
-        y: curY - figH,
-        width: figW,
-        height: figH,
-      });
-      page1.drawRectangle({
-        x: 36 + figW + 22,
-        y: curY - figH,
-        width: figW,
-        height: figH,
-        borderColor: cBorder,
-        borderWidth: 1,
-      });
-    } catch {
-      // ignore
-    }
-  }
-
-  const fig2Label = is3D && primaryGraph === 'trajectory-3d'
-    ? 'Figure 2: 3D Spatial Trajectory [X, Y, Z] (Altitude Z Upward)'
-    : primaryGraph === 'velocity-time' || primaryGraph === 'vy-time'
-    ? 'Figure 2: Velocity vs Time (Positive Upward Direction & Zero-Baseline)'
-    : 'Figure 2: Field Trajectory Plot [Origin (0,0) Baseline Anchored]';
-
-  page1.drawText(fig2Label, {
-    x: 36 + figW + 22,
-    y: curY - figH - 12,
-    size: 7.5,
-    font: fontBold,
-    color: cDark,
-  });
-
-  curY = curY - figH - 26;
-
-  // METROLOGICAL ERROR & RANGE SAFETY CERTIFICATION (WinAnsi-safe ASCII)
-  page1.drawText('METROLOGICAL ERROR & RANGE SAFETY CERTIFICATION (RCC 253 / ITTC)', {
-    x: 36,
-    y: curY,
-    size: 9.5,
-    font: fontBold,
-    color: cHeader,
-  });
-
-  curY -= 5;
-  const certBoxH = 42;
-  const certBoxY = curY - certBoxH;
-
-  page1.drawRectangle({
-    x: 36,
-    y: certBoxY,
-    width: width - 72,
-    height: certBoxH,
-    color: rgb(0.95, 0.98, 0.96),
-    borderColor: cHeader,
-    borderWidth: 1,
-  });
-
-  page1.drawText(
-    `Overall Analysis Accuracy: ${metrologyReport.overallAccuracyPct.toFixed(2)}%   |   Span NRMSE (1-Sigma): +/-${metrologyReport.nrmsePct.toFixed(2)}% (+/-${metrologyReport.absoluteRMSE.toFixed(4)} ${metrologyReport.unit})   |   95% Conf (2-Sigma): +/-${metrologyReport.p95ErrorPct.toFixed(2)}%`,
-    {
-      x: 44,
-      y: curY - 14,
-      size: 7.8,
-      font: fontBold,
-      color: cDark,
-    }
-  );
-
-  page1.drawText(
-    `Peak Error: ${metrologyReport.maxErrorPct.toFixed(2)}% @ Frame #${metrologyReport.worstFrameIndex}   |   Mean Optical Residual: ${metrologyReport.meanReprojectionErrorPx.toFixed(2)} px   |   Certification: GRADE ${metrologyReport.metrologyGrade} (${metrologyReport.gradeDescription})`,
-    {
-      x: 44,
-      y: curY - 28,
-      size: 7.5,
-      font: fontRegular,
-      color: cEmerald,
-    }
-  );
-
-  curY = certBoxY - 14;
-
-  // Observations & Notes
-  page1.drawText('FIELD RANGE OBSERVATIONS & CLEARANCE NOTES', {
-    x: 36,
-    y: curY,
-    size: 9.5,
-    font: fontBold,
-    color: cHeader,
-  });
-
-  curY -= 5;
-  const notesBoxH = 36;
-  const notesBoxY = curY - notesBoxH;
-
-  page1.drawRectangle({
-    x: 36,
-    y: notesBoxY,
-    width: width - 72,
-    height: notesBoxH,
-    color: rgb(0.98, 0.98, 0.98),
-    borderColor: cBorder,
-    borderWidth: 1,
-  });
-
-  const notesText =
-    metadata?.notes ||
-    `Trajectory verified via sub-pixel optical tracking. Kinematic regression computed with ${(calibration.scale || 1).toFixed(1)} px/m physical reference. Overall Metrological Accuracy certified at ${metrologyReport.overallAccuracyPct.toFixed(2)}% (Grade ${metrologyReport.metrologyGrade}).`;
-
-  page1.drawText(notesText.slice(0, 260), {
-    x: 44,
-    y: curY - 13,
-    size: 7.8,
-    font: fontRegular,
-    color: cDark,
-    lineHeight: 10.5,
-  });
-
-  curY = notesBoxY - 16;
-
-  // Verification & Sign-off Block
-  page1.drawText('VERIFICATION & RANGE APPROVAL SIGN-OFF', {
-    x: 36,
-    y: curY,
-    size: 9.5,
-    font: fontBold,
-    color: cHeader,
-  });
-
-  curY -= 16;
-  const signColW = (width - 72) / 3;
-
-  page1.drawLine({
-    start: { x: 36, y: curY },
-    end: { x: 36 + signColW - 15, y: curY },
-    thickness: 0.8,
-    color: cDark,
-  });
-  page1.drawText('Range Engineer Signature', {
-    x: 36,
-    y: curY - 10,
-    size: 7.5,
-    font: fontBold,
-    color: cGray,
-  });
-
-  page1.drawLine({
-    start: { x: 36 + signColW, y: curY },
-    end: { x: 36 + signColW * 2 - 15, y: curY },
-    thickness: 0.8,
-    color: cDark,
-  });
-  page1.drawText('Chief Range Safety Officer (CRSO)', {
-    x: 36 + signColW,
-    y: curY - 10,
-    size: 7.5,
-    font: fontBold,
-    color: cGray,
-  });
-
-  page1.drawLine({
-    start: { x: 36 + signColW * 2, y: curY },
-    end: { x: width - 36, y: curY },
-    thickness: 0.8,
-    color: cDark,
-  });
-  page1.drawText('Quality Assurance & Clearance Date', {
-    x: 36 + signColW * 2,
-    y: curY - 10,
-    size: 7.5,
-    font: fontBold,
-    color: cGray,
-  });
-
-  // Footer Page 1
-  page1.drawText(
-    `Page 1 of ${totalPages}  •  Field Kinematics Report  •  Tracker Suite  •  Air-Gapped Local Workstation`,
-    {
-      x: width / 2 - 175,
-      y: 16,
-      size: 7.5,
-      font: fontRegular,
-      color: cGray,
-    }
-  );
-
-  // =========================================================================
-  // OPTIONAL PAGE 2: EXTENDED WAVEFORMS (IF SECONDARY GRAPH REQUESTED)
-  // =========================================================================
-  if (secondaryPlotDataUrl) {
-    const pageWave = wrapPageWithWinAnsiSafety(pdfDoc.addPage([595.28, 841.89]));
-    pageWave.drawRectangle({
-      x: 0,
-      y: height - 28,
-      width,
-      height: 28,
-      color: cHeader,
-    });
-    pageWave.drawText('EXTENDED KINEMATIC WAVEFORMS & OFFICER REQUESTED GRAPHS', {
-      x: 36,
-      y: height - 19,
-      size: 9.5,
-      font: fontBold,
-      color: cWhite,
-    });
-    pageWave.drawText(`Target: ${track.name}`, {
-      x: width - 180,
-      y: height - 19,
-      size: 8.5,
-      font: fontMono,
-      color: rgb(0.8, 0.9, 1.0),
-    });
-
-    let wY = height - 52;
-    pageWave.drawText('OFFICER REQUESTED KINEMATIC WAVEFORMS & DYNAMICS', {
-      x: 36,
-      y: wY,
-      size: 13,
-      font: fontBold,
-      color: cHeader,
-    });
-    wY -= 14;
-    pageWave.drawText(
-      'Synchronized flight dynamics graphs rendered with explicit (0,0) baseline and positive upward rate standards.',
-      {
-        x: 36,
-        y: wY,
-        size: 8.5,
-        font: fontRegular,
-        color: cGray,
-      }
-    );
-    wY -= 16;
-
-    const fullFigW = width - 72;
-    const fullFigH = 295;
-
-    // Primary Graph
-    try {
-      const p1Bytes = await fetch(plotDataUrl).then((res) => res.arrayBuffer());
-      const p1Img = await pdfDoc.embedPng(p1Bytes);
-      pageWave.drawImage(p1Img, {
-        x: 36,
-        y: wY - fullFigH,
-        width: fullFigW,
-        height: fullFigH,
-      });
-      pageWave.drawRectangle({
-        x: 36,
-        y: wY - fullFigH,
-        width: fullFigW,
-        height: fullFigH,
-        borderColor: cBorder,
-        borderWidth: 1,
-      });
-    } catch {
-      // ignore
-    }
-
-    wY = wY - fullFigH - 28;
-
-    // Secondary Graph
-    try {
-      const p2Bytes = await fetch(secondaryPlotDataUrl).then((res) => res.arrayBuffer());
-      const p2Img = await pdfDoc.embedPng(p2Bytes);
-      pageWave.drawImage(p2Img, {
-        x: 36,
-        y: wY - fullFigH,
-        width: fullFigW,
-        height: fullFigH,
-      });
-      pageWave.drawRectangle({
-        x: 36,
-        y: wY - fullFigH,
-        width: fullFigW,
-        height: fullFigH,
-        borderColor: cBorder,
-        borderWidth: 1,
-      });
-    } catch {
-      // ignore
-    }
-
-    pageWave.drawText(
-      `Page 2 of ${totalPages}  •  Officer Waveforms & Dynamics  •  Tracker Suite  •  Air-Gapped Workstation`,
-      {
-        x: width / 2 - 185,
-        y: 16,
-        size: 7.5,
-        font: fontRegular,
-        color: cGray,
-      }
-    );
-  }
-
-  // =========================================================================
-  // TABULAR KINEMATIC DATA LOG (PAGE 2 OR PAGE 3)
-  // =========================================================================
-  const page2 = wrapPageWithWinAnsiSafety(pdfDoc.addPage([595.28, 841.89]));
-
-  // Page 2 Header Banner
-  page2.drawRectangle({
-    x: 0,
-    y: height - 28,
-    width,
-    height: 28,
-    color: cHeader,
-  });
-
-  page2.drawText('KINEMATIC LOG & MEASUREMENT STEP AUDIT', {
-    x: 36,
-    y: height - 19,
-    size: 10,
-    font: fontBold,
-    color: cWhite,
-  });
-
-  page2.drawText(`Target Track: ${track.name}`, {
-    x: width - 180,
-    y: height - 19,
-    size: 8.5,
-    font: fontMono,
-    color: rgb(0.8, 0.9, 1.0),
-  });
-
-  let p2Y = height - 50;
-
-  page2.drawText('TABULAR STEP-BY-STEP KINEMATICS DATA LOG', {
-    x: 36,
-    y: p2Y,
-    size: 13,
-    font: fontBold,
-    color: cHeader,
-  });
-
-  p2Y -= 14;
-  page2.drawText(
-    is3D
-      ? 'Calibrated 3D Cartesian coordinates (X, Y, Z), velocity derivatives (Vx, Vy, Vz), speed, and G-force.'
-      : 'Calibrated 2D Cartesian coordinates (x, y), velocity derivatives (vx, vy), resultant speed, and acceleration.',
-    {
-      x: 36,
-      y: p2Y,
-      size: 8.5,
-      font: fontRegular,
-      color: cGray,
-    }
-  );
-
-  p2Y -= 16;
-
-  // Table setup
-  const tableX = 36;
-  const tableW = width - 72;
-  const rowHeight = 15;
-
-  // Columns definition based on 2D vs 3D (with ERR (%) column)
-  const cols = is3D
-    ? [
-        { label: 'FRAME', x: tableX + 4, w: 34 },
-        { label: 'TIME (s)', x: tableX + 40, w: 50 },
-        { label: 'X (m)', x: tableX + 92, w: 44 },
-        { label: 'Y (m)', x: tableX + 138, w: 44 },
-        { label: 'Z (m)', x: tableX + 184, w: 44 },
-        { label: 'Vx', x: tableX + 230, w: 44 },
-        { label: 'Vy', x: tableX + 276, w: 44 },
-        { label: 'Vz', x: tableX + 322, w: 44 },
-        { label: 'v (m/s)', x: tableX + 368, w: 46 },
-        { label: 'G-FORCE', x: tableX + 416, w: 46 },
-        { label: 'ERR (%)', x: tableX + 464, w: 54 },
-      ]
-    : [
-        { label: 'FRAME', x: tableX + 4, w: 38 },
-        { label: 'TIME (s)', x: tableX + 44, w: 54 },
-        { label: 'X (m)', x: tableX + 100, w: 50 },
-        { label: 'Y (m)', x: tableX + 152, w: 50 },
-        { label: 'Vx (m/s)', x: tableX + 204, w: 52 },
-        { label: 'Vy (m/s)', x: tableX + 258, w: 52 },
-        { label: 'SPEED v', x: tableX + 312, w: 52 },
-        { label: 'Ax (m/s2)', x: tableX + 366, w: 48 },
-        { label: 'Ay (m/s2)', x: tableX + 416, w: 48 },
-        { label: 'ERR (%)', x: tableX + 466, w: 54 },
-      ];
-
-  // Draw Table Header
-  page2.drawRectangle({
-    x: tableX,
-    y: p2Y - rowHeight + 4,
-    width: tableW,
-    height: rowHeight,
-    color: rgb(0.2, 0.28, 0.38),
-  });
-
-  cols.forEach((col) => {
-    page2.drawText(col.label, {
-      x: col.x,
-      y: p2Y - 6,
-      size: 7,
-      font: fontBold,
-      color: cWhite,
-    });
-  });
-
-  p2Y -= rowHeight;
-
-  // Max 42 steps printed on page 2
-  const stepsToPrint = track.steps.slice(0, 42);
-
-  const fmtNum = (v: number | null | undefined, digits = 2) =>
-    v !== undefined && v !== null && !isNaN(v) ? v.toFixed(digits) : '-';
-
-  stepsToPrint.forEach((step, idx) => {
-    const rowY = p2Y - idx * rowHeight;
-    const isEven = idx % 2 === 0;
-    const stepErr = pdfFrameErrorMap.get(step.frame)?.errorPct ?? 0;
-
-    page2.drawRectangle({
-      x: tableX,
-      y: rowY - rowHeight + 4,
-      width: tableW,
-      height: rowHeight,
-      color: isEven ? rgb(1, 1, 1) : rgb(0.96, 0.97, 0.98),
-    });
-
-    if (is3D) {
-      page2.drawText(step.frame.toString(), { x: cols[0].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(step.time.toFixed(4), { x: cols[1].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(step.x.toFixed(3), { x: cols[2].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(step.y.toFixed(3), { x: cols[3].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText((step.z ?? 0).toFixed(3), { x: cols[4].x, y: rowY - 6, size: 7.2, font: fontMono, color: cHeader });
-      page2.drawText(fmtNum(step.vx, 1), { x: cols[5].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(fmtNum(step.vy, 1), { x: cols[6].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(fmtNum(step.vz, 1), { x: cols[7].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(fmtNum(step.v, 1), { x: cols[8].x, y: rowY - 6, size: 7.2, font: fontMono, color: cEmerald });
-      const gF = (step.a || 0) / 9.80665;
-      page2.drawText(`${gF.toFixed(1)}G`, { x: cols[9].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(`+/-${stepErr.toFixed(2)}%`, { x: cols[10].x, y: rowY - 6, size: 7.2, font: fontMono, color: cHeader });
-    } else {
-      page2.drawText(step.frame.toString(), { x: cols[0].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(step.time.toFixed(4), { x: cols[1].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(step.x.toFixed(3), { x: cols[2].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(step.y.toFixed(3), { x: cols[3].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(fmtNum(step.vx, 2), { x: cols[4].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(fmtNum(step.vy, 2), { x: cols[5].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(fmtNum(step.v, 2), { x: cols[6].x, y: rowY - 6, size: 7.2, font: fontMono, color: cEmerald });
-      page2.drawText(fmtNum(step.ax, 1), { x: cols[7].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(fmtNum(step.ay, 1), { x: cols[8].x, y: rowY - 6, size: 7.2, font: fontMono, color: cDark });
-      page2.drawText(`+/-${stepErr.toFixed(2)}%`, { x: cols[9].x, y: rowY - 6, size: 7.2, font: fontMono, color: cHeader });
-    }
-  });
-
-  const totalTableH = (stepsToPrint.length + 1) * rowHeight;
-  page2.drawRectangle({
-    x: tableX,
-    y: p2Y - stepsToPrint.length * rowHeight + 4,
-    width: tableW,
-    height: totalTableH,
-    borderColor: cBorder,
-    borderWidth: 0.8,
-  });
-
-  if (track.steps.length > 42) {
-    page2.drawText(
-      `* Displaying first 42 of ${track.steps.length} recorded frames. Full dataset exported in accompanying CSV spreadsheet.`,
-      {
-        x: tableX,
-        y: p2Y - stepsToPrint.length * rowHeight - 12,
-        size: 7.5,
-        font: fontRegular,
-        color: cGray,
-      }
-    );
-  }
-
-  // Page 2/3 Footer
-  page2.drawText(
-    `Page ${totalPages} of ${totalPages}  •  Kinematic Data Log  •  Tracker Video Analysis Suite  •  Air-Gapped Local PC`,
-    {
-      x: width / 2 - 175,
-      y: 16,
-      size: 7.5,
-      font: fontRegular,
-      color: cGray,
-    }
-  );
-
-  // ================= SAVE & TRIGGER IN-MEMORY DOWNLOAD =================
-  const pdfBytes = await pdfDoc.save();
-  const blob = new Blob([pdfBytes as unknown as BlobPart], { type: 'application/pdf' });
-  const blobUrl = URL.createObjectURL(blob);
-
-  const cleanTitle = (experimentTitle || 'Experiment')
-    .replace(/[^a-zA-Z0-9_-]/g, '_')
-    .slice(0, 30);
-  const fileName = `Tracker_Field_Report_${is3D ? '3D_' : ''}${cleanTitle}_${track.name.replace(/\s+/g, '_')}.pdf`;
-
-  const link = document.createElement('a');
-  link.href = blobUrl;
-  link.download = fileName;
-  document.body.appendChild(link);
-  link.click();
-
-  setTimeout(() => {
-    document.body.removeChild(link);
-    URL.revokeObjectURL(blobUrl);
-  }, 1200);
 }

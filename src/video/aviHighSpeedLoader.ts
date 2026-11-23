@@ -110,15 +110,41 @@ export class AviHighSpeedLoader implements UnifiedFrameSource {
   public metadata: AviStreamMetadata | null = null;
   public frameIndex: AviFrameIndexTable | null = null;
 
-  // Bounded LRU cache for decoded frames
+  // Bounded LRU cache for decoded frames (strict <= 128 MB combined per-camera budget)
+  private static readonly MAX_CACHE_BYTES = 128 * 1024 * 1024;
   private maxCacheFrames: number;
+  private maxCacheBytes: number;
   private bitmapCache = new Map<number, ImageBitmap>();
   private imageDataCache = new Map<number, ImageData>();
+  private bitmapBytes = new Map<number, number>();
+  private imageDataBytes = new Map<number, number>();
+  private totalCachedBytes = 0;
+  private inFlightBitmaps = new Map<number, Promise<ImageBitmap | null>>();
+  private inFlightImageData = new Map<number, Promise<ImageData | null>>();
+  private disposed = false;
 
-  constructor(file: File | Blob, fileName = 'highspeed_capture.avi', maxCacheFrames = 120) {
+  constructor(
+    file: File | Blob,
+    fileName = 'highspeed_capture.avi',
+    maxCacheFrames = 120,
+    maxCacheBytes = AviHighSpeedLoader.MAX_CACHE_BYTES
+  ) {
     this.file = file;
     this.fileName = file instanceof File ? file.name : fileName;
-    this.maxCacheFrames = maxCacheFrames;
+    this.maxCacheFrames = Math.max(1, maxCacheFrames);
+    this.maxCacheBytes = Math.max(4 * 1024 * 1024, maxCacheBytes);
+  }
+
+  public get cacheBytesUsed(): number {
+    return this.totalCachedBytes;
+  }
+
+  public get cachedBitmapCount(): number {
+    return this.bitmapCache.size;
+  }
+
+  public get cachedImageDataCount(): number {
+    return this.imageDataCache.size;
   }
 
   public get width(): number {
@@ -533,7 +559,8 @@ export class AviHighSpeedLoader implements UnifiedFrameSource {
 
   /**
    * Fallback zero-copy chunk header scanner when idx1 is missing or truncated.
-   * Hops from chunk header to chunk header (reading only 12 bytes per hop) without loading frame payloads.
+   * Reads 256 KB batched header slices and yields periodically so large indexless AVIs
+   * never stall the browser main thread with 50,000 sequential 12-byte File.slice() calls.
    */
   private async scanMoviChunkHeaders(startHint: number): Promise<AviFrameIndexTable> {
     const fileSize = this.file.size;
@@ -543,16 +570,44 @@ export class AviHighSpeedLoader implements UnifiedFrameSource {
     const sizesList: number[] = [];
     const flagsList: number[] = [];
 
+    const BATCH_BYTES = 256 * 1024;
+    let windowStart = -1;
+    let windowEnd = -1;
+    let windowView: DataView | null = null;
+
+    const ensureWindow = async (offset: number): Promise<DataView | null> => {
+      if (offset + 8 > fileSize) return null;
+      if (windowView && offset >= windowStart && offset + 12 <= windowEnd) {
+        return windowView;
+      }
+      const readLen = Math.min(BATCH_BYTES, fileSize - offset);
+      if (readLen < 8) return null;
+      const buf = await this.readSliceBuffer(offset, readLen);
+      if (buf.byteLength < 8) return null;
+      windowStart = offset;
+      windowEnd = offset + buf.byteLength;
+      windowView = new DataView(buf);
+      return windowView;
+    };
+
     const maxHops = 50000;
     let hops = 0;
 
     while (pos + 8 <= fileSize && hops < maxHops) {
+      if (this.disposed) break;
       hops++;
-      const hdrBuf = await this.readSliceBuffer(pos, 12);
-      if (hdrBuf.byteLength < 8) break;
-      const v = new DataView(hdrBuf);
-      const fcc = readFourCC(v, 0);
-      const cbSize = v.getUint32(4, true);
+      if (hops % 256 === 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        if (this.disposed) break;
+      }
+
+      const v = await ensureWindow(pos);
+      if (!v) break;
+      const rel = pos - windowStart;
+      if (rel + 8 > v.byteLength) break;
+
+      const fcc = readFourCC(v, rel);
+      const cbSize = v.getUint32(rel + 4, true);
 
       if (fcc === 'LIST' || fcc === 'RIFF') {
         // Step inside LIST ('movi', 'rec ', etc.)
@@ -586,7 +641,7 @@ export class AviHighSpeedLoader implements UnifiedFrameSource {
    * Decodes a single frame k on-demand into an ImageData object using only File.slice(offset[k], offset[k] + size[k]).
    */
   public async getFrameImageData(frameNumber: number): Promise<ImageData | null> {
-    if (!this.metadata || !this.frameIndex || this.frameIndex.count === 0) {
+    if (this.disposed || !this.metadata || !this.frameIndex || this.frameIndex.count === 0) {
       return null;
     }
 
@@ -598,6 +653,21 @@ export class AviHighSpeedLoader implements UnifiedFrameSource {
       this.imageDataCache.set(idx, cached);
       return cached;
     }
+
+    const pending = this.inFlightImageData.get(idx);
+    if (pending) return pending;
+
+    const decodePromise = this.decodeFrameImageDataInternal(idx).finally(() => {
+      if (this.inFlightImageData.get(idx) === decodePromise) {
+        this.inFlightImageData.delete(idx);
+      }
+    });
+    this.inFlightImageData.set(idx, decodePromise);
+    return decodePromise;
+  }
+
+  private async decodeFrameImageDataInternal(idx: number): Promise<ImageData | null> {
+    if (this.disposed || !this.metadata || !this.frameIndex) return null;
 
     const offset = this.frameIndex.offsets[idx];
     const size = this.frameIndex.sizes[idx];
@@ -866,7 +936,7 @@ export class AviHighSpeedLoader implements UnifiedFrameSource {
    * Decodes a single frame k on-demand into an ImageBitmap for hardware-accelerated Canvas 2D drawing.
    */
   public async getFrameBitmap(frameNumber: number): Promise<ImageBitmap | null> {
-    if (!this.metadata || !this.frameIndex || this.frameIndex.count === 0) {
+    if (this.disposed || !this.metadata || !this.frameIndex || this.frameIndex.count === 0) {
       return null;
     }
 
@@ -878,69 +948,178 @@ export class AviHighSpeedLoader implements UnifiedFrameSource {
       return cached;
     }
 
-    const offset = this.frameIndex.offsets[idx];
-    const size = this.frameIndex.sizes[idx];
-    if (size === 0 || offset + size > this.file.size) return null;
+    const pending = this.inFlightBitmaps.get(idx);
+    if (pending) return pending;
 
-    const { compressionFourCC } = this.metadata;
+    const decodePromise = (async (): Promise<ImageBitmap | null> => {
+      if (this.disposed || !this.metadata || !this.frameIndex) return null;
+      const offset = this.frameIndex.offsets[idx];
+      const size = this.frameIndex.sizes[idx];
+      if (size === 0 || offset + size > this.file.size) return null;
 
-    if (typeof createImageBitmap === 'function') {
-      if (compressionFourCC === 'MJPG' || compressionFourCC === 'JPEG') {
-        const jpegBlob = this.file.slice(offset, offset + size, 'image/jpeg');
-        try {
-          const bmp = await createImageBitmap(jpegBlob);
-          this.cacheBitmap(idx, bmp);
-          return bmp;
-        } catch {
-          return null;
+      const { compressionFourCC } = this.metadata;
+
+      if (typeof createImageBitmap === 'function') {
+        if (compressionFourCC === 'MJPG' || compressionFourCC === 'JPEG') {
+          const jpegBlob = this.file.slice(offset, offset + size, 'image/jpeg');
+          try {
+            const bmp = await createImageBitmap(jpegBlob);
+            if (this.disposed) {
+              try {
+                bmp.close();
+              } catch {
+                // ignore
+              }
+              return null;
+            }
+            this.cacheBitmap(idx, bmp);
+            return bmp;
+          } catch {
+            return null;
+          }
+        }
+
+        const imgData = await this.getFrameImageData(idx);
+        if (imgData && !this.disposed) {
+          try {
+            const bmp = await createImageBitmap(imgData);
+            if (this.disposed) {
+              try {
+                bmp.close();
+              } catch {
+                // ignore
+              }
+              return null;
+            }
+            this.cacheBitmap(idx, bmp);
+            return bmp;
+          } catch {
+            return null;
+          }
         }
       }
 
-      const imgData = await this.getFrameImageData(idx);
-      if (imgData) {
-        try {
-          const bmp = await createImageBitmap(imgData);
-          this.cacheBitmap(idx, bmp);
-          return bmp;
-        } catch {
-          return null;
-        }
+      return null;
+    })().finally(() => {
+      if (this.inFlightBitmaps.get(idx) === decodePromise) {
+        this.inFlightBitmaps.delete(idx);
+      }
+    });
+
+    this.inFlightBitmaps.set(idx, decodePromise);
+    return decodePromise;
+  }
+
+  private estimateBitmapBytes(bmp: ImageBitmap): number {
+    const w = bmp.width || this.metadata?.width || 640;
+    const h = bmp.height || this.metadata?.height || 480;
+    return Math.max(4096, w * h * 4);
+  }
+
+  private estimateImageDataBytes(imgData: ImageData): number {
+    if (imgData.data?.byteLength) return Math.max(4096, imgData.data.byteLength);
+    return Math.max(4096, (imgData.width || 640) * (imgData.height || 480) * 4);
+  }
+
+  private evictOldestImageData(): boolean {
+    const oldestKey = this.imageDataCache.keys().next().value;
+    if (oldestKey === undefined) return false;
+    this.imageDataCache.delete(oldestKey);
+    const bytes = this.imageDataBytes.get(oldestKey) ?? 0;
+    this.imageDataBytes.delete(oldestKey);
+    this.totalCachedBytes = Math.max(0, this.totalCachedBytes - bytes);
+    return true;
+  }
+
+  private evictOldestBitmap(): boolean {
+    const oldestKey = this.bitmapCache.keys().next().value;
+    if (oldestKey === undefined) return false;
+    const evicted = this.bitmapCache.get(oldestKey);
+    this.bitmapCache.delete(oldestKey);
+    const bytes = this.bitmapBytes.get(oldestKey) ?? 0;
+    this.bitmapBytes.delete(oldestKey);
+    this.totalCachedBytes = Math.max(0, this.totalCachedBytes - bytes);
+    if (evicted && typeof evicted.close === 'function') {
+      try {
+        evicted.close();
+      } catch {
+        // ignore
       }
     }
+    return true;
+  }
 
-    return null;
+  private enforceCacheBudget(protectedBitmapKey?: number, protectedImageDataKey?: number): void {
+    while (this.bitmapCache.size > this.maxCacheFrames) {
+      if (!this.evictOldestBitmap()) break;
+    }
+    while (this.imageDataCache.size > this.maxCacheFrames) {
+      if (!this.evictOldestImageData()) break;
+    }
+    while (this.totalCachedBytes > this.maxCacheBytes) {
+      const totalEntries = this.bitmapCache.size + this.imageDataCache.size;
+      if (totalEntries <= 1) break;
+      // Prefer evicting uncompressed CPU ImageData first unless it's the sole protected entry
+      const oldestImgKey = this.imageDataCache.keys().next().value;
+      if (
+        oldestImgKey !== undefined &&
+        (this.imageDataCache.size > 1 || oldestImgKey !== protectedImageDataKey)
+      ) {
+        this.evictOldestImageData();
+        continue;
+      }
+      const oldestBmpKey = this.bitmapCache.keys().next().value;
+      if (
+        oldestBmpKey !== undefined &&
+        (this.bitmapCache.size > 1 || oldestBmpKey !== protectedBitmapKey)
+      ) {
+        this.evictOldestBitmap();
+        continue;
+      }
+      break;
+    }
   }
 
   private cacheBitmap(frameIdx: number, bmp: ImageBitmap): void {
-    this.bitmapCache.set(frameIdx, bmp);
-    while (this.bitmapCache.size > this.maxCacheFrames) {
-      const oldestKey = this.bitmapCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      const evicted = this.bitmapCache.get(oldestKey);
-      this.bitmapCache.delete(oldestKey);
-      if (evicted && typeof evicted.close === 'function') {
-        try {
-          evicted.close();
-        } catch {
-          // ignore
-        }
+    const prev = this.bitmapCache.get(frameIdx);
+    if (prev && prev !== bmp && typeof prev.close === 'function') {
+      try {
+        prev.close();
+      } catch {
+        // ignore
       }
     }
+    if (this.bitmapBytes.has(frameIdx)) {
+      this.totalCachedBytes = Math.max(0, this.totalCachedBytes - (this.bitmapBytes.get(frameIdx) ?? 0));
+    }
+    const bytes = this.estimateBitmapBytes(bmp);
+    this.bitmapCache.delete(frameIdx);
+    this.bitmapCache.set(frameIdx, bmp);
+    this.bitmapBytes.set(frameIdx, bytes);
+    this.totalCachedBytes += bytes;
+    this.enforceCacheBudget(frameIdx, undefined);
   }
 
   private cacheImageData(frameIdx: number, imgData: ImageData): void {
-    this.imageDataCache.set(frameIdx, imgData);
-    while (this.imageDataCache.size > this.maxCacheFrames) {
-      const oldestKey = this.imageDataCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.imageDataCache.delete(oldestKey);
+    if (this.imageDataBytes.has(frameIdx)) {
+      this.totalCachedBytes = Math.max(
+        0,
+        this.totalCachedBytes - (this.imageDataBytes.get(frameIdx) ?? 0)
+      );
     }
+    const bytes = this.estimateImageDataBytes(imgData);
+    this.imageDataCache.delete(frameIdx);
+    this.imageDataCache.set(frameIdx, imgData);
+    this.imageDataBytes.set(frameIdx, bytes);
+    this.totalCachedBytes += bytes;
+    this.enforceCacheBudget(undefined, frameIdx);
   }
 
   /**
    * Releases all cached ImageBitmaps and clears memory.
    */
   public dispose(): void {
+    this.disposed = true;
     for (const bmp of this.bitmapCache.values()) {
       if (typeof bmp.close === 'function') {
         try {
@@ -952,6 +1131,11 @@ export class AviHighSpeedLoader implements UnifiedFrameSource {
     }
     this.bitmapCache.clear();
     this.imageDataCache.clear();
+    this.bitmapBytes.clear();
+    this.imageDataBytes.clear();
+    this.inFlightBitmaps.clear();
+    this.inFlightImageData.clear();
+    this.totalCachedBytes = 0;
   }
 }
 

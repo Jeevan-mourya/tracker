@@ -244,6 +244,7 @@ describe('Phase 2: 3D Stereo Master Physical Clock & Multi-Rate Clip Sync', () =
       fpsCam2: 250,
       toleranceSec: 0.002,
       playbackMaster: 'both',
+      syncMode: 'exact-fps',
     });
 
     // Typed clipCam2 resolution

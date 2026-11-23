@@ -157,14 +157,24 @@ export const ACCEPTED_VIDEO_FORMATS: AcceptedFormatInfo[] = [
     notes: 'Frame-accurate GIF89a decoding, naturally sorted multi-file or zipped image sequences, and single-image calibration.',
   },
   {
+    name: 'Defense High-Speed Raw & Scientific Cameras (CINE, MRAW/CIH, 16-Bit TIFF)',
+    category: 'Laboratory & Camera',
+    extensions: ['.cine', '.mraw', '.cih', '.cihx', '.tif', '.tiff'],
+    mimeTypes: ['image/tiff', 'image/tif', 'application/octet-stream'],
+    codecs: 'Phantom CINE (8/10/12/16-bit Mono & Bayer + IRIG-B TIME64), Photron MRAW/CIH/CIHX, Scientific 8/12/16-bit TIFF (Uncompressed/PackBits/LZW)',
+    nativeBrowserSupport: 'Special Handling',
+    typicalUsage: 'Ballistics test ranges, store-separation drop tests, wind tunnels, and IRIG-B synchronized high-speed stereo cameras.',
+    notes: 'Zero-copy File.slice() streaming with Plume-Safe Frame-0 Auto-Stretch Lock, live 16-to-8-bit display tone-mapping, and raw linear ZNCC tracking.',
+  },
+  {
     name: 'Tracker Experiment Packages (TRZ / TRK / ZIP)',
     category: 'Tracker Package',
     extensions: ['.trz', '.trk', '.zip'],
     mimeTypes: ['application/zip', 'application/x-zip-compressed'],
-    codecs: 'Embedded MP4 / MOV / AVI / WebM / Numbered Image Sequences',
+    codecs: 'Embedded MP4 / MOV / AVI / WebM / Numbered Image Sequences / Photron MRAW+CIH / TIFF Stacks',
     nativeBrowserSupport: 'Full Native',
-    typicalUsage: 'Classic Open Source Physics (OSP) Tracker experiment archives (e.g. BallToss.trz) or zipped image frame sequences.',
-    notes: 'Automatically unzips projects, bundled videos, or numbered image sequences directly into the workstation.',
+    typicalUsage: 'Classic Open Source Physics (OSP) Tracker experiment archives (e.g. BallToss.trz), Photron MRAW+CIH bundles, or zipped frame sequences.',
+    notes: 'Automatically unzips projects, bundled videos, Photron raw pairs, or numbered image/TIFF sequences directly into the workstation.',
   },
 ];
 
@@ -173,9 +183,9 @@ export const ALL_ACCEPTED_EXTENSIONS: string[] = Array.from(
   new Set(ACCEPTED_VIDEO_FORMATS.flatMap((f) => f.extensions))
 );
 
-// Explicit file input accept attribute string (ensures OS File Dialogs show all supported video, image, and archive formats)
+// Explicit file input accept attribute string (ensures OS File Dialogs show all supported video, raw high-speed, image, and archive formats)
 export const EXPLICIT_CORE_VIDEO_ACCEPT =
-  '.mp4,.avi,.mov,.wmv,.flv,.ogg,.ogv,.webm,.mkv,.mpg,.mpeg,.m4v,.gif,.jpg,.jpeg,.png,.bmp,.webp,.trz,.trk,.zip,video/mp4,video/x-msvideo,video/x-ms-wmv,video/x-flv,video/quicktime,video/ogg,video/webm,video/x-matroska,video/*';
+  '.mp4,.avi,.mov,.wmv,.flv,.ogg,.ogv,.webm,.mkv,.mpg,.mpeg,.m4v,.cine,.mraw,.cih,.cihx,.tif,.tiff,.gif,.jpg,.jpeg,.png,.bmp,.webp,.trz,.trk,.zip,video/mp4,video/x-msvideo,video/x-ms-wmv,video/x-flv,video/quicktime,video/ogg,video/webm,video/x-matroska,video/*';
 
 export const ACCEPTED_VIDEO_ACCEPT_STRING: string = Array.from(
   new Set([
@@ -185,6 +195,7 @@ export const ACCEPTED_VIDEO_ACCEPT_STRING: string = Array.from(
     'image/jpeg',
     'image/bmp',
     'image/webp',
+    'image/tiff',
     'application/zip',
     'application/x-zip-compressed',
     ...ALL_ACCEPTED_EXTENSIONS,

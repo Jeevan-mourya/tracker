@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { ClipSettings, TriangulationConfig } from '../types';
+import React, { useState, useEffect, useRef } from 'react';
+import { ClipSettings, StereoSyncMode, TriangulationConfig } from '../types';
 import {
   Sliders,
   X,
@@ -21,7 +21,10 @@ import {
   normalizeStereoSyncConfig,
   resolveEffectiveClipCam2,
   computeStereoTimeWindow,
+  computeIrigStereoAutoSync,
+  detectStereoSpanMismatch,
 } from '../utils/stereoSync';
+import type { IrigTimingMetadata } from '../video/unifiedFrameSource';
 
 interface ClipSettingsModalProps {
   isOpen: boolean;
@@ -31,6 +34,8 @@ interface ClipSettingsModalProps {
   is3D?: boolean;
   triangulation?: TriangulationConfig;
   onUpdateTriangulation?: (tri: Partial<TriangulationConfig>) => void;
+  irigCam1?: IrigTimingMetadata;
+  irigCam2?: IrigTimingMetadata;
 }
 
 export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
@@ -41,6 +46,8 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
   is3D = false,
   triangulation,
   onUpdateTriangulation,
+  irigCam1,
+  irigCam2,
 }) => {
   const [activeTab, setActiveTab] = useState<'cam1' | 'cam2' | 'sync'>('cam1');
 
@@ -55,7 +62,7 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
   const [timeUnit, setTimeUnit] = useState<'auto' | 's' | 'ms' | 'us' | 'ns'>(clip.timeUnit || 'auto');
 
   // Camera 2 settings
-  const initialCam2Clip = resolveEffectiveClipCam2(triangulation, clip);
+  const initialCam2Clip = resolveEffectiveClipCam2(triangulation);
   const [fpsCam2, setFpsCam2] = useState(initialCam2Clip.fps.toString());
   const [playbackFpsCam2, setPlaybackFpsCam2] = useState((initialCam2Clip.playbackFps || 30).toString());
   const [startFrameCam2, setStartFrameCam2] = useState(initialCam2Clip.startFrame.toString());
@@ -74,24 +81,52 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
   const [syncToleranceMs, setSyncToleranceMs] = useState(
     (initialSync.toleranceSec * 1000).toString()
   );
+  const [syncMode, setSyncMode] = useState<StereoSyncMode>(initialSync.syncMode || 'exact-fps');
+  const [useLocalCadenceRecovery, setUseLocalCadenceRecovery] = useState<boolean>(
+    Boolean(initialSync.useLocalCadenceRecovery)
+  );
+  const [irigSubFrameResidualSec, setIrigSubFrameResidualSec] = useState<number | undefined>(
+    initialSync.subFrameResidualSec
+  );
+  const [irigOriginIso, setIrigOriginIso] = useState<string | undefined>(initialSync.irigOriginIso);
+  const [irigOriginEpochSec, setIrigOriginEpochSec] = useState<number | undefined>(
+    initialSync.irigOriginEpochSec
+  );
+  const [irigSyncActive, setIrigSyncActive] = useState<boolean>(Boolean(initialSync.irigSyncActive));
+  const [irigFeedback, setIrigFeedback] = useState<{ kind: 'ok' | 'warn'; text: string } | null>(
+    null
+  );
+
+  // Strict per-camera dirty isolation flags so saving Cam 1 never mutates Cam 2 and vice versa
+  const [cam1Dirty, setCam1Dirty] = useState(false);
+  const [cam2Dirty, setCam2Dirty] = useState(false);
+  const [syncDirty, setSyncDirty] = useState(false);
 
   // Defense shutter / blur calculator state
   const [calcSpeedMps, setCalcSpeedMps] = useState<string>('920'); // 5.56mm NATO default
   const [calcBlurMm, setCalcBlurMm] = useState<string>('0.5');
 
-  // Resync all modal fields to live Camera 1, Camera 2, and Stereo Sync state whenever opened
+  // Resync all modal fields to live Camera 1, Camera 2, and Stereo Sync state ONLY on isOpen: false -> true
+  // so background metadata/PTS/playback updates never wipe in-progress user edits.
+  const wasOpenRef = useRef<boolean>(false);
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
     setStartFrame(clip.startFrame.toString());
     setEndFrame(clip.endFrame.toString());
     setStepSize(clip.stepSize.toString());
-    setFps((triangulation?.fpsCam1 || clip.fps || 30).toString());
+    setFps((clip.fps || triangulation?.fpsCam1 || 30).toString());
     setPlaybackFps((clip.playbackFps || (clip.fps > 240 ? 30 : clip.fps) || 30).toString());
     setStartTime((clip.startTime ?? 0).toString());
     setSelectedCamera(clip.cameraModel || 'photron-saz');
     setTimeUnit(clip.timeUnit || 'auto');
 
-    const liveCam2 = resolveEffectiveClipCam2(triangulation, clip);
+    const liveCam2 = resolveEffectiveClipCam2(triangulation);
     setFpsCam2(liveCam2.fps.toString());
     setPlaybackFpsCam2((liveCam2.playbackFps || (liveCam2.fps > 240 ? 30 : liveCam2.fps) || 30).toString());
     setStartFrameCam2(liveCam2.startFrame.toString());
@@ -101,12 +136,22 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
 
     const liveSync = normalizeStereoSyncConfig(
       triangulation?.syncConfig,
-      triangulation?.fpsCam1 || clip.fps || 30,
+      clip.fps || triangulation?.fpsCam1 || 30,
       liveCam2.fps
     );
     setAnchorCam1(liveSync.anchorFrameCam1.toString());
     setAnchorCam2(liveSync.anchorFrameCam2.toString());
     setSyncToleranceMs((liveSync.toleranceSec * 1000).toString());
+    setSyncMode(liveSync.syncMode || 'exact-fps');
+    setUseLocalCadenceRecovery(Boolean(liveSync.useLocalCadenceRecovery));
+    setIrigSubFrameResidualSec(liveSync.subFrameResidualSec);
+    setIrigOriginIso(liveSync.irigOriginIso);
+    setIrigOriginEpochSec(liveSync.irigOriginEpochSec);
+    setIrigSyncActive(Boolean(liveSync.irigSyncActive));
+    setIrigFeedback(null);
+    setCam1Dirty(false);
+    setCam2Dirty(false);
+    setSyncDirty(false);
   }, [isOpen, clip, triangulation]);
 
   if (!isOpen) return null;
@@ -129,14 +174,17 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
 
   const applyPresetCam1 = (presetFps: number) => {
     setFps(presetFps.toString());
+    setCam1Dirty(true);
   };
 
   const applyPresetCam2 = (presetFps: number) => {
     setFpsCam2(presetFps.toString());
+    setCam2Dirty(true);
   };
 
   const handleSelectCamera = (cameraId: string) => {
     setSelectedCamera(cameraId);
+    setCam1Dirty(true);
     const cam = DEFENSE_HIGH_SPEED_CAMERAS.find((c) => c.id === cameraId);
     if (cam && cam.defaultFpsOptions.length > 0) {
       const targetFps = cam.defaultFpsOptions.includes(10000)
@@ -148,6 +196,10 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    const shouldWriteCam1 = cam1Dirty || (!cam2Dirty && !syncDirty);
+    const shouldWriteCam2 = cam2Dirty;
+    const shouldWriteSync = syncDirty || cam1Dirty || cam2Dirty;
+
     const s = Math.max(0, parseInt(startFrame, 10) || 0);
     const maxCam1End = Math.max(s, Math.max(0, (clip.totalFrames || 1) - 1));
     const parsedEnd1 = parseInt(endFrame, 10);
@@ -160,62 +212,100 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
 
     const matchedCam = DEFENSE_HIGH_SPEED_CAMERAS.find((c) => c.id === selectedCamera);
 
-    const clipUpdates: Partial<ClipSettings> = {
-      startFrame: s,
-      endFrame: end,
-      stepSize: step,
-      fps: fRate,
-      playbackFps: pFps,
-      startTime: t0,
-      frameDt: dt,
-      dt,
-      totalFrames: Math.max(clip.totalFrames || 1, end + 1),
-      cameraModel: matchedCam ? `${matchedCam.manufacturer} ${matchedCam.model}` : clip.cameraModel || 'High-Speed Camera',
-      timeUnit,
-    };
+    const clipUpdates: Partial<ClipSettings> = shouldWriteCam1
+      ? {
+          startFrame: s,
+          endFrame: end,
+          stepSize: step,
+          fps: fRate,
+          playbackFps: pFps,
+          startTime: t0,
+          frameDt: dt,
+          dt,
+          totalFrames: Math.max(clip.totalFrames || 1, end + 1),
+          cameraModel: matchedCam
+            ? `${matchedCam.manufacturer} ${matchedCam.model}`
+            : clip.cameraModel || 'High-Speed Camera',
+          timeUnit,
+        }
+      : timeUnit !== (clip.timeUnit || 'auto')
+      ? {
+          timeUnit,
+        }
+      : {};
 
-    const existingCam2 = resolveEffectiveClipCam2(triangulation, clip);
-    const fRate2 = Math.max(0.1, parseFloat(fpsCam2) || 30);
-    const s2 = Math.max(0, parseInt(startFrameCam2, 10) || 0);
+    const existingCam2 = resolveEffectiveClipCam2(triangulation);
+    const fRate2 = shouldWriteCam2
+      ? Math.max(0.1, parseFloat(fpsCam2) || 30)
+      : existingCam2.fps;
+    const s2 = shouldWriteCam2
+      ? Math.max(0, parseInt(startFrameCam2, 10) || 0)
+      : existingCam2.startFrame;
     const parsedEnd2 = parseInt(endFrameCam2, 10);
-    const end2 = Math.max(s2, Number.isFinite(parsedEnd2) ? parsedEnd2 : existingCam2.endFrame);
-    const step2 = Math.max(1, parseInt(stepSizeCam2, 10) || 1);
-    const pFps2 = Math.max(1, parseFloat(playbackFpsCam2) || 30);
-    const t02 = parseFloat(startTimeCam2) || 0;
+    const end2 = shouldWriteCam2
+      ? Math.max(s2, Number.isFinite(parsedEnd2) ? parsedEnd2 : existingCam2.endFrame)
+      : existingCam2.endFrame;
+    const step2 = shouldWriteCam2
+      ? Math.max(1, parseInt(stepSizeCam2, 10) || 1)
+      : existingCam2.stepSize;
+    const pFps2 = shouldWriteCam2
+      ? Math.max(1, parseFloat(playbackFpsCam2) || 30)
+      : existingCam2.playbackFps || 30;
+    const t02 = shouldWriteCam2 ? parseFloat(startTimeCam2) || 0 : existingCam2.startTime ?? 0;
     const dt2 = step2 / fRate2;
 
     const n = Math.max(0, parseInt(anchorCam1, 10) || 0);
     const m = Math.max(0, parseInt(anchorCam2, 10) || 0);
     const tolSec = Math.max(0.0001, (parseFloat(syncToleranceMs) || 5) / 1000);
+    const effectiveFps1 = shouldWriteCam1 ? fRate : clip.fps || triangulation?.fpsCam1 || 30;
 
-    const triUpdates: Partial<TriangulationConfig> = {
-      fpsCam1: fRate,
-      fpsCam2: fRate2,
-      clipCam2: {
-        ...existingCam2,
-        fps: fRate2,
-        startFrame: s2,
-        endFrame: end2,
-        stepSize: step2,
-        startTime: t02,
-        frameDt: dt2,
-        dt: dt2,
-        totalFrames: Math.max(existingCam2.totalFrames || 1, end2 + 1),
-        playbackFps: pFps2,
-      },
-      syncConfig: {
-        anchorFrameCam1: n,
-        anchorFrameCam2: m,
-        fpsCam1: fRate,
-        fpsCam2: fRate2,
-        toleranceSec: tolSec,
-        playbackMaster: triangulation?.syncConfig?.playbackMaster || 'both',
-      },
-    };
+    const triUpdates: Partial<TriangulationConfig> | undefined =
+      shouldWriteCam2 || shouldWriteSync
+        ? {
+            ...(shouldWriteCam1 ? { fpsCam1: effectiveFps1 } : {}),
+            ...(shouldWriteCam2
+              ? {
+                  fpsCam2: fRate2,
+                  clipCam2: {
+                    ...existingCam2,
+                    fps: fRate2,
+                    startFrame: s2,
+                    endFrame: end2,
+                    stepSize: step2,
+                    startTime: t02,
+                    frameDt: dt2,
+                    dt: dt2,
+                    totalFrames: Math.max(existingCam2.totalFrames || 1, end2 + 1),
+                    playbackFps: pFps2,
+                    userTrimmed: true,
+                  },
+                }
+              : {}),
+            ...(irigSyncActive && irigSubFrameResidualSec !== undefined
+              ? { timeOffsetCam2Sec: irigSubFrameResidualSec }
+              : {}),
+            syncConfig: {
+              anchorFrameCam1: n,
+              anchorFrameCam2: m,
+              fpsCam1: effectiveFps1,
+              fpsCam2: fRate2,
+              toleranceSec: tolSec,
+              playbackMaster: triangulation?.syncConfig?.playbackMaster || 'both',
+              syncMode,
+              ...(useLocalCadenceRecovery ? { useLocalCadenceRecovery: true } : {}),
+              ...(irigSubFrameResidualSec !== undefined
+                ? { subFrameResidualSec: irigSubFrameResidualSec }
+                : {}),
+              ...(irigOriginIso ? { irigOriginIso } : {}),
+              ...(irigOriginEpochSec !== undefined ? { irigOriginEpochSec } : {}),
+              ...(irigSyncActive ? { irigSyncActive: true } : {}),
+            },
+          }
+        : undefined;
 
-    // Route through unified save handler (supports atomic Cam1 + Cam2 + re-triangulation in App.tsx)
+    // Single atomic dispatch (eliminates duplicate Cam1/Cam2 overwrite race)
     onSave(clipUpdates, triUpdates);
-    if (onUpdateTriangulation) {
+    if (!onSave && onUpdateTriangulation && triUpdates) {
       onUpdateTriangulation(triUpdates);
     }
 
@@ -364,7 +454,7 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     step="any"
                     min="0.1"
                     value={fps}
-                    onChange={(e) => setFps(e.target.value)}
+                    onChange={(e) => { setFps(e.target.value); setCam1Dirty(true); }}
                     className="w-full bg-[#fdfdfd] border-2 border-[#1e3a5f] rounded-[2px] px-2.5 py-1 text-sm text-black font-mono font-bold outline-none"
                   />
                   <span className="text-[10px] text-[#555555]">
@@ -383,7 +473,7 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     min="1"
                     max="240"
                     value={playbackFps}
-                    onChange={(e) => setPlaybackFps(e.target.value)}
+                    onChange={(e) => { setPlaybackFps(e.target.value); setCam1Dirty(true); }}
                     className="w-full bg-white border border-[#808080] rounded-[2px] px-2.5 py-1 text-sm text-black font-mono outline-none"
                   />
                   <span className="text-[10px] text-[#555555]">
@@ -401,7 +491,7 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     type="number"
                     min="0"
                     value={startFrame}
-                    onChange={(e) => setStartFrame(e.target.value)}
+                    onChange={(e) => { setStartFrame(e.target.value); setCam1Dirty(true); }}
                     className="w-full bg-white border border-[#808080] rounded-[2px] px-2 py-1 text-xs text-black font-mono outline-none"
                   />
                 </div>
@@ -412,7 +502,7 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     type="number"
                     min="0"
                     value={endFrame}
-                    onChange={(e) => setEndFrame(e.target.value)}
+                    onChange={(e) => { setEndFrame(e.target.value); setCam1Dirty(true); }}
                     className="w-full bg-white border border-[#808080] rounded-[2px] px-2 py-1 text-xs text-black font-mono outline-none"
                   />
                 </div>
@@ -424,7 +514,7 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     min="1"
                     max="100"
                     value={stepSize}
-                    onChange={(e) => setStepSize(e.target.value)}
+                    onChange={(e) => { setStepSize(e.target.value); setCam1Dirty(true); }}
                     className="w-full bg-white border border-[#808080] rounded-[2px] px-2 py-1 text-xs text-black font-mono outline-none"
                   />
                 </div>
@@ -434,7 +524,7 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     type="number"
                     step="any"
                     value={startTime}
-                    onChange={(e) => setStartTime(e.target.value)}
+                    onChange={(e) => { setStartTime(e.target.value); setCam1Dirty(true); }}
                     className="w-full bg-white border border-[#808080] rounded-[2px] px-2 py-1 text-xs text-black font-mono outline-none"
                   />
                 </div>
@@ -505,7 +595,7 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     step="any"
                     min="0.1"
                     value={fpsCam2}
-                    onChange={(e) => setFpsCam2(e.target.value)}
+                    onChange={(e) => { setFpsCam2(e.target.value); setCam2Dirty(true); }}
                     className="w-full bg-[#fdfdfd] border-2 border-emerald-700 rounded-[2px] px-2.5 py-1 text-sm text-black font-mono font-bold outline-none"
                   />
                   <span className="text-[10px] text-[#555555]">
@@ -523,7 +613,7 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     min="1"
                     max="240"
                     value={playbackFpsCam2}
-                    onChange={(e) => setPlaybackFpsCam2(e.target.value)}
+                    onChange={(e) => { setPlaybackFpsCam2(e.target.value); setCam2Dirty(true); }}
                     className="w-full bg-white border border-[#808080] rounded-[2px] px-2.5 py-1 text-sm text-black font-mono outline-none"
                   />
                   <span className="text-[10px] text-[#555555]">
@@ -537,31 +627,34 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                 <div>
                   <label className="block text-black mb-1 font-semibold">Start Frame:</label>
                   <input
+                    id="clip-start-frame-cam2"
                     type="number"
                     min="0"
                     value={startFrameCam2}
-                    onChange={(e) => setStartFrameCam2(e.target.value)}
+                    onChange={(e) => { setStartFrameCam2(e.target.value); setCam2Dirty(true); }}
                     className="w-full bg-white border border-[#808080] rounded-[2px] px-2 py-1 text-xs text-black font-mono outline-none"
                   />
                 </div>
                 <div>
                   <label className="block text-black mb-1 font-semibold">End Frame:</label>
                   <input
+                    id="clip-end-frame-cam2"
                     type="number"
                     min="0"
                     value={endFrameCam2}
-                    onChange={(e) => setEndFrameCam2(e.target.value)}
+                    onChange={(e) => { setEndFrameCam2(e.target.value); setCam2Dirty(true); }}
                     className="w-full bg-white border border-[#808080] rounded-[2px] px-2 py-1 text-xs text-black font-mono outline-none"
                   />
                 </div>
                 <div>
                   <label className="block text-black mb-1 font-semibold">Step Size:</label>
                   <input
+                    id="clip-step-size-cam2"
                     type="number"
                     min="1"
                     max="100"
                     value={stepSizeCam2}
-                    onChange={(e) => setStepSizeCam2(e.target.value)}
+                    onChange={(e) => { setStepSizeCam2(e.target.value); setCam2Dirty(true); }}
                     className="w-full bg-white border border-[#808080] rounded-[2px] px-2 py-1 text-xs text-black font-mono outline-none"
                   />
                 </div>
@@ -571,7 +664,7 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     type="number"
                     step="any"
                     value={startTimeCam2}
-                    onChange={(e) => setStartTimeCam2(e.target.value)}
+                    onChange={(e) => { setStartTimeCam2(e.target.value); setCam2Dirty(true); }}
                     className="w-full bg-white border border-[#808080] rounded-[2px] px-2 py-1 text-xs text-black font-mono outline-none"
                   />
                 </div>
@@ -592,6 +685,67 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                 </div>
               </div>
 
+              {/* Master Event-Time Sync Mode Selector */}
+              <div className="bg-white border border-[#808080] p-2.5 rounded-[2px] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-black text-[11px]">
+                    Dual-Camera Master Event-Time (&tau;) Sync Mode:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAnchorCam1(startFrame);
+                      setAnchorCam2(startFrameCam2);
+                      setSyncDirty(true);
+                    }}
+                    className="px-2 py-0.5 bg-[#1e3a5f] hover:bg-[#152843] text-white rounded-[2px] text-[10px] font-bold cursor-pointer"
+                    title="Set Cam 1 & Cam 2 anchors to their independent Start Frames (tau = 0)"
+                  >
+                    Sync Start Frames &rarr; &tau;=0
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => { setSyncMode('exact-fps'); setSyncDirty(true); }}
+                    className={`p-2 rounded-[2px] border text-left transition-colors ${
+                      syncMode === 'exact-fps'
+                        ? 'bg-[#1e3a5f] text-white border-[#0f1d30]'
+                        : 'bg-[#f8f9fa] text-black border-[#808080] hover:bg-[#efefef]'
+                    }`}
+                  >
+                    <div className="font-bold text-[11px]">Exact FPS Lock (Default)</div>
+                    <div className={`text-[9.5px] mt-0.5 ${syncMode === 'exact-fps' ? 'text-blue-100' : 'text-[#555]'}`}>
+                      Anchored at Start Frames (&tau;=0); advances both cameras by true physical FPS.
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setSyncMode('span-lock'); setSyncDirty(true); }}
+                    className={`p-2 rounded-[2px] border text-left transition-colors ${
+                      syncMode === 'span-lock'
+                        ? 'bg-[#1e3a5f] text-white border-[#0f1d30]'
+                        : 'bg-[#f8f9fa] text-black border-[#808080] hover:bg-[#efefef]'
+                    }`}
+                  >
+                    <div className="font-bold text-[11px]">Event Span Lock (Start &rarr; End)</div>
+                    <div className={`text-[9.5px] mt-0.5 ${syncMode === 'span-lock' ? 'text-blue-100' : 'text-[#555]'}`}>
+                      Maps normalized event u&isin;[0,1] across each camera&apos;s [Start, End] frames simultaneously.
+                    </div>
+                  </button>
+                </div>
+                <label className="flex items-center gap-1.5 text-[10.5px] text-black cursor-pointer pt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={useLocalCadenceRecovery}
+                    onChange={(e) => { setUseLocalCadenceRecovery(e.target.checked); setSyncDirty(true); }}
+                  />
+                  <span>
+                    Enable Local Step-Ratio Dropped-Frame Cadence Recovery (for CFR-reencoded 4+1 clips without PTS)
+                  </span>
+                </label>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-white border border-[#808080] p-2.5 rounded-[2px]">
                 <div>
                   <label className="block text-black mb-1 font-bold">
@@ -602,11 +756,11 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     type="number"
                     min="0"
                     value={anchorCam1}
-                    onChange={(e) => setAnchorCam1(e.target.value)}
+                    onChange={(e) => { setAnchorCam1(e.target.value); setSyncDirty(true); }}
                     className="w-full bg-[#fdfdfd] border-2 border-[#1e3a5f] rounded-[2px] px-2 py-1 text-sm text-black font-mono font-bold outline-none"
                   />
                   <span className="text-[10px] text-[#555555]">
-                    Cam 1 frame at physical event t=0
+                    Cam 1 frame at physical event &tau;=0
                   </span>
                 </div>
 
@@ -619,7 +773,7 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     type="number"
                     min="0"
                     value={anchorCam2}
-                    onChange={(e) => setAnchorCam2(e.target.value)}
+                    onChange={(e) => { setAnchorCam2(e.target.value); setSyncDirty(true); }}
                     className="w-full bg-[#fdfdfd] border-2 border-emerald-700 rounded-[2px] px-2 py-1 text-sm text-black font-mono font-bold outline-none"
                   />
                   <span className="text-[10px] text-[#555555]">
@@ -637,7 +791,7 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     step="0.1"
                     min="0.1"
                     value={syncToleranceMs}
-                    onChange={(e) => setSyncToleranceMs(e.target.value)}
+                    onChange={(e) => { setSyncToleranceMs(e.target.value); setSyncDirty(true); }}
                     className="w-full bg-[#fdfdfd] border border-[#808080] rounded-[2px] px-2 py-1 text-sm text-black font-mono outline-none"
                   />
                   <span className="text-[10px] text-[#555555]">
@@ -646,21 +800,104 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                 </div>
               </div>
 
+              {/* Phase 4: 1-Click IRIG-B Automatic 3D Stereo Synchronization */}
+              <div className="bg-[#181B20] border border-[#334155] rounded-[2px] p-2.5 text-[#E2E8F0] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-mono text-[10.5px] font-bold uppercase tracking-wider text-white">
+                      IRIG-B Hardware Timestamp Alignment
+                    </div>
+                    <div className="font-mono text-[10px] text-[#94A3B8] tabular-nums">
+                      Cam 1: {irigCam1 ? irigCam1.triggerTimecode : 'No IRIG-B'} &bull; Cam 2:{' '}
+                      {irigCam2 ? irigCam2.triggerTimecode : 'No IRIG-B'}
+                    </div>
+                  </div>
+                  <button
+                    id="btn-modal-auto-sync-irig"
+                    type="button"
+                    disabled={!irigCam1 || !irigCam2}
+                    onClick={() => {
+                      const res = computeIrigStereoAutoSync(
+                        irigCam1,
+                        irigCam2,
+                        currentFps,
+                        currentFps2
+                      );
+                      if (!res.valid) {
+                        setIrigFeedback({
+                          kind: 'warn',
+                          text: res.reason || 'IRIG-B capture windows do not overlap.',
+                        });
+                        return;
+                      }
+                      setAnchorCam1(res.anchorFrameCam1.toString());
+                      setAnchorCam2(res.anchorFrameCam2.toString());
+                      setFps(res.fpsCam1.toString());
+                      setFpsCam2(res.fpsCam2.toString());
+                      setIrigSubFrameResidualSec(res.residualSec);
+                      setIrigOriginIso(res.irigOriginIso);
+                      setIrigOriginEpochSec(res.irigOriginEpochSec);
+                      setIrigSyncActive(true);
+                      setCam1Dirty(true);
+                      setCam2Dirty(true);
+                      setSyncDirty(true);
+                      setIrigFeedback({
+                        kind: 'ok',
+                        text: `Aligned on first overlapping IRIG-B instant: Cam 1 F#${res.anchorFrameCam1} <-> Cam 2 F#${res.anchorFrameCam2} | t=0: ${res.irigOriginIso} | dt = ${(res.residualSec * 1000).toFixed(4)} ms`,
+                      });
+                    }}
+                    className={`px-2.5 py-1 rounded-[2px] font-mono text-[10.5px] font-bold border transition-colors ${
+                      irigCam1 && irigCam2
+                        ? 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white border-[#1D4ED8] cursor-pointer'
+                        : 'bg-[#232730] text-[#64748B] border-[#334155] cursor-not-allowed'
+                    }`}
+                  >
+                    Auto-Sync via IRIG-B
+                  </button>
+                </div>
+
+                {irigOriginIso && (
+                  <div className="font-mono text-[10px] text-[#93C5FD] tabular-nums border-t border-[#334155] pt-1.5">
+                    Active IRIG-B t=0 Epoch: <strong className="text-white">{irigOriginIso}</strong>
+                    {irigSubFrameResidualSec !== undefined && (
+                      <span>
+                        {' '}
+                        | Sub-Frame Residual: {(irigSubFrameResidualSec * 1000).toFixed(4)} ms
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {irigFeedback && (
+                  <div
+                    className={`font-mono text-[10px] px-2 py-1 rounded-[2px] border ${
+                      irigFeedback.kind === 'ok'
+                        ? 'bg-[#0F291E] border-[#10B981]/50 text-[#A7F3D0]'
+                        : 'bg-[#292012] border-[#F59E0B]/50 text-[#FDE68A]'
+                    }`}
+                  >
+                    {irigFeedback.text}
+                  </div>
+                )}
+              </div>
+
               <div className="bg-[#f0f9ff] border border-[#bae6fd] p-2 rounded-[2px] text-[11px] text-blue-950 font-mono space-y-0.5">
                 {(() => {
+                  const previewCam1 = {
+                    startFrame: Math.max(0, parseInt(startFrame, 10) || 0),
+                    endFrame: Math.max(0, parseInt(endFrame, 10) || 0),
+                    totalFrames: Math.max(1, clip.totalFrames || 1),
+                    fps: currentFps,
+                  };
+                  const previewCam2 = {
+                    startFrame: Math.max(0, parseInt(startFrameCam2, 10) || 0),
+                    endFrame: Math.max(0, parseInt(endFrameCam2, 10) || 0),
+                    totalFrames: Math.max(1, (parseInt(endFrameCam2, 10) || 0) + 1),
+                    fps: currentFps2,
+                  };
                   const previewWin = computeStereoTimeWindow(
-                    {
-                      startFrame: Math.max(0, parseInt(startFrame, 10) || 0),
-                      endFrame: Math.max(0, parseInt(endFrame, 10) || 0),
-                      totalFrames: Math.max(1, clip.totalFrames || 1),
-                      fps: currentFps,
-                    },
-                    {
-                      startFrame: Math.max(0, parseInt(startFrameCam2, 10) || 0),
-                      endFrame: Math.max(0, parseInt(endFrameCam2, 10) || 0),
-                      totalFrames: Math.max(1, (parseInt(endFrameCam2, 10) || 0) + 1),
-                      fps: currentFps2,
-                    },
+                    previewCam1,
+                    previewCam2,
                     {
                       anchorFrameCam1: Math.max(0, parseInt(anchorCam1, 10) || 0),
                       anchorFrameCam2: Math.max(0, parseInt(anchorCam2, 10) || 0),
@@ -668,10 +905,11 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                       fpsCam2: currentFps2,
                     }
                   );
+                  const spanMismatch = detectStereoSpanMismatch(previewCam1, previewCam2, syncMode);
                   return (
                     <>
                       <div className="font-bold">Live Master Physical Clock Preview:</div>
-                      <div>Anchor Pair: Cam 1 F#{anchorCam1} &harr; Cam 2 F#{anchorCam2} (t = 0.0000 s)</div>
+                      <div>Anchor Pair: Cam 1 F#{anchorCam1} &harr; Cam 2 F#{anchorCam2} (&tau; = 0.0000 s) | Mode: {syncMode === 'span-lock' ? 'Event Span Lock' : 'Exact FPS Lock'}</div>
                       <div>Rates: f₁ = {currentFps} fps, f₂ = {currentFps2} fps (Ratio: {(currentFps2 / currentFps).toFixed(4)})</div>
                       <div>
                         Overlap Window:{' '}
@@ -679,6 +917,11 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                           ? `[${previewWin.overlapStartSec.toFixed(4)} s .. ${previewWin.overlapEndSec.toFixed(4)} s] (${previewWin.overlapDurationSec.toFixed(4)} s)`
                           : 'DISJOINT — Out-of-Clip badge active during union playback'}
                       </div>
+                      {spanMismatch.hasMismatch && (
+                        <div className="text-amber-800 font-semibold pt-0.5">
+                          Clip durations differ ({spanMismatch.durationCam1Sec.toFixed(3)}s vs {spanMismatch.durationCam2Sec.toFixed(3)}s). Switch to Event Span Lock if both end frames mark the same physical event.
+                        </div>
+                      )}
                     </>
                   );
                 })()}

@@ -14,7 +14,9 @@ import {
   ChevronUp,
   PanelBottom,
   Sliders,
+  Camera,
 } from 'lucide-react';
+import type { ReportSnapshotItem } from '../utils/reportNarrativeBuilder';
 
 interface ThreeDTrajectoryViewProps {
   tracks: Track[];
@@ -23,6 +25,8 @@ interface ThreeDTrajectoryViewProps {
   onSelectFrame?: (frame: number) => void;
   showVectors?: boolean;
   showTrails?: boolean;
+  onSnapToReport?: (snap: Omit<ReportSnapshotItem, 'id' | 'included' | 'layout'>) => void;
+  onRegister3DSnapshotGetter?: (getter: () => Promise<ReportSnapshotItem | null>) => void;
 }
 
 export type ViewPreset = 'orbit' | 'front' | 'top' | 'side' | 'isometric';
@@ -36,6 +40,8 @@ export const ThreeDTrajectoryView: React.FC<ThreeDTrajectoryViewProps> = ({
   onSelectFrame,
   showVectors = true,
   showTrails = true,
+  onSnapToReport,
+  onRegister3DSnapshotGetter,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -59,6 +65,42 @@ export const ThreeDTrajectoryView: React.FC<ThreeDTrajectoryViewProps> = ({
   const activeTrack = tracks.find((t) => t.id === activeTrackId) || tracks[0];
   const steps = activeTrack ? activeTrack.steps : [];
   const currentStep = steps.find((s) => s.frame === currentFrame);
+
+  const capture3DSnapshot = useCallback(async (): Promise<ReportSnapshotItem | null> => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    try {
+      const offscreen = document.createElement('canvas');
+      offscreen.width = canvas.width;
+      offscreen.height = canvas.height;
+      const ctx = offscreen.getContext('2d');
+      if (!ctx) return null;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, offscreen.width, offscreen.height);
+      ctx.drawImage(canvas, 0, 0);
+      const dataUrl = offscreen.toDataURL('image/png');
+      return {
+        id: `spatial-3d-${Date.now()}`,
+        dataUrl,
+        mimeType: 'image/png',
+        width: offscreen.width,
+        height: offscreen.height,
+        kind: 'spatial-3d',
+        title: `3D Spatial Orbit View (${activePreset}, Frame ${currentFrame})`,
+        caption: `3D spatial trajectory projection for ${activeTrack?.name || 'Active Track'} (pitch ${pitch.toFixed(0)} deg, yaw ${yaw.toFixed(0)} deg).`,
+        frameIndex: currentFrame,
+        timestampSec: currentStep?.time,
+        included: true,
+        layout: 'full-1up',
+      };
+    } catch {
+      return null;
+    }
+  }, [activePreset, activeTrack?.name, currentFrame, currentStep?.time, pitch, yaw]);
+
+  useEffect(() => {
+    onRegister3DSnapshotGetter?.(capture3DSnapshot);
+  }, [capture3DSnapshot, onRegister3DSnapshotGetter]);
 
   // Set Preset Angle
   const handleSetPreset = (preset: ViewPreset) => {
@@ -512,6 +554,25 @@ export const ThreeDTrajectoryView: React.FC<ThreeDTrajectoryViewProps> = ({
             <RotateCw className="w-3 h-3 text-[#2563EB]" />
             <span>Fit Trajectory</span>
           </button>
+
+          {onSnapToReport && (
+            <button
+              id="btn-3d-snap-report"
+              type="button"
+              onClick={async () => {
+                const snap = await capture3DSnapshot();
+                if (snap) {
+                  const { id: _id, included: _inc, layout: _lay, ...rest } = snap;
+                  onSnapToReport(rest);
+                }
+              }}
+              className="px-2 py-0.5 rounded-[2px] bg-white hover:bg-blue-50 border border-[#CBD5E1] hover:border-[#2563EB] text-[#1E293B] hover:text-[#1D4ED8] text-[10.5px] font-semibold flex items-center gap-1 cursor-pointer"
+              title="Queue current 3D spatial trajectory view for the Official PDF Report"
+            >
+              <Camera className="w-3 h-3 text-[#2563EB]" />
+              <span>+ Snap 3D</span>
+            </button>
+          )}
 
           <div className="h-4 w-px bg-[#CBD5E1] mx-0.5" />
 

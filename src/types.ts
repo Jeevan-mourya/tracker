@@ -46,10 +46,20 @@ export interface PointStep {
   cam1Time?: number;
   cam2Time?: number;
   cam2Frame?: number;
+  /** Unified event-time clock tau (seconds, anchored at tau = 0 at both cameras' startFrame) */
+  eventTimeSec?: number;
+  /** Original integer frame index from Cam 1 (exact or closest bracket) */
+  sourceCam1Frame?: number;
+  /** Original integer frame index from Cam 2 (exact or closest bracket) */
+  sourceCam2Frame?: number;
+  /** Independent normalized metric coordinates (meters) for Cam 1 and Cam 2 */
+  cam1Metric?: { x: number; y: number } | null;
+  cam2Metric?: { x: number; y: number } | null;
   isInterpolatedCam1?: boolean;
   isInterpolatedCam2?: boolean;
   isInterpolated?: boolean;
   rejected?: boolean; // If true, observation is rejected and treated as a gap in plots
+  valid?: boolean; // Explicit 6-DOF / tracking validity flag (false indicates occluded or invalid solve)
   temporalDeltaSeconds?: number;
   // Angular velocities & accelerations (deg/s, deg/s^2)
   omegaRoll?: number | null;
@@ -107,6 +117,11 @@ export interface PointStep {
       sigmaZ?: number;
     };
   };
+  // Unique collision-free identifier for multi-rate fused stereo knots & single-camera steps
+  stepKey?: string;
+  // True when only one stereo camera has an observation at this event time (preserves Cam 1 marks before Cam 2 overlap)
+  isMonocularOnly?: boolean;
+  monocularCamera?: 'cam1' | 'cam2';
 }
 
 export interface VirtualPoint3D {
@@ -131,6 +146,82 @@ export type AnalysisMode = '2D' | '3D' | '6DOF';
 
 export type TrackFootprint = 'circle' | 'crosshair' | 'diamond' | 'square';
 
+export interface CameraObservationStep {
+  frame: number;
+  px: number;
+  py: number;
+  ptsSec?: number;
+  eventTimeSec?: number;
+  metricX?: number;
+  metricY?: number;
+  confidence?: number;
+}
+
+export interface CameraMetricCalibration {
+  originPx: { x: number; y: number };
+  axisAngleRad: number;
+  stickP1: { x: number; y: number };
+  stickP2: { x: number; y: number };
+  stickLengthM: number;
+  pxPerMeter: number;
+  visible: boolean;
+  locked: boolean;
+  unit: 'm' | 'cm' | 'mm' | 'ft';
+}
+
+export type StereoSyncMode = 'exact-fps' | 'span-lock';
+export type SharedAxisFusionMode = 'precision-weighted' | 'equal-mean';
+
+export interface CadenceDiagnostic {
+  cameraId: 'cam1' | 'cam2';
+  sampleCount: number;
+  irregularCadenceDetected: boolean;
+  suspectedPeriod: number | null;
+  medianStepDelta: number;
+  jumpRatioMax: number;
+  droppedFrameCount: number;
+  timestampSource:
+    | 'irig-b'
+    | 'container-pts'
+    | 'rvfc-pts'
+    | 'local-cadence-recovery'
+    | 'nominal-fps'
+    | 'span-lock';
+  summary: string;
+}
+
+export interface MetricScaleParityDiagnostic {
+  cam1PxPerMeter: number;
+  cam2PxPerMeter: number;
+  scaleRatio: number;
+  sharedAxisLabel: 'Y' | 'X';
+  overlapSampleCount: number;
+  /** Absolute shared-axis RMS difference in mm between Cam 1 and Cam 2 */
+  sharedAxisRmsMm: number | null;
+  sharedAxisMaxDiffMm: number | null;
+  /** Displacement-relative shared-axis RMS in mm (comparing dq_1(tau) vs dq_2(tau) from tau=0) */
+  displacementRmsMm: number | null;
+  displacementMaxDiffMm: number | null;
+  /** Mean signed offset (q_1 - q_2) along shared axis in meters */
+  meanOriginOffsetM: number | null;
+  /** True when displacement RMS is nominal (<= 5 mm) while absolute RMS is elevated solely due to origin offset */
+  originOffsetOnly: boolean;
+  fusionMode: SharedAxisFusionMode;
+  cam1Weight: number;
+  cam2Weight: number;
+  status: 'nominal' | 'caution' | 'mismatch' | 'insufficient-data';
+}
+
+export interface LayoutSplitRatios {
+  workspaceLayout?: string;
+  dualLayout?: 'side-by-side' | 'stacked' | 'cam1-only' | 'cam2-only';
+  leftPaneRatio?: number;
+  plotTableRatio?: number;
+  leftPaneWidthPct?: number;
+  topRightHeightPct?: number;
+  leftTopHeightPct?: number;
+}
+
 export interface Track {
   id: string;
   name: string;
@@ -138,6 +229,10 @@ export interface Track {
   mass: number; // in kg
   footprint: TrackFootprint;
   steps: PointStep[];
+  /** Strictly separated raw 2D observation stream for Camera 1 (keyed by native f1) */
+  stepsCam1?: CameraObservationStep[];
+  /** Strictly separated raw 2D observation stream for Camera 2 (keyed by native f2) */
+  stepsCam2?: CameraObservationStep[];
   visible: boolean;
   showVectors: boolean;
   showTrails: boolean;
@@ -191,6 +286,11 @@ export interface ClipSettings {
   timeUnit?: 'auto' | 's' | 'ms' | 'us' | 'ns'; // Unit for display
   shutterSpeed?: string; // e.g. "1/100,000 s" or "5 µs"
   userTrimmed?: boolean; // Set when restored from project or explicitly trimmed by user so loadedmetadata preserves bounds
+  initialized?: boolean; // Set once container/video metadata has hydrated this camera's clip bounds
+  /** Optional true per-frame container/hardware timestamps in seconds (PTS / IRIG-B) */
+  frameTimestampsSec?: number[];
+  /** Source of per-frame timestamps when extracted */
+  ptsSource?: 'irig-b' | 'container-pts' | 'nominal-fps';
 }
 
 export type SixDofChannel = 'x' | 'y' | 'z' | 'roll' | 'pitch' | 'yaw';
@@ -271,6 +371,7 @@ export type SixDofSignMatrixConfig = Record<SixDofChannel, ChannelSignRule>;
 export type MetrologyGrade = 'A' | 'B' | 'C';
 
 export interface FrameErrorMetrics {
+  stepKey?: string;
   frame: number;
   value: number | null;
   xValue?: number | null;
@@ -385,6 +486,18 @@ export interface StereoSyncConfig {
   clipOutCam1?: number;
   clipInCam2?: number;
   clipOutCam2?: number;
+  /** Exact signed sub-frame IRIG-B residual (t_cam2(m) - t_cam1(n)) in seconds for cubic-spline triangulation */
+  subFrameResidualSec?: number;
+  /** Formatted IRIG-B t=0 epoch timestamp (DDD:HH:MM:SS.mmmmmm, WinAnsi-safe ASCII) */
+  irigOriginIso?: string;
+  /** Numeric IRIG-B t=0 epoch in seconds since start of year / Unix epoch */
+  irigOriginEpochSec?: number;
+  /** True when anchors were computed via automatic IRIG-B timestamp synchronization */
+  irigSyncActive?: boolean;
+  /** Stereo synchronization mapping mode ('exact-fps' default anchored at start frames, or 'span-lock' u in [0,1]) */
+  syncMode?: StereoSyncMode;
+  /** Optional user-controlled local step-ratio dropped-frame recovery for CFR clips lacking true PTS */
+  useLocalCadenceRecovery?: boolean;
 }
 
 export interface StereoSyncStatus {
@@ -425,16 +538,22 @@ export interface VideoTelemetryMetadata {
   height: number;
   sensorFps: number;
   totalFrames: number;
+  bitDepth?: number;
+  irigOriginIso?: string;
+  diskBacked?: boolean;
 }
 
 export interface SavedProjectData {
-  version: string; // '2.1.0'
+  format?: 'TRACKER_6DOF_PROJECT';
+  schemaVersion?: 1 | 2;
+  version: string; // '2.2.0'
   analysisMode: WorkspaceAnalysisMode;
   timestamp: string;
   experimentTitle: string;
   currentExpId?: string;
   activeTrackId?: string;
   currentFrame?: number;
+  currentFrameCam2?: number;
   isSynthetic?: boolean;
   syntheticType?: string;
   videoMetadata?: VideoTelemetryMetadata;
@@ -478,20 +597,30 @@ export interface SavedProjectData {
     huberDeltaPx?: number;
     [key: string]: any;
   };
+  monocular6DoFConfig?: SavedProjectData['sixDofState'];
+  virtualPoints?: VirtualPoint3D[];
+  layoutSplitRatios?: LayoutSplitRatios;
+  cam1Clip?: ClipSettings;
+  cam2Clip?: ClipSettings;
+  cam1Metric?: CameraMetricCalibration;
+  cam2Metric?: CameraMetricCalibration;
+  stereoCalibration?: TriangulationConfig;
   camera1: {
     videoName?: string;
     videoUrl?: string;
     clip: ClipSettings;
     calibration: Calibration;
     origin: { x: number; y: number };
+    metric?: CameraMetricCalibration;
     videoMetadata?: VideoTelemetryMetadata;
   };
   camera2?: {
     videoName?: string;
     videoUrl?: string;
-    clip: ClipSettings;
+    clip?: ClipSettings;
     calibration: Calibration;
     origin: { x: number; y: number };
+    metric?: CameraMetricCalibration;
     videoMetadata?: VideoTelemetryMetadata;
   };
   synchronization?: StereoSyncConfig;
@@ -555,7 +684,7 @@ export interface RobustTriangulationResult {
   statusMessage?: string;
 }
 
-export type TemporalInterpMethod = 'linear' | 'cubic-spline' | 'nearest';
+export type TemporalInterpMethod = 'pchip' | 'linear' | 'cubic-spline' | 'nearest';
 
 export type CalibrationMode = 'idealized_demo' | 'empirical_measured';
 
@@ -660,9 +789,15 @@ export interface TriangulationConfig {
   temporalInterpolation?: TemporalInterpMethod; // Method for sub-frame spatial interpolation
   allowAsymmetricFrameRates?: boolean;
   clipCam2?: ClipSettings; // Independent Camera 2 clip trim, frame count, and playback rate
-  syncConfig?: StereoSyncConfig; // Explicit (n, m) anchor synchronization model
+  syncConfig?: StereoSyncConfig; // Explicit (n, m) anchor & syncMode synchronization model
   calibrationCam1?: Calibration; // Independent Camera 1 calibration stick
   calibrationCam2?: Calibration; // Independent Camera 2 calibration stick
+  cam1Metric?: CameraMetricCalibration; // Independent Camera 1 metric calibration (origin, angle, stick, px/m)
+  cam2Metric?: CameraMetricCalibration; // Independent Camera 2 metric calibration (origin, angle, stick, px/m)
+  sharedAxisFusionMode?: SharedAxisFusionMode; // 'precision-weighted' (default) vs 'equal-mean'
+  metricParity?: MetricScaleParityDiagnostic;
+  cadenceCam1?: CadenceDiagnostic;
+  cadenceCam2?: CadenceDiagnostic;
 }
 
 export interface CameraFeedConfig {

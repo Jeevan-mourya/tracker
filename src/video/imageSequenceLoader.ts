@@ -248,12 +248,20 @@ export class ImageSequenceLoader implements UnifiedFrameSource {
   public readonly sourceKind: 'image-sequence' | 'single-image';
   public metadata: UnifiedFrameMetadata | null = null;
 
+  private static readonly MAX_CACHE_BYTES = 128 * 1024 * 1024;
   private descriptors: LazyFrameDescriptor[];
   private displayName: string;
   private initialFps: number;
   private bitmapCache = new Map<number, ImageBitmap>();
   private imageDataCache = new Map<number, ImageData>();
+  private bitmapBytes = new Map<number, number>();
+  private imageDataBytes = new Map<number, number>();
+  private totalCachedBytes = 0;
+  private inFlightBitmaps = new Map<number, Promise<ImageBitmap | null>>();
+  private inFlightImageData = new Map<number, Promise<ImageData | null>>();
+  private disposed = false;
   private readonly maxCacheFrames: number;
+  private readonly maxCacheBytes = ImageSequenceLoader.MAX_CACHE_BYTES;
 
   private constructor(
     descriptors: LazyFrameDescriptor[],
@@ -370,6 +378,14 @@ export class ImageSequenceLoader implements UnifiedFrameSource {
     return this.metadata?.durationSec ?? 0;
   }
 
+  public get cacheBytesUsed(): number {
+    return this.totalCachedBytes;
+  }
+
+  public get cachedBitmapCount(): number {
+    return this.bitmapCache.size;
+  }
+
   public getFrameNames(): string[] {
     return this.descriptors.map((d) => d.name);
   }
@@ -470,7 +486,7 @@ export class ImageSequenceLoader implements UnifiedFrameSource {
   }
 
   public async getFrameBitmap(frameIndex: number): Promise<ImageBitmap | null> {
-    if (this.descriptors.length === 0) return null;
+    if (this.disposed || this.descriptors.length === 0) return null;
     const idx = Math.max(0, Math.min(this.descriptors.length - 1, Math.floor(frameIndex)));
 
     const cached = this.bitmapCache.get(idx);
@@ -484,20 +500,40 @@ export class ImageSequenceLoader implements UnifiedFrameSource {
       return null;
     }
 
-    const blob = await this.resolveBlob(idx);
-    if (!blob) return null;
+    const pending = this.inFlightBitmaps.get(idx);
+    if (pending) return pending;
 
-    try {
-      const bmp = await createImageBitmap(blob);
-      this.cacheBitmap(idx, bmp);
-      return bmp;
-    } catch {
-      return null;
-    }
+    const decodePromise = (async (): Promise<ImageBitmap | null> => {
+      const blob = await this.resolveBlob(idx);
+      if (!blob || this.disposed) return null;
+
+      try {
+        const bmp = await createImageBitmap(blob);
+        if (this.disposed) {
+          try {
+            bmp.close();
+          } catch {
+            // ignore
+          }
+          return null;
+        }
+        this.cacheBitmap(idx, bmp);
+        return bmp;
+      } catch {
+        return null;
+      }
+    })().finally(() => {
+      if (this.inFlightBitmaps.get(idx) === decodePromise) {
+        this.inFlightBitmaps.delete(idx);
+      }
+    });
+
+    this.inFlightBitmaps.set(idx, decodePromise);
+    return decodePromise;
   }
 
   public async getFrameImageData(frameIndex: number): Promise<ImageData | null> {
-    if (this.descriptors.length === 0) return null;
+    if (this.disposed || this.descriptors.length === 0) return null;
     const idx = Math.max(0, Math.min(this.descriptors.length - 1, Math.floor(frameIndex)));
 
     const cached = this.imageDataCache.get(idx);
@@ -507,56 +543,132 @@ export class ImageSequenceLoader implements UnifiedFrameSource {
       return cached;
     }
 
-    const bmp = await this.getFrameBitmap(idx);
-    if (bmp) {
-      const imgData = extractImageDataFromBitmap(bmp);
-      if (imgData) {
-        this.cacheImageData(idx, imgData);
-        return imgData;
+    const pending = this.inFlightImageData.get(idx);
+    if (pending) return pending;
+
+    const decodePromise = (async (): Promise<ImageData | null> => {
+      const bmp = await this.getFrameBitmap(idx);
+      if (bmp && !this.disposed) {
+        const imgData = extractImageDataFromBitmap(bmp);
+        if (imgData) {
+          this.cacheImageData(idx, imgData);
+          return imgData;
+        }
+      }
+
+      // Fallback for headless / Node environments (e.g. uncompressed BMP test fixtures)
+      const blob = await this.resolveBlob(idx);
+      if (blob && !this.disposed) {
+        const buf = await blob.arrayBuffer();
+        const bmpData = tryDecodeBmpToImageData(buf);
+        if (bmpData) {
+          this.cacheImageData(idx, bmpData);
+          return bmpData;
+        }
+      }
+
+      return null;
+    })().finally(() => {
+      if (this.inFlightImageData.get(idx) === decodePromise) {
+        this.inFlightImageData.delete(idx);
+      }
+    });
+
+    this.inFlightImageData.set(idx, decodePromise);
+    return decodePromise;
+  }
+
+  private evictOldestImageData(): boolean {
+    const oldestKey = this.imageDataCache.keys().next().value;
+    if (oldestKey === undefined) return false;
+    this.imageDataCache.delete(oldestKey);
+    const bytes = this.imageDataBytes.get(oldestKey) ?? 0;
+    this.imageDataBytes.delete(oldestKey);
+    this.totalCachedBytes = Math.max(0, this.totalCachedBytes - bytes);
+    return true;
+  }
+
+  private evictOldestBitmap(): boolean {
+    const oldestKey = this.bitmapCache.keys().next().value;
+    if (oldestKey === undefined) return false;
+    const evicted = this.bitmapCache.get(oldestKey);
+    this.bitmapCache.delete(oldestKey);
+    const bytes = this.bitmapBytes.get(oldestKey) ?? 0;
+    this.bitmapBytes.delete(oldestKey);
+    this.totalCachedBytes = Math.max(0, this.totalCachedBytes - bytes);
+    if (evicted && typeof evicted.close === 'function') {
+      try {
+        evicted.close();
+      } catch {
+        // ignore
       }
     }
+    return true;
+  }
 
-    // Fallback for headless / Node environments (e.g. uncompressed BMP test fixtures)
-    const blob = await this.resolveBlob(idx);
-    if (blob) {
-      const buf = await blob.arrayBuffer();
-      const bmpData = tryDecodeBmpToImageData(buf);
-      if (bmpData) {
-        this.cacheImageData(idx, bmpData);
-        return bmpData;
-      }
+  private enforceCacheBudget(protectedBitmapKey?: number, protectedImageDataKey?: number): void {
+    while (this.bitmapCache.size > this.maxCacheFrames) {
+      if (!this.evictOldestBitmap()) break;
     }
-
-    return null;
+    while (this.imageDataCache.size > this.maxCacheFrames) {
+      if (!this.evictOldestImageData()) break;
+    }
+    while (this.totalCachedBytes > this.maxCacheBytes) {
+      if (this.bitmapCache.size + this.imageDataCache.size <= 1) break;
+      const oldestImgKey = this.imageDataCache.keys().next().value;
+      if (
+        oldestImgKey !== undefined &&
+        (this.imageDataCache.size > 1 || oldestImgKey !== protectedImageDataKey)
+      ) {
+        this.evictOldestImageData();
+        continue;
+      }
+      const oldestBmpKey = this.bitmapCache.keys().next().value;
+      if (
+        oldestBmpKey !== undefined &&
+        (this.bitmapCache.size > 1 || oldestBmpKey !== protectedBitmapKey)
+      ) {
+        this.evictOldestBitmap();
+        continue;
+      }
+      break;
+    }
   }
 
   private cacheBitmap(frameIdx: number, bmp: ImageBitmap): void {
-    this.bitmapCache.set(frameIdx, bmp);
-    while (this.bitmapCache.size > this.maxCacheFrames) {
-      const oldestKey = this.bitmapCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      const evicted = this.bitmapCache.get(oldestKey);
-      this.bitmapCache.delete(oldestKey);
-      if (evicted && typeof evicted.close === 'function') {
-        try {
-          evicted.close();
-        } catch {
-          // ignore
-        }
+    const prev = this.bitmapCache.get(frameIdx);
+    if (prev && prev !== bmp && typeof prev.close === 'function') {
+      try {
+        prev.close();
+      } catch {
+        // ignore
       }
     }
+    if (this.bitmapBytes.has(frameIdx)) {
+      this.totalCachedBytes = Math.max(0, this.totalCachedBytes - (this.bitmapBytes.get(frameIdx) ?? 0));
+    }
+    const bytes = Math.max(4096, (bmp.width || this.metadata?.width || 640) * (bmp.height || this.metadata?.height || 480) * 4);
+    this.bitmapCache.delete(frameIdx);
+    this.bitmapCache.set(frameIdx, bmp);
+    this.bitmapBytes.set(frameIdx, bytes);
+    this.totalCachedBytes += bytes;
+    this.enforceCacheBudget(frameIdx, undefined);
   }
 
   private cacheImageData(frameIdx: number, imgData: ImageData): void {
-    this.imageDataCache.set(frameIdx, imgData);
-    while (this.imageDataCache.size > this.maxCacheFrames) {
-      const oldestKey = this.imageDataCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.imageDataCache.delete(oldestKey);
+    if (this.imageDataBytes.has(frameIdx)) {
+      this.totalCachedBytes = Math.max(0, this.totalCachedBytes - (this.imageDataBytes.get(frameIdx) ?? 0));
     }
+    const bytes = Math.max(4096, imgData.data?.byteLength || (imgData.width || 640) * (imgData.height || 480) * 4);
+    this.imageDataCache.delete(frameIdx);
+    this.imageDataCache.set(frameIdx, imgData);
+    this.imageDataBytes.set(frameIdx, bytes);
+    this.totalCachedBytes += bytes;
+    this.enforceCacheBudget(undefined, frameIdx);
   }
 
   public dispose(): void {
+    this.disposed = true;
     for (const bmp of this.bitmapCache.values()) {
       if (typeof bmp.close === 'function') {
         try {
@@ -568,6 +680,11 @@ export class ImageSequenceLoader implements UnifiedFrameSource {
     }
     this.bitmapCache.clear();
     this.imageDataCache.clear();
+    this.bitmapBytes.clear();
+    this.imageDataBytes.clear();
+    this.inFlightBitmaps.clear();
+    this.inFlightImageData.clear();
+    this.totalCachedBytes = 0;
   }
 }
 

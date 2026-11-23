@@ -3,11 +3,13 @@ import {
   TriangulationConfig,
   TriangulationMethod,
   TemporalInterpMethod,
+  SharedAxisFusionMode,
   CalibrationMode,
   LensDistortionParams,
   CalibrationControlPoint3D,
   EmpiricalCalibrationResult,
 } from '../types';
+import { buildCameraMetricFromLegacy } from '../utils/stereoTemporalFusion';
 import {
   X,
   Camera,
@@ -55,13 +57,22 @@ export const TriangulationModal: React.FC<TriangulationModalProps> = ({
   const [origin2Y, setOrigin2Y] = useState<number>(triangulation.originCam2.y);
   const [baseline, setBaseline] = useState<number>(triangulation.baselineMeters);
   const [angle, setAngle] = useState<number>(triangulation.convergenceAngleDeg);
+  const [axisAngleCam1Deg, setAxisAngleCam1Deg] = useState<number>(
+    Number((((triangulation.cam1Metric?.axisAngleRad || 0) * 180) / Math.PI).toFixed(2))
+  );
+  const [axisAngleCam2Deg, setAxisAngleCam2Deg] = useState<number>(
+    Number((((triangulation.cam2Metric?.axisAngleRad || 0) * 180) / Math.PI).toFixed(2))
+  );
+  const [sharedAxisFusionMode, setSharedAxisFusionMode] = useState<SharedAxisFusionMode>(
+    triangulation.sharedAxisFusionMode || 'precision-weighted'
+  );
 
   // Mismatched / Asynchronous Frame Rates & Temporal Synchronization
   const [fpsCam1, setFpsCam1] = useState<number>(triangulation.fpsCam1 || defaultFpsCam1);
   const [fpsCam2, setFpsCam2] = useState<number>(triangulation.fpsCam2 || triangulation.fpsCam1 || defaultFpsCam1);
   const [timeOffsetMs, setTimeOffsetMs] = useState<number>((triangulation.timeOffsetCam2Sec || 0) * 1000);
   const [temporalInterp, setTemporalInterp] = useState<TemporalInterpMethod>(
-    triangulation.temporalInterpolation || 'cubic-spline'
+    triangulation.temporalInterpolation || 'pchip'
   );
 
   // Empirical Calibration State
@@ -219,21 +230,46 @@ export const TriangulationModal: React.FC<TriangulationModalProps> = ({
     const origin1 = { x: origin1X, y: origin1Y };
     const origin2 = { x: origin2X, y: origin2Y };
 
-    const { dltCam1, dltCam2 } = buildDefaultDLT(
-      method,
-      scale1,
-      scale2,
-      origin1,
-      origin2,
-      baseline,
-      angle
-    );
+    const requiresEmpiricalDLT =
+      calMode === 'empirical_measured' || method === 'convergent-stereo';
+
+    const orthoDlt = !requiresEmpiricalDLT
+      ? buildDefaultDLT(
+          method,
+          scale1,
+          scale2,
+          origin1,
+          origin2,
+          baseline,
+          angle
+        )
+      : null;
+
+    const resolvedDlt1 = requiresEmpiricalDLT
+      ? empiricalCam1Result?.dlt || triangulation.empiricalCam1?.dlt
+      : orthoDlt?.dltCam1;
+    const resolvedDlt2 = requiresEmpiricalDLT
+      ? empiricalCam2Result?.dlt || triangulation.empiricalCam2?.dlt
+      : orthoDlt?.dltCam2;
 
     const distortionConfig: LensDistortionParams = {
       enabled: enableDistortion,
       k1,
       k2,
     };
+
+    const baseCam1Metric = buildCameraMetricFromLegacy(
+      triangulation.calibrationCam1,
+      origin1,
+      scale1,
+      (axisAngleCam1Deg * Math.PI) / 180
+    );
+    const baseCam2Metric = buildCameraMetricFromLegacy(
+      triangulation.calibrationCam2,
+      origin2,
+      scale2,
+      (axisAngleCam2Deg * Math.PI) / 180
+    );
 
     const updated: TriangulationConfig = {
       ...triangulation,
@@ -245,17 +281,30 @@ export const TriangulationModal: React.FC<TriangulationModalProps> = ({
       originCam2: origin2,
       baselineMeters: baseline,
       convergenceAngleDeg: angle,
-      dltCam1: (calMode === 'empirical_measured' && empiricalCam1Result?.dlt) ? empiricalCam1Result.dlt : dltCam1,
-      dltCam2: (calMode === 'empirical_measured' && empiricalCam2Result?.dlt) ? empiricalCam2Result.dlt : dltCam2,
-      calibrated: true,
+      cam1Metric: {
+        ...baseCam1Metric,
+        originPx: origin1,
+        pxPerMeter: scale1,
+        axisAngleRad: (axisAngleCam1Deg * Math.PI) / 180,
+      },
+      cam2Metric: {
+        ...baseCam2Metric,
+        originPx: origin2,
+        pxPerMeter: scale2,
+        axisAngleRad: (axisAngleCam2Deg * Math.PI) / 180,
+      },
+      sharedAxisFusionMode,
+      dltCam1: resolvedDlt1,
+      dltCam2: resolvedDlt2,
+      calibrated: requiresEmpiricalDLT ? Boolean(resolvedDlt1 && resolvedDlt2) : true,
       meanResidualMeters: isMismatched ? 0.003 : 0.002,
       fpsCam1,
       fpsCam2,
       timeOffsetCam2Sec: timeOffsetMs / 1000,
       temporalInterpolation: temporalInterp,
       allowAsymmetricFrameRates: true,
-      empiricalCam1: calMode === 'empirical_measured' ? empiricalCam1Result || undefined : undefined,
-      empiricalCam2: calMode === 'empirical_measured' ? empiricalCam2Result || undefined : undefined,
+      empiricalCam1: requiresEmpiricalDLT ? empiricalCam1Result || triangulation.empiricalCam1 : undefined,
+      empiricalCam2: requiresEmpiricalDLT ? empiricalCam2Result || triangulation.empiricalCam2 : undefined,
       distortionCam1: distortionConfig,
       distortionCam2: distortionConfig,
     };
@@ -631,6 +680,26 @@ export const TriangulationModal: React.FC<TriangulationModalProps> = ({
                     className="w-full bg-white border border-[#808080] rounded-[2px] px-2 py-0.5 text-xs font-mono text-black outline-none"
                   />
                 </div>
+                <div>
+                  <label className="text-[10px] text-black block font-semibold">Cam 1 Axis Tilt Angle (°)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={axisAngleCam1Deg}
+                    onChange={(e) => setAxisAngleCam1Deg(parseFloat(e.target.value) || 0)}
+                    className="w-full bg-white border border-[#808080] rounded-[2px] px-2 py-0.5 text-xs font-mono text-black outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] text-black block font-semibold">Cam 2 Axis Tilt Angle (°)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={axisAngleCam2Deg}
+                    onChange={(e) => setAxisAngleCam2Deg(parseFloat(e.target.value) || 0)}
+                    className="w-full bg-white border border-[#808080] rounded-[2px] px-2 py-0.5 text-xs font-mono text-black outline-none"
+                  />
+                </div>
                 {method === 'convergent-stereo' && (
                   <>
                     <div>
@@ -654,6 +723,48 @@ export const TriangulationModal: React.FC<TriangulationModalProps> = ({
                       />
                     </div>
                   </>
+                )}
+              </div>
+
+              {/* Independent Close/Far Shared-Axis Fusion Policy & Metric Scale Parity */}
+              <div className="bg-white p-3 border border-[#808080] rounded-[2px] space-y-2">
+                <div className="font-bold text-black text-[11px]">
+                  Close/Far Shared-Axis Metric Fusion Policy (Meters Space)
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSharedAxisFusionMode('precision-weighted')}
+                    className={`p-2 rounded-[2px] border text-left text-[10.5px] ${
+                      sharedAxisFusionMode === 'precision-weighted'
+                        ? 'bg-[#1e3a5f] text-white border-[#0f1d30] font-bold'
+                        : 'bg-[#f8f9fa] text-black border-[#808080]'
+                    }`}
+                  >
+                    <div>Precision-Weighted (Default)</div>
+                    <div className={`text-[9.5px] font-normal ${sharedAxisFusionMode === 'precision-weighted' ? 'text-blue-100' : 'text-[#555]'}`}>
+                      Weights shared axis by sᵢ² / (s₁² + s₂²) — favors higher-px/m closer camera.
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSharedAxisFusionMode('equal-mean')}
+                    className={`p-2 rounded-[2px] border text-left text-[10.5px] ${
+                      sharedAxisFusionMode === 'equal-mean'
+                        ? 'bg-[#1e3a5f] text-white border-[#0f1d30] font-bold'
+                        : 'bg-[#f8f9fa] text-black border-[#808080]'
+                    }`}
+                  >
+                    <div>Equal Mean (50 / 50)</div>
+                    <div className={`text-[9.5px] font-normal ${sharedAxisFusionMode === 'equal-mean' ? 'text-blue-100' : 'text-[#555]'}`}>
+                      Simple unweighted arithmetic mean of normalized metric shared axis.
+                    </div>
+                  </button>
+                </div>
+                {triangulation.metricParity && triangulation.metricParity.overlapSampleCount > 0 && (
+                  <div className="font-mono text-[10px] bg-[#f0f9ff] border border-[#bae6fd] p-2 rounded-[2px] text-[#0f172a]">
+                    Parity ({triangulation.metricParity.sharedAxisLabel}): Cam 1 {triangulation.metricParity.cam1PxPerMeter.toFixed(1)} px/m | Cam 2 {triangulation.metricParity.cam2PxPerMeter.toFixed(1)} px/m | Abs RMS: {(triangulation.metricParity.sharedAxisRmsMm ?? 0).toFixed(2)} mm | Disp RMS: {(triangulation.metricParity.displacementRmsMm ?? 0).toFixed(2)} mm (n={triangulation.metricParity.overlapSampleCount})
+                  </div>
                 )}
               </div>
             </div>
@@ -749,6 +860,39 @@ export const TriangulationModal: React.FC<TriangulationModalProps> = ({
                     />
                   </div>
                 </div>
+
+                {/* Temporal Interpolation Kernel Selector */}
+                <div className="mt-3 pt-2.5 border-t border-[#d0d0d0]">
+                  <label className="text-[10px] font-bold text-black block mb-1">
+                    Asynchronous Temporal Interpolation Kernel:
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                    {(
+                      [
+                        { id: 'pchip', label: 'Monotone PCHIP (Default)', desc: 'Zero-overshoot non-uniform' },
+                        { id: 'cubic-spline', label: 'Cubic Hermite', desc: 'Smooth C1 spline' },
+                        { id: 'linear', label: 'Linear', desc: 'Piecewise straight' },
+                        { id: 'nearest', label: 'Nearest', desc: 'Closest frame sample' },
+                      ] as const
+                    ).map((k) => (
+                      <button
+                        key={k.id}
+                        type="button"
+                        onClick={() => setTemporalInterp(k.id)}
+                        className={`p-1.5 rounded-[2px] border text-left transition-colors ${
+                          temporalInterp === k.id
+                            ? 'bg-[#1e3a5f] text-white border-[#0f1d30] font-bold'
+                            : 'bg-[#f8f9fa] text-black border-[#808080] hover:bg-[#efefef]'
+                        }`}
+                      >
+                        <div className="text-[10px] leading-tight">{k.label}</div>
+                        <div className={`text-[9px] font-normal ${temporalInterp === k.id ? 'text-blue-100' : 'text-[#555]'}`}>
+                          {k.desc}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             </div>
           )}
@@ -771,7 +915,10 @@ export const TriangulationModal: React.FC<TriangulationModalProps> = ({
               setFpsCam1(10000);
               setFpsCam2(5000);
               setTimeOffsetMs(0);
-              setTemporalInterp('cubic-spline');
+              setTemporalInterp('pchip');
+              setAxisAngleCam1Deg(0);
+              setAxisAngleCam2Deg(0);
+              setSharedAxisFusionMode('precision-weighted');
             }}
             className="flex items-center gap-1 text-black hover:underline text-xs font-medium"
           >

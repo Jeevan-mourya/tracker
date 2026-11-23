@@ -1,6 +1,6 @@
 /**
  * Defense-Grade Monocular & Stereo 6-DOF Store Separation Photogrammetry Engine
- * (TEMA / TrackEye / Xcitex ProAnalyst Architecture)
+ * (Range Instrumentation Photogrammetry Architecture)
  *
  * Implements:
  * 1. Static 3D Rigid-Body Survey Import (Leica Laser Tracker ACS Data) partitioned into:
@@ -129,6 +129,7 @@ export interface Monocular6DoFConfig {
   virtualPoints?: VirtualPoint3D[]; // Critical points rigidly attached to Missile frame
   huberDeltaPx: number; // Huber loss threshold in pixels (default 2.5 px)
   maxLmIterations: number; // Max Levenberg-Marquardt iterations per frame (default 50)
+  minS0Px?: number; // Optional explicit floor for a-posteriori s0 (px); residual-driven when dof > 0
   useStaticAircraftIfUntracked: boolean; // Fallback to initial frame A pose if <3 A markers tracked
   useStaticLauncherIfUntracked: boolean; // Fallback to initial frame L pose if <3 L markers tracked
 }
@@ -302,89 +303,172 @@ export function matrixToRodrigues(R: Mat3): Vec3 {
 }
 
 /**
- * Projects any 3x3 matrix M onto the nearest proper orthogonal matrix R in SO(3)
- * using polar decomposition / Jacobi SVD so that R^T R = I and det(R) = +1.
+ * Exact 3x3 One-Sided Jacobi Singular Value Decomposition:
+ *   A = U * diag(S) * V^T
+ * with S[0] >= S[1] >= S[2] >= 0 and U^T U = V^T V = I_3.
+ * Operates directly on columns of A (zero column pre-normalization and without forming A^T A),
+ * preserving full floating-point precision on slender, highly anisotropic geometries.
  */
-export function projectToSO3(M: Mat3): Mat3 {
-  // Iterative polar decomposition M_{k+1} = 0.5 * (M_k + M_k^{-T})
-  let Q: Mat3 = [
-    [M[0][0], M[0][1], M[0][2]],
-    [M[1][0], M[1][1], M[1][2]],
-    [M[2][0], M[2][1], M[2][2]],
+export function svd3x3(A: Mat3): { U: Mat3; S: Vec3; V: Mat3 } {
+  const B: Mat3 = [
+    [A[0][0], A[0][1], A[0][2]],
+    [A[1][0], A[1][1], A[1][2]],
+    [A[2][0], A[2][1], A[2][2]],
+  ];
+  const V: Mat3 = identityMat3();
+
+  const pairs: Array<[number, number]> = [
+    [0, 1],
+    [0, 2],
+    [1, 2],
   ];
 
-  // Normalize columns first for numerical stability
-  for (let col = 0; col < 3; col++) {
-    const n = Math.hypot(Q[0][col], Q[1][col], Q[2][col]);
-    if (n > 1e-12) {
-      Q[0][col] /= n;
-      Q[1][col] /= n;
-      Q[2][col] /= n;
-    }
-  }
+  // One-sided Jacobi sweeps orthogonalizing columns of B = A * V
+  for (let sweep = 0; sweep < 30; sweep++) {
+    let converged = true;
+    for (const [p, q] of pairs) {
+      let alpha = 0;
+      let beta = 0;
+      let gamma = 0;
+      for (let r = 0; r < 3; r++) {
+        const bp = B[r][p];
+        const bq = B[r][q];
+        alpha += bp * bp;
+        beta += bq * bq;
+        gamma += bp * bq;
+      }
 
-  for (let iter = 0; iter < 15; iter++) {
-    const det = mat3Det(Q);
-    if (Math.abs(det) < 1e-12) break;
-    const invT: Mat3 = [
-      [
-        (Q[1][1] * Q[2][2] - Q[1][2] * Q[2][1]) / det,
-        (Q[1][2] * Q[2][0] - Q[1][0] * Q[2][2]) / det,
-        (Q[1][0] * Q[2][1] - Q[1][1] * Q[2][0]) / det,
-      ],
-      [
-        (Q[0][2] * Q[2][1] - Q[0][1] * Q[2][2]) / det,
-        (Q[0][0] * Q[2][2] - Q[0][2] * Q[2][0]) / det,
-        (Q[0][1] * Q[2][0] - Q[0][0] * Q[2][1]) / det,
-      ],
-      [
-        (Q[0][1] * Q[1][2] - Q[0][2] * Q[1][1]) / det,
-        (Q[0][2] * Q[1][0] - Q[0][0] * Q[1][2]) / det,
-        (Q[0][0] * Q[1][1] - Q[0][1] * Q[1][0]) / det,
-      ],
-    ];
+      const scale = Math.sqrt(alpha * beta);
+      if (scale <= 1e-30 || Math.abs(gamma) <= 1e-15 * scale) {
+        continue;
+      }
+      converged = false;
 
-    let diff = 0;
-    const next: Mat3 = [
-      [0, 0, 0],
-      [0, 0, 0],
-      [0, 0, 0],
-    ];
-    for (let r = 0; r < 3; r++) {
-      for (let c = 0; c < 3; c++) {
-        next[r][c] = 0.5 * (Q[r][c] + invT[r][c]);
-        diff += Math.abs(next[r][c] - Q[r][c]);
+      const zeta = (beta - alpha) / (2 * gamma);
+      const t =
+        zeta === 0
+          ? 1
+          : Math.sign(zeta) / (Math.abs(zeta) + Math.sqrt(1 + zeta * zeta));
+      const c = 1 / Math.sqrt(1 + t * t);
+      const s = c * t;
+
+      for (let r = 0; r < 3; r++) {
+        const bp = B[r][p];
+        const bq = B[r][q];
+        B[r][p] = c * bp - s * bq;
+        B[r][q] = s * bp + c * bq;
+
+        const vp = V[r][p];
+        const vq = V[r][q];
+        V[r][p] = c * vp - s * vq;
+        V[r][q] = s * vp + c * vq;
       }
     }
-    Q = next;
-    if (diff < 1e-12) break;
+    if (converged) break;
   }
 
-  // Enforce right-handedness det(Q) = +1
-  if (mat3Det(Q) < 0) {
-    Q[0][2] = -Q[0][2];
-    Q[1][2] = -Q[1][2];
-    Q[2][2] = -Q[2][2];
-  }
+  // Extract column norms as singular values and sort descending: S[0] >= S[1] >= S[2] >= 0
+  const norms = [0, 1, 2].map((col) => Math.hypot(B[0][col], B[1][col], B[2][col]));
+  const order = [0, 1, 2].sort((a, b) => norms[b] - norms[a]);
 
-  // Final Gram-Schmidt polish to guarantee machine-precision orthogonality
-  const c0: Vec3 = [Q[0][0], Q[1][0], Q[2][0]];
-  const n0 = vec3Norm(c0) || 1;
-  const u0: Vec3 = [c0[0] / n0, c0[1] / n0, c0[2] / n0];
-
-  const c1: Vec3 = [Q[0][1], Q[1][1], Q[2][1]];
-  const dot01 = vec3Dot(c1, u0);
-  const v1: Vec3 = [c1[0] - dot01 * u0[0], c1[1] - dot01 * u0[1], c1[2] - dot01 * u0[2]];
-  const n1 = vec3Norm(v1) || 1;
-  const u1: Vec3 = [v1[0] / n1, v1[1] / n1, v1[2] / n1];
-
-  const u2 = vec3Cross(u0, u1);
-
-  return [
-    [u0[0], u1[0], u2[0]],
-    [u0[1], u1[1], u2[1]],
-    [u0[2], u1[2], u2[2]],
+  const S: Vec3 = [norms[order[0]], norms[order[1]], norms[order[2]]];
+  const Vsorted: Mat3 = [
+    [V[0][order[0]], V[0][order[1]], V[0][order[2]]],
+    [V[1][order[0]], V[1][order[1]], V[1][order[2]]],
+    [V[2][order[0]], V[2][order[1]], V[2][order[2]]],
   ];
+  const Bsorted: Mat3 = [
+    [B[0][order[0]], B[0][order[1]], B[0][order[2]]],
+    [B[1][order[0]], B[1][order[1]], B[1][order[2]]],
+    [B[2][order[0]], B[2][order[1]], B[2][order[2]]],
+  ];
+
+  // Build orthonormal U columns cleanly even for rank-2 (coplanar) or rank-1 inputs
+  const tol = Math.max(1e-12, 1e-12 * S[0]);
+  const colsU: [Vec3, Vec3, Vec3] = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ];
+
+  if (S[0] > tol) {
+    colsU[0] = [
+      Bsorted[0][0] / S[0],
+      Bsorted[1][0] / S[0],
+      Bsorted[2][0] / S[0],
+    ];
+    if (S[1] > tol) {
+      // Gram-Schmidt orthogonalize u1 against u0 to eliminate tiny rounding drift
+      const rawU1: Vec3 = [
+        Bsorted[0][1] / S[1],
+        Bsorted[1][1] / S[1],
+        Bsorted[2][1] / S[1],
+      ];
+      const dot01 = vec3Dot(rawU1, colsU[0]);
+      const orth1 = vec3Sub(rawU1, vec3Scale(colsU[0], dot01));
+      const n1 = vec3Norm(orth1);
+      if (n1 > 1e-12) {
+        colsU[1] = vec3Scale(orth1, 1 / n1);
+      } else {
+        const ref: Vec3 = Math.abs(colsU[0][0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+        const cr = vec3Cross(colsU[0], ref);
+        colsU[1] = vec3Scale(cr, 1 / Math.max(1e-12, vec3Norm(cr)));
+      }
+      if (S[2] > tol) {
+        const rawU2: Vec3 = [
+          Bsorted[0][2] / S[2],
+          Bsorted[1][2] / S[2],
+          Bsorted[2][2] / S[2],
+        ];
+        const cross01 = vec3Cross(colsU[0], colsU[1]);
+        const nCross = vec3Norm(cross01) || 1;
+        const unitCross = vec3Scale(cross01, 1 / nCross);
+        // Preserve sign of rawU2 along the orthogonal complement so U * diag(S) * V^T == A exactly
+        colsU[2] = vec3Dot(rawU2, unitCross) >= 0 ? unitCross : vec3Scale(unitCross, -1);
+      } else {
+        const cross01 = vec3Cross(colsU[0], colsU[1]);
+        colsU[2] = vec3Scale(cross01, 1 / Math.max(1e-12, vec3Norm(cross01)));
+      }
+    } else {
+      const ref: Vec3 = Math.abs(colsU[0][0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+      const cr1 = vec3Cross(colsU[0], ref);
+      colsU[1] = vec3Scale(cr1, 1 / Math.max(1e-12, vec3Norm(cr1)));
+      const cr2 = vec3Cross(colsU[0], colsU[1]);
+      colsU[2] = vec3Scale(cr2, 1 / Math.max(1e-12, vec3Norm(cr2)));
+    }
+  }
+
+  const U: Mat3 = [
+    [colsU[0][0], colsU[1][0], colsU[2][0]],
+    [colsU[0][1], colsU[1][1], colsU[2][1]],
+    [colsU[0][2], colsU[1][2], colsU[2][2]],
+  ];
+
+  return { U, S, V: Vsorted };
+}
+
+/**
+ * Projects any 3x3 matrix M onto the nearest proper orthogonal matrix R in SO(3)
+ * minimizing ||M - R||_F using exact 3x3 Jacobi SVD M = U * Sigma * V^T.
+ * When det(U * V^T) < 0, negates ONLY the singular vector paired with sigma_min (S[2]),
+ * guaranteeing det(R) = +1 with zero bias and zero 180-degree flips on slender anisotropic bodies.
+ */
+export function projectToSO3(M: Mat3): Mat3 {
+  const { U, V } = svd3x3(M);
+  const Vt = mat3Transpose(V);
+  let R = mat3Mul(U, Vt);
+
+  if (mat3Det(R) < 0) {
+    // Flip ONLY the singular vector associated with the smallest singular value sigma_min (column 2)
+    const Ufixed: Mat3 = [
+      [U[0][0], U[0][1], -U[0][2]],
+      [U[1][0], U[1][1], -U[1][2]],
+      [U[2][0], U[2][1], -U[2][2]],
+    ];
+    R = mat3Mul(Ufixed, Vt);
+  }
+
+  return R;
 }
 
 /**
@@ -473,7 +557,10 @@ function sandwichMat6(A: Mat6, B: Mat6): Mat6 {
 
 /**
  * Evaluates 1-sigma translational (m) and angular (deg) uncertainties at body point P^body
- * from a 6x6 se(3) pose covariance matrix Sigma_xi.
+ * from a 6x6 left-perturbed se(3) pose covariance matrix Sigma_xi.
+ * Rotational covariance Sigma_omega is propagated through the exact ZYX Aerospace Euler Jacobian
+ *   Sigma_euler = J_euler * Sigma_omega * J_euler^T
+ * with a gimbal-lock guard near |pitch| -> 90 deg.
  */
 export function extractPointAndEulerUncertainty(
   cov6x6: Mat6 | undefined,
@@ -502,10 +589,43 @@ export function extractPointAndEulerUncertainty(
     varPos[i] = Math.max(0, sum);
   }
 
+  // Exact spatial-so(3) to ZYX Aerospace Euler Jacobian: d[phi, theta, psi]^T / d[wx, wy, wz]^T
+  // For left perturbation R' = exp([dw]_x) R where R = R_z(psi) R_y(theta) R_x(phi):
+  //   J_euler = [ cos(psi)/cos(theta),  sin(psi)/cos(theta), 0 ]
+  //             [ -sin(psi),            cos(psi),            0 ]
+  //             [ cos(psi)*tan(theta),  sin(psi)*tan(theta), 1 ]
+  const euler = extractAerospaceEulerZYX(R_rel);
+  const cosPsi = Math.cos(euler.yawRad);
+  const sinPsi = Math.sin(euler.yawRad);
+  const sinTheta = Math.sin(euler.pitchRad);
+  const rawCosTheta = Math.cos(euler.pitchRad);
+  // Gimbal-lock guard: cap sec(theta) cleanly near pitch = ±90 deg
+  const cosThetaSafe =
+    Math.abs(rawCosTheta) >= 1e-3 ? rawCosTheta : (rawCosTheta >= 0 ? 1e-3 : -1e-3);
+  const invCosTheta = 1 / cosThetaSafe;
+  const tanTheta = sinTheta * invCosTheta;
+
+  const J_euler: Mat3 = [
+    [cosPsi * invCosTheta, sinPsi * invCosTheta, 0],
+    [-sinPsi, cosPsi, 0],
+    [cosPsi * tanTheta, sinPsi * tanTheta, 1],
+  ];
+
+  const varEuler = [0, 0, 0];
+  for (let i = 0; i < 3; i++) {
+    let sum = 0;
+    for (let a = 0; a < 3; a++) {
+      for (let b = 0; b < 3; b++) {
+        sum += J_euler[i][a] * cov6x6[a][b] * J_euler[i][b];
+      }
+    }
+    varEuler[i] = Math.max(0, sum);
+  }
+
   const rad2deg = 180 / Math.PI;
-  const sRoll = Math.sqrt(Math.max(0, cov6x6[0][0])) * rad2deg;
-  const sPitch = Math.sqrt(Math.max(0, cov6x6[1][1])) * rad2deg;
-  const sYaw = Math.sqrt(Math.max(0, cov6x6[2][2])) * rad2deg;
+  const sRoll = Math.sqrt(varEuler[0]) * rad2deg;
+  const sPitch = Math.sqrt(varEuler[1]) * rad2deg;
+  const sYaw = Math.sqrt(varEuler[2]) * rad2deg;
   return {
     sigmaX: Math.sqrt(varPos[0]),
     sigmaY: Math.sqrt(varPos[1]),
@@ -821,43 +941,34 @@ export function solveKabschRigidBody3D(
     }
   }
 
-  // Add tiny regularization along principal axes in case markers are coplanar
-  const traceH = Math.abs(H[0][0]) + Math.abs(H[1][1]) + Math.abs(H[2][2]) + 1e-6;
-  const detH = Math.abs(mat3Det(H));
-
-  // If coplanar (rank 2, det(H) near 0), construct the 3rd normal axis explicitly from cross products
-  if (detH < 1e-5 * traceH * traceH * traceH) {
-    H[0][0] += 1e-9 * traceH;
-    H[1][1] += 1e-9 * traceH;
-    H[2][2] += 1e-9 * traceH;
-
-    const p0 = vec3Sub(sourcePoints[1], sourcePoints[0]);
-    let normalSrc: Vec3 = [0, 0, 0];
-    let normalDst: Vec3 = [0, 0, 0];
-    for (let i = 2; i < n; i++) {
-      const pi = vec3Sub(sourcePoints[i], sourcePoints[0]);
-      const crS = vec3Cross(p0, pi);
-      if (vec3Norm(crS) > vec3Norm(normalSrc)) {
-        normalSrc = crS;
-        const q0 = vec3Sub(targetPoints[1], targetPoints[0]);
-        const qi = vec3Sub(targetPoints[i], targetPoints[0]);
-        normalDst = vec3Cross(q0, qi);
-      }
-    }
-    const nSrcLen = vec3Norm(normalSrc);
-    const nDstLen = vec3Norm(normalDst);
-    if (nSrcLen > 1e-7 && nDstLen > 1e-7) {
-      const uS = vec3Scale(normalSrc, 1 / nSrcLen);
-      const uD = vec3Scale(normalDst, 1 / nDstLen);
-      for (let r = 0; r < 3; r++) {
-        for (let c = 0; c < 3; c++) {
-          H[r][c] += 0.1 * traceH * uD[r] * uS[c];
-        }
-      }
-    }
+  // Exact Kabsch / Umeyama 3x3 Jacobi SVD: H = U * Sigma * V^T (zero column pre-normalization)
+  // Optimal proper rotation R = U * diag(1, 1, sign(det(U * V^T))) * V^T
+  const { U, S, V } = svd3x3(H);
+  if (S[0] <= 1e-12) {
+    return {
+      R: identityMat3(),
+      t: [0, 0, 0],
+      rmsePx: Infinity,
+      maxErrorPx: Infinity,
+      inlierCount: n,
+      iterations: 0,
+      valid: false,
+      statusMessage: 'Degenerate 3D point configuration (zero spatial spread).',
+    };
   }
 
-  const R = projectToSO3(H);
+  const Vt = mat3Transpose(V);
+  let R = mat3Mul(U, Vt);
+  if (mat3Det(R) < 0) {
+    // Negate ONLY the singular vector paired with sigma_min (S[2])
+    const Ufixed: Mat3 = [
+      [U[0][0], U[0][1], -U[0][2]],
+      [U[1][0], U[1][1], -U[1][2]],
+      [U[2][0], U[2][1], -U[2][2]],
+    ];
+    R = mat3Mul(Ufixed, Vt);
+  }
+
   const t = vec3Sub(cDst, mat3VecMul(R, cSrc));
 
   let sumSq = 0;
@@ -981,10 +1092,10 @@ export function computeInitialPnPPose(
     const kabsch = solveKabschRigidBody3D(points3D, pseudoCamPts);
     if (kabsch.valid) {
       bestPose = kabsch;
-      // Ensure centroid is in front of camera (Z > 0)
+      // Ensure marker centroid is in front of camera (Z_cam > 0.1) without constraining ACS origin t[2]
       const cCam = vec3Add(mat3VecMul(bestPose.R, c3D), bestPose.t);
       if (cCam[2] < 0.1) {
-        bestPose.t[2] = z0;
+        bestPose.t[2] += z0 - cCam[2];
       }
       for (let i = 0; i < n; i++) {
         const pCam = vec3Add(mat3VecMul(bestPose.R, points3D[i]), bestPose.t);
@@ -996,6 +1107,35 @@ export function computeInitialPnPPose(
   return bestPose;
 }
 
+/**
+ * Verifies per-marker positive depth (cheirality) in camera coordinates:
+ *   (R * P_i + t)_z > minDepthM
+ * Unlike checking t[2] > 0.05, this correctly accepts valid Leica ACS surveys whose
+ * datum origin lies behind or beside a wingtip/fuselage camera while all physical
+ * markers lie strictly in front of the lens.
+ */
+export function verifyMarkerCheirality(
+  points3D: Vec3[],
+  R: Mat3,
+  t: Vec3,
+  minDepthM = 0.05
+): { positiveCount: number; total: number; allPositive: boolean; majorityPositive: boolean } {
+  let positiveCount = 0;
+  for (let i = 0; i < points3D.length; i++) {
+    const pCam = vec3Add(mat3VecMul(R, points3D[i]), t);
+    if (Number.isFinite(pCam[2]) && pCam[2] > minDepthM) {
+      positiveCount++;
+    }
+  }
+  const total = points3D.length;
+  return {
+    positiveCount,
+    total,
+    allPositive: total > 0 && positiveCount === total,
+    majorityPositive: total > 0 && positiveCount > total / 2,
+  };
+}
+
 // ============================================================================
 // 4. ITERATIVE LEVENBERG-MARQUARDT PnP SOLVER WITH HUBER ROBUST WEIGHTING
 // ============================================================================
@@ -1004,6 +1144,7 @@ export interface SolvePnPOptions {
   initialPose?: SE3Pose | null;
   huberDeltaPx?: number;
   maxIterations?: number;
+  minS0Px?: number;
 }
 
 /**
@@ -1044,6 +1185,7 @@ export function solveIterativePnPLM(
     let inliers = 0;
     const residuals: { du: number; dv: number; errPx: number; weight: number }[] = [];
 
+    let positiveDepthCount = 0;
     for (let i = 0; i < n; i++) {
       const proj = projectPoint3DToPixel(points3D[i], R, t, K);
       const du = proj.u - points2DPx[i].u;
@@ -1051,6 +1193,13 @@ export function solveIterativePnPLM(
       const errPx = Math.hypot(du, dv);
       sumSqPx += errPx * errPx;
       if (errPx > maxErrPx) maxErrPx = errPx;
+
+      if (proj.zCam > 0.05) {
+        positiveDepthCount++;
+      } else {
+        // Penalize behind-camera marker projection without constraining ACS origin t[2]
+        weightedCost += (0.05 - proj.zCam + 1.0) * 1e4;
+      }
 
       // Huber weight w(e) = 1 if e <= δ else δ / e
       const weight = errPx <= huberDelta ? 1.0 : huberDelta / Math.max(1e-9, errPx);
@@ -1070,6 +1219,7 @@ export function solveIterativePnPLM(
       rmsePx: Math.sqrt(sumSqPx / n),
       maxErrPx,
       inliers,
+      positiveDepthCount,
       residuals,
     };
   };
@@ -1156,7 +1306,11 @@ export function solveIterativePnPLM(
     const t_cand: Vec3 = [t[0] + dt[0], t[1] + dt[1], t[2] + dt[2]];
 
     const candEval = evaluatePoseCost(R_cand, t_cand);
-    if (candEval.weightedCost < currentEval.weightedCost && t_cand[2] > 0.05) {
+    const candCheirality = verifyMarkerCheirality(points3D, R_cand, t_cand, 0.05);
+    if (
+      candEval.weightedCost < currentEval.weightedCost &&
+      (candCheirality.allPositive || candCheirality.majorityPositive)
+    ) {
       R = R_cand;
       t = t_cand;
       currentEval = candEval;
@@ -1204,11 +1358,27 @@ export function solveIterativePnPLM(
     }
   }
 
-  const dof = Math.max(1, 2 * n - 6);
-  // Floor s0^2 to sub-pixel centroiding precision (0.15 px)^2 when synthetic noise is zero
-  const s0Sq = Math.max(0.15 * 0.15, rTWr / dof);
+  const rawDof = 2 * n - 6;
+  const dof = Math.max(1, rawDof);
+  const empiricalS0Sq = rTWr / dof;
+  let s0Sq: number;
+  if (options.minS0Px !== undefined && Number.isFinite(options.minS0Px)) {
+    const floor = Math.max(0, options.minS0Px);
+    s0Sq = Math.max(floor * floor, empiricalS0Sq);
+  } else if (rawDof > 0 && empiricalS0Sq >= 0.02 * 0.02) {
+    // Residual-driven a-posteriori unit-weight variance when dof > 0
+    s0Sq = empiricalS0Sq;
+  } else {
+    // Sub-pixel quantization floor only when synthetic residuals vanish or dof == 0
+    s0Sq = Math.max(0.05 * 0.05, empiricalS0Sq);
+  }
   const invJtWJ = invertMat6(finalJtWJ, 1e-6);
   const covariance6x6: Mat6 = invJtWJ.map((row) => row.map((val) => val * s0Sq));
+
+  const finalCheirality = verifyMarkerCheirality(points3D, R, t, 0.05);
+  const cheiralityOk =
+    finalCheirality.allPositive ||
+    (n >= 4 && finalCheirality.majorityPositive && finalCheirality.positiveCount >= 3);
 
   return {
     R,
@@ -1217,7 +1387,10 @@ export function solveIterativePnPLM(
     maxErrorPx: currentEval.maxErrPx,
     inlierCount: currentEval.inliers,
     iterations: iter,
-    valid: Number.isFinite(currentEval.rmsePx) && t[2] > 0.05,
+    valid: Number.isFinite(currentEval.rmsePx) && cheiralityOk,
+    statusMessage: cheiralityOk
+      ? undefined
+      : `Cheirality violation: only ${finalCheirality.positiveCount}/${n} markers in front of camera (Z_cam > 0.05 m).`,
     covariance6x6,
     s0Px: Math.sqrt(s0Sq),
   };
@@ -1367,41 +1540,111 @@ export function evaluateRigidBodyState(
 }
 
 /**
+ * Derives the physical pylon/launcher rail 3D line segment [start, end] directly from
+ * surveyed Group 'L' markers via 3x3 Jacobi SVD principal-axis projection.
+ */
+function deriveSurveyedLauncherRailSegment(
+  launcherMarkers: SurveyMarker3D[] | undefined,
+  launcherRefBody: Vec3
+): { start: Vec3; end: Vec3 } {
+  const validL = (launcherMarkers || []).filter(
+    (m) => Number.isFinite(m.x) && Number.isFinite(m.y) && Number.isFinite(m.z)
+  );
+  if (validL.length < 2) {
+    return { start: [...launcherRefBody] as Vec3, end: [...launcherRefBody] as Vec3 };
+  }
+
+  let centroid: Vec3 = [0, 0, 0];
+  for (const m of validL) {
+    centroid = vec3Add(centroid, [m.x, m.y, m.z]);
+  }
+  centroid = vec3Scale(centroid, 1 / validL.length);
+
+  // Covariance of L markers -> principal axis via exact 3x3 Jacobi SVD
+  const C: Mat3 = [
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+  ];
+  for (const m of validL) {
+    const d: Vec3 = [m.x - centroid[0], m.y - centroid[1], m.z - centroid[2]];
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        C[r][c] += d[r] * d[c];
+      }
+    }
+  }
+  const { U } = svd3x3(C);
+  const axis: Vec3 = [U[0][0], U[1][0], U[2][0]];
+  const axisLen = vec3Norm(axis);
+  if (axisLen < 1e-12) {
+    return { start: centroid, end: centroid };
+  }
+  const unitAxis = vec3Scale(axis, 1 / axisLen);
+
+  let sMin = Infinity;
+  let sMax = -Infinity;
+  for (const m of validL) {
+    const d: Vec3 = [m.x - centroid[0], m.y - centroid[1], m.z - centroid[2]];
+    const proj = vec3Dot(d, unitAxis);
+    if (proj < sMin) sMin = proj;
+    if (proj > sMax) sMax = proj;
+  }
+
+  return {
+    start: vec3Add(centroid, vec3Scale(unitAxis, sMin)),
+    end: vec3Add(centroid, vec3Scale(unitAxis, sMax)),
+  };
+}
+
+function pointToSegmentDistance3D(pt: Vec3, segStart: Vec3, segEnd: Vec3): number {
+  const ab = vec3Sub(segEnd, segStart);
+  const abLenSq = vec3Dot(ab, ab);
+  if (abLenSq < 1e-12) {
+    return vec3Norm(vec3Sub(pt, segStart));
+  }
+  const t = Math.max(0, Math.min(1, vec3Dot(vec3Sub(pt, segStart), ab) / abLenSq));
+  const closest = vec3Add(segStart, vec3Scale(ab, t));
+  return vec3Norm(vec3Sub(pt, closest));
+}
+
+/**
  * Evaluates all Virtual Critical Points at frame t in both Launcher (M wrt L) and Aircraft (M wrt A)
- * reference frames, including 3D store-to-pylon clearance distance and 1-sigma uncertainty.
+ * reference frames, deriving 3D store-to-pylon clearance directly from the surveyed Group 'L' markers.
+ * Returns null when poseLFromM is absent/invalid (never silently substitutes untransformed ptBody).
  */
 export function evaluateVirtualPointsAtFrame(
   virtualPoints: VirtualPoint3D[],
   poseLFromM: SE3Pose | null,
   poseAFromM: SE3Pose | null,
   launcherRefBody: Vec3,
-  aircraftRefBody: Vec3
-): NonNullable<PointStep['virtualPoints']> {
+  aircraftRefBody: Vec3,
+  launcherMarkers?: SurveyMarker3D[]
+): NonNullable<PointStep['virtualPoints']> | null {
+  if (!poseLFromM || !poseLFromM.valid) {
+    return null;
+  }
+
+  const railSeg = deriveSurveyedLauncherRailSegment(launcherMarkers, launcherRefBody);
   const out: NonNullable<PointStep['virtualPoints']> = {};
 
   for (const vp of virtualPoints) {
     const ptBody: Vec3 = [vp.x, vp.y, vp.z];
-    const pInLFrame = poseLFromM
-      ? vec3Add(mat3VecMul(poseLFromM.R, ptBody), poseLFromM.t)
-      : ptBody;
+    const pInLFrame = vec3Add(mat3VecMul(poseLFromM.R, ptBody), poseLFromM.t);
     const pLauncher = vec3Sub(pInLFrame, launcherRefBody);
-    const pAircraft = poseAFromM
-      ? vec3Sub(vec3Add(mat3VecMul(poseAFromM.R, ptBody), poseAFromM.t), aircraftRefBody)
-      : pLauncher;
 
-    // Nearest point along the physical Launcher Pylon Rail longitudinal span [x_rail - 0.85m, x_rail + 0.85m]
-    const clampedRailX = Math.max(
-      launcherRefBody[0] - 0.85,
-      Math.min(launcherRefBody[0] + 0.85, pInLFrame[0])
-    );
-    const nearestRailPt: Vec3 = [clampedRailX, launcherRefBody[1], launcherRefBody[2]];
-    const clearanceM = Math.max(1e-4, vec3Norm(vec3Sub(pInLFrame, nearestRailPt)));
+    const hasValidA = Boolean(poseAFromM && poseAFromM.valid);
+    const pAircraft = hasValidA
+      ? vec3Sub(vec3Add(mat3VecMul(poseAFromM!.R, ptBody), poseAFromM!.t), aircraftRefBody)
+      : null;
+
+    const clearanceM = Math.max(1e-4, pointToSegmentDistance3D(pInLFrame, railSeg.start, railSeg.end));
 
     const unc = extractPointAndEulerUncertainty(
-      poseLFromM?.covariance6x6,
-      poseLFromM ? poseLFromM.R : identityMat3(),
+      poseLFromM.covariance6x6,
+      poseLFromM.R,
       ptBody,
-      poseLFromM?.s0Px
+      poseLFromM.s0Px
     );
 
     out[vp.id] = {
@@ -1410,9 +1653,9 @@ export function evaluateVirtualPointsAtFrame(
       y: pLauncher[1],
       z: pLauncher[2],
       clearanceM,
-      xAircraft: pAircraft[0],
-      yAircraft: pAircraft[1],
-      zAircraft: pAircraft[2],
+      xAircraft: pAircraft ? pAircraft[0] : pLauncher[0],
+      yAircraft: pAircraft ? pAircraft[1] : pLauncher[1],
+      zAircraft: pAircraft ? pAircraft[2] : pLauncher[2],
       sigmaX: unc?.sigmaX,
       sigmaY: unc?.sigmaY,
       sigmaZ: unc?.sigmaZ,
@@ -1420,6 +1663,108 @@ export function evaluateVirtualPointsAtFrame(
   }
 
   return out;
+}
+
+/**
+ * Unwraps ZYX Aerospace Euler angles (Roll φ, Pitch θ, Yaw ψ in degrees) across ±180°,
+ * differentiates unwrapped Euler rates wrt `eventTimeSec ?? time`, and converts them
+ * to body-frame angular velocities [p, q, r] = [omegaRoll, omegaPitch, omegaYaw] (deg/s)
+ * and angular accelerations [alphaRoll, alphaPitch, alphaYaw] (deg/s^2) via the exact
+ * Aerospace ZYX kinematic matrix:
+ *   p = phi_dot - psi_dot * sin(theta)
+ *   q = theta_dot * cos(phi) + psi_dot * sin(phi) * cos(theta)
+ *   r = -theta_dot * sin(phi) + psi_dot * cos(phi) * cos(theta)
+ */
+export function computeUnwrappedBodyAngularRatesZYX(steps: PointStep[]): void {
+  const n = steps.length;
+  if (n === 0) return;
+
+  const unwrapSeries = (vals: number[]): number[] => {
+    const out = new Array<number>(vals.length);
+    out[0] = vals[0];
+    for (let i = 1; i < vals.length; i++) {
+      const delta = ((((vals[i] - vals[i - 1]) + 540) % 360) + 360) % 360 - 180;
+      out[i] = out[i - 1] + delta;
+    }
+    return out;
+  };
+
+  const times = steps.map((s) =>
+    s.eventTimeSec !== undefined && Number.isFinite(s.eventTimeSec) ? s.eventTimeSec : s.time
+  );
+  const uRoll = unwrapSeries(steps.map((s) => s.roll ?? 0));
+  const uPitch = unwrapSeries(steps.map((s) => s.pitch ?? 0));
+  const uYaw = unwrapSeries(steps.map((s) => s.yaw ?? 0));
+
+  const deg2rad = Math.PI / 180;
+
+  for (let i = 0; i < n; i++) {
+    const cur = steps[i];
+    if (n === 1) {
+      cur.vx = 0;
+      cur.vy = 0;
+      cur.vz = 0;
+      cur.v = 0;
+      cur.omegaRoll = 0;
+      cur.omegaPitch = 0;
+      cur.omegaYaw = 0;
+      continue;
+    }
+    const iPrev = i > 0 ? i - 1 : i;
+    const iNext = i < n - 1 ? i + 1 : i;
+    const dt = Math.max(1e-6, times[iNext] - times[iPrev]);
+
+    const prev = steps[iPrev];
+    const next = steps[iNext];
+    cur.vx = (next.x - prev.x) / dt;
+    cur.vy = (next.y - prev.y) / dt;
+    cur.vz = ((next.z ?? 0) - (prev.z ?? 0)) / dt;
+    cur.v = Math.hypot(cur.vx, cur.vy, cur.vz);
+
+    const phiDot = (uRoll[iNext] - uRoll[iPrev]) / dt;
+    const thetaDot = (uPitch[iNext] - uPitch[iPrev]) / dt;
+    const psiDot = (uYaw[iNext] - uYaw[iPrev]) / dt;
+
+    const phi = (cur.roll ?? 0) * deg2rad;
+    const theta = (cur.pitch ?? 0) * deg2rad;
+    const sp = Math.sin(phi);
+    const cp = Math.cos(phi);
+    const st = Math.sin(theta);
+    const ct = Math.cos(theta);
+
+    // Exact ZYX body angular velocity [p, q, r] in deg/s
+    cur.omegaRoll = phiDot - psiDot * st;
+    cur.omegaPitch = thetaDot * cp + psiDot * sp * ct;
+    cur.omegaYaw = -thetaDot * sp + psiDot * cp * ct;
+  }
+
+  for (let i = 0; i < n; i++) {
+    const cur = steps[i];
+    if (n === 1) {
+      cur.ax = 0;
+      cur.ay = 0;
+      cur.az = 0;
+      cur.a = 0;
+      cur.alphaRoll = 0;
+      cur.alphaPitch = 0;
+      cur.alphaYaw = 0;
+      continue;
+    }
+    const iPrev = i > 0 ? i - 1 : i;
+    const iNext = i < n - 1 ? i + 1 : i;
+    const dt = Math.max(1e-6, times[iNext] - times[iPrev]);
+
+    const prev = steps[iPrev];
+    const next = steps[iNext];
+    cur.ax = ((next.vx ?? 0) - (prev.vx ?? 0)) / dt;
+    cur.ay = ((next.vy ?? 0) - (prev.vy ?? 0)) / dt;
+    cur.az = ((next.vz ?? 0) - (prev.vz ?? 0)) / dt;
+    cur.a = Math.hypot(cur.ax, cur.ay, cur.az);
+
+    cur.alphaRoll = ((next.omegaRoll ?? 0) - (prev.omegaRoll ?? 0)) / dt;
+    cur.alphaPitch = ((next.omegaPitch ?? 0) - (prev.omegaPitch ?? 0)) / dt;
+    cur.alphaYaw = ((next.omegaYaw ?? 0) - (prev.omegaYaw ?? 0)) / dt;
+  }
 }
 
 /**
@@ -1504,11 +1849,29 @@ export function solveMonocular6DoFSequence(
     return solveIterativePnPLM(pts3D, pts2D, intrinsics, {
       huberDeltaPx: config.huberDeltaPx,
       maxIterations: config.maxLmIterations,
+      minS0Px: config.minS0Px,
     });
   };
 
   const staticFallbackA = computeInitPoseFromMarkerUInit(markersByGroup.A);
   const staticFallbackL = computeInitPoseFromMarkerUInit(markersByGroup.L);
+
+  // Build per-frame observed timestamp map from tracked steps (preferring eventTimeSec ?? time over frame / fps)
+  const frameTimeMap = new Map<number, number>();
+  for (const trk of tracks) {
+    for (const s of trk.steps) {
+      if (s.rejected) continue;
+      const tVal =
+        s.eventTimeSec !== undefined && Number.isFinite(s.eventTimeSec)
+          ? s.eventTimeSec
+          : Number.isFinite(s.time)
+          ? s.time
+          : undefined;
+      if (tVal !== undefined && !frameTimeMap.has(s.frame)) {
+        frameTimeMap.set(s.frame, tVal);
+      }
+    }
+  }
 
   const frameResults: Frame6DoFResult[] = [];
   const missileSteps: PointStep[] = [];
@@ -1517,15 +1880,27 @@ export function solveMonocular6DoFSequence(
   const clearanceEnvelope: Record<string, ClearanceEnvelopeSummary> = {};
   let overallMinClearance: ClearanceEnvelopeSummary | undefined;
 
+  const makeOcclusionPose = (visibleCount: number, reason: string): SE3Pose => ({
+    R: identityMat3(),
+    t: [0, 0, 0],
+    rmsePx: Infinity,
+    maxErrorPx: Infinity,
+    inlierCount: visibleCount,
+    iterations: 0,
+    valid: false,
+    statusMessage: reason,
+  });
+
   for (const frame of sortedFrames) {
-    const time = frame / Math.max(1, fps);
+    const time = frameTimeMap.get(frame) ?? frame / Math.max(1, fps);
     const markerCounts = { A: 0, L: 0, M: 0 };
 
     const solveGroupAtFrame = (
       group: RigidBodyGroupId,
       priorPose: SE3Pose | null,
-      fallbackPose: SE3Pose | null
-    ): SE3Pose | null => {
+      staticFallbackPose: SE3Pose | null,
+      allowStaticFallback: boolean
+    ): SE3Pose => {
       const grpMarkers = markersByGroup[group];
       const pts3D: Vec3[] = [];
       const pts2D: { u: number; v: number }[] = [];
@@ -1550,31 +1925,54 @@ export function solveMonocular6DoFSequence(
 
       if (pts3D.length >= 3) {
         const solved = solveIterativePnPLM(pts3D, pts2D, intrinsics, {
-          initialPose: priorPose,
+          initialPose: priorPose && priorPose.valid ? priorPose : null,
           huberDeltaPx: config.huberDeltaPx,
           maxIterations: config.maxLmIterations,
+          minS0Px: config.minS0Px,
         });
         if (solved.valid) return solved;
+        // PnP failed to converge or violated cheirality — emit explicit occlusion/failure gap (valid: false)
+        return {
+          ...solved,
+          valid: false,
+          statusMessage:
+            solved.statusMessage || `PnP failed on frame ${frame} for group ${group}.`,
+        };
       }
 
-      return priorPose || fallbackPose;
+      // Allow static reference fallback ONLY for A / L when explicitly configured and static initial pose exists
+      if (allowStaticFallback && staticFallbackPose && staticFallbackPose.valid) {
+        return staticFallbackPose;
+      }
+
+      // Fix C9/H4: Never silently repeat priorPose on occlusion — emit explicit valid: false gap
+      return makeOcclusionPose(
+        pts3D.length,
+        `Occlusion gap on frame ${frame} for group ${group}: only ${pts3D.length}/3 markers visible.`
+      );
     };
 
-    const poseA = solveGroupAtFrame('A', prevPoseA, staticFallbackA);
-    const poseL = solveGroupAtFrame('L', prevPoseL, staticFallbackL || poseA);
-    const poseM = solveGroupAtFrame(
-      'M',
-      prevPoseM,
-      computeInitPoseFromMarkerUInit(markersByGroup.M)
+    const poseA = solveGroupAtFrame(
+      'A',
+      prevPoseA,
+      staticFallbackA,
+      Boolean(config.useStaticAircraftIfUntracked)
     );
+    const poseL = solveGroupAtFrame(
+      'L',
+      prevPoseL,
+      staticFallbackL || (poseA.valid ? poseA : null),
+      Boolean(config.useStaticLauncherIfUntracked)
+    );
+    const poseM = solveGroupAtFrame('M', prevPoseM, null, false);
 
-    if (poseA) prevPoseA = poseA;
-    if (poseL) prevPoseL = poseL;
-    if (poseM) prevPoseM = poseM;
+    if (poseA.valid) prevPoseA = poseA;
+    if (poseL.valid) prevPoseL = poseL;
+    if (poseM.valid) prevPoseM = poseM;
 
-    const poseLFromM = poseL && poseM ? computeRelativeSE3(poseL, poseM) : null;
-    const poseAFromM = poseA && poseM ? computeRelativeSE3(poseA, poseM) : null;
-    const poseAFromL = poseA && poseL ? computeRelativeSE3(poseA, poseL) : null;
+    const poseLFromM = poseL.valid && poseM.valid ? computeRelativeSE3(poseL, poseM) : null;
+    const poseAFromM = poseA.valid && poseM.valid ? computeRelativeSE3(poseA, poseM) : null;
+    const poseAFromL = poseA.valid && poseL.valid ? computeRelativeSE3(poseA, poseL) : null;
 
     const relM_L = poseLFromM
       ? evaluateRigidBodyState(poseLFromM, missileCgBody, launcherRefBody)
@@ -1588,20 +1986,21 @@ export function solveMonocular6DoFSequence(
       ? evaluateRigidBodyState(poseAFromL, launcherRefBody, aircraftRefBody)
       : null;
 
-    const camM = poseM ? evaluateRigidBodyState(poseM, missileCgBody, [0, 0, 0]) : null;
+    const camM = poseM.valid ? evaluateRigidBodyState(poseM, missileCgBody, [0, 0, 0]) : null;
 
     const vpAtFrame = evaluateVirtualPointsAtFrame(
       virtualPoints,
       poseLFromM,
       poseAFromM,
       launcherRefBody,
-      aircraftRefBody
+      aircraftRefBody,
+      markersByGroup.L
     );
 
     // Update Minimum Store-to-Pylon Clearance Envelope across post-release trajectory
     // (skip captive t0 frame when multi-frame separation exists so clearance is never pegged to captive zero)
     const isPostReleaseCandidate = sortedFrames.length <= 1 || frame > sortedFrames[0];
-    if (isPostReleaseCandidate) {
+    if (isPostReleaseCandidate && vpAtFrame) {
       for (const vp of virtualPoints) {
         const vpState = vpAtFrame[vp.id];
         if (!vpState) continue;
@@ -1645,12 +2044,12 @@ export function solveMonocular6DoFSequence(
       markerCountA: markerCounts.A,
       markerCountL: markerCounts.L,
       markerCountM: markerCounts.M,
-      virtualPoints: vpAtFrame,
+      virtualPoints: vpAtFrame || undefined,
     });
 
     // Primary step uses Missile rel. Launcher (or M wrt A / camM if L unavailable)
     const primaryState = relM_L || relM_A || camM;
-    if (primaryState && poseM) {
+    if (primaryState && poseM.valid) {
       const cgProj = projectPoint3DToPixel(missileCgBody, poseM.R, poseM.t, intrinsics);
       const relativeFrames: PointStep['relativeFrames'] = {};
 
@@ -1726,6 +2125,7 @@ export function solveMonocular6DoFSequence(
       missileSteps.push({
         frame,
         time,
+        eventTimeSec: time,
         px: Math.round(cgProj.u * 100) / 100,
         py: Math.round(cgProj.v * 100) / 100,
         x: primaryState.referencePointPosition[0],
@@ -1748,15 +2148,16 @@ export function solveMonocular6DoFSequence(
         markerCountL: markerCounts.L,
         markerCountM: markerCounts.M,
         relativeFrames,
-        virtualPoints: vpAtFrame,
+        virtualPoints: vpAtFrame || undefined,
       });
     }
 
-    if (relL_A && poseL) {
+    if (relL_A && poseL.valid) {
       const lProj = projectPoint3DToPixel(launcherRefBody, poseL.R, poseL.t, intrinsics);
       launcherSteps.push({
         frame,
         time,
+        eventTimeSec: time,
         px: Math.round(lProj.u * 100) / 100,
         py: Math.round(lProj.v * 100) / 100,
         x: relL_A.referencePointPosition[0],
@@ -1782,38 +2183,9 @@ export function solveMonocular6DoFSequence(
     }
   }
 
-  // Differentiate linear & angular velocities/accelerations on missileSteps
-  for (let i = 0; i < missileSteps.length; i++) {
-    const cur = missileSteps[i];
-    const prev = i > 0 ? missileSteps[i - 1] : cur;
-    const next = i < missileSteps.length - 1 ? missileSteps[i + 1] : cur;
-    const dt = Math.max(1e-6, next.time - prev.time);
-
-    cur.vx = (next.x - prev.x) / dt;
-    cur.vy = (next.y - prev.y) / dt;
-    cur.vz = ((next.z ?? 0) - (prev.z ?? 0)) / dt;
-    cur.v = Math.hypot(cur.vx, cur.vy, cur.vz);
-
-    cur.omegaRoll = ((next.roll ?? 0) - (prev.roll ?? 0)) / dt;
-    cur.omegaPitch = ((next.pitch ?? 0) - (prev.pitch ?? 0)) / dt;
-    cur.omegaYaw = ((next.yaw ?? 0) - (prev.yaw ?? 0)) / dt;
-  }
-
-  for (let i = 0; i < missileSteps.length; i++) {
-    const cur = missileSteps[i];
-    const prev = i > 0 ? missileSteps[i - 1] : cur;
-    const next = i < missileSteps.length - 1 ? missileSteps[i + 1] : cur;
-    const dt = Math.max(1e-6, next.time - prev.time);
-
-    cur.ax = ((next.vx ?? 0) - (prev.vx ?? 0)) / dt;
-    cur.ay = ((next.vy ?? 0) - (prev.vy ?? 0)) / dt;
-    cur.az = ((next.vz ?? 0) - (prev.vz ?? 0)) / dt;
-    cur.a = Math.hypot(cur.ax, cur.ay, cur.az);
-
-    cur.alphaRoll = ((next.omegaRoll ?? 0) - (prev.omegaRoll ?? 0)) / dt;
-    cur.alphaPitch = ((next.omegaPitch ?? 0) - (prev.omegaPitch ?? 0)) / dt;
-    cur.alphaYaw = ((next.omegaYaw ?? 0) - (prev.omegaYaw ?? 0)) / dt;
-  }
+  // Differentiate linear & unwrapped ZYX body angular velocities/accelerations on missileSteps & launcherSteps
+  computeUnwrappedBodyAngularRatesZYX(missileSteps);
+  computeUnwrappedBodyAngularRatesZYX(launcherSteps);
 
   return {
     frameResults,

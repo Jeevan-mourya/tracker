@@ -25,41 +25,103 @@ jobs:
       - name: Install Electron, Electron-Builder & Static FFmpeg for Packaging
         run: npm install --no-save electron@33 electron-builder@25 ffmpeg-static
 
-      - name: Build Web Application
+      - name: TypeScript Strict Type Check
+        run: npx tsc --noEmit
+
+      - name: Build Web Application (Relative ./assets/ Bundle)
         run: npm run build
+
+      - name: Verify Relative Asset Paths in Compiled dist/index.html
+        shell: pwsh
+        run: |
+          $distIndex = "dist/index.html"
+          if (-not (Test-Path -Path $distIndex -PathType Leaf)) {
+            Write-Error "Compiled dist/index.html is missing after npm run build."
+            exit 1
+          }
+          $html = Get-Content -Path $distIndex -Raw
+          if ($html -notmatch '\./assets/') {
+            Write-Error "dist/index.html does not reference relative ./assets/ paths (risk of Electron white screen)."
+            exit 1
+          }
+          if ($html -match '(?:src|href)="/assets/') {
+            Write-Error "dist/index.html contains absolute /assets/ paths which break Electron file:// loading."
+            exit 1
+          }
+          Write-Host "✓ Verified dist/index.html uses strictly relative ./assets/ paths."
+
+      - name: Run Full Automated Test, Regression & Pre-Flight Suite
+        run: npx vitest run
 
       - name: Package Windows Executables (NSIS & Portable with Offline FFmpeg)
         run: npx electron-builder --config electron-builder.json --win --x64 --publish never
 
-      - name: Validate Output Executables
+      - name: Post-Build Windows .EXE & Offline FFmpeg Smoke Verification
         shell: pwsh
         run: |
-          $outputDir = "dist-electron"
+          $outputDir = "release-exe"
           if (-not (Test-Path -Path $outputDir -PathType Container)) {
             Write-Error "Output directory '$outputDir' does not exist."
             exit 1
           }
 
+          # 1. Locate bundled offline ffmpeg.exe in win-unpacked resources or app.asar.unpacked
+          $ffmpegCandidates = @(
+            "$outputDir/win-unpacked/resources/ffmpeg.exe",
+            "$outputDir/win-unpacked/resources/app.asar.unpacked/node_modules/ffmpeg-static/ffmpeg.exe"
+          )
+          $ffmpegPath = $null
+          foreach ($candidate in $ffmpegCandidates) {
+            if (Test-Path -Path $candidate -PathType Leaf) {
+              $ffmpegPath = (Resolve-Path $candidate).Path
+              break
+            }
+          }
+          if (-not $ffmpegPath) {
+            Write-Error "Bundled offline ffmpeg.exe not found in release-exe/win-unpacked/resources/ or app.asar.unpacked."
+            exit 1
+          }
+
+          $ffmpegInfo = Get-Item -Path $ffmpegPath
+          if ($ffmpegInfo.Length -le 0) {
+            Write-Error "Bundled ffmpeg.exe at '$ffmpegPath' has zero size."
+            exit 1
+          }
+          Write-Host "✓ Located bundled ffmpeg.exe: $ffmpegPath ($([math]::Round($ffmpegInfo.Length / 1MB, 2)) MB)"
+
+          # 2. Execute bundled ffmpeg.exe -version to prove binary is executable and non-corrupt
+          $ffmpegVersionOut = & $ffmpegPath -version 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Bundled ffmpeg.exe failed to execute (-version exit code $LASTEXITCODE)."
+            exit 1
+          }
+          Write-Host "✓ Executed bundled ffmpeg.exe -version successfully: $($ffmpegVersionOut | Select-Object -First 1)"
+
+          # 3. Verify BOTH Portable and NSIS Setup .exe artifacts exist and are each > 50 MB
+          $minExeBytes = 50 * 1024 * 1024
           $setupFiles = Get-ChildItem -Path $outputDir -File -Filter "*-Setup-*.exe"
           $portableFiles = Get-ChildItem -Path $outputDir -File -Filter "*-Portable-*.exe"
 
           if ($setupFiles.Count -ne 1) {
-            Write-Error "Validation failed: Expected exactly 1 Setup installer matching '*-Setup-*.exe', but found $($setupFiles.Count)."
+            Write-Error "Validation failed: Expected exactly 1 Setup installer matching '*-Setup-*.exe' in $outputDir, found $($setupFiles.Count)."
             exit 1
           }
-
           if ($portableFiles.Count -ne 1) {
-            Write-Error "Validation failed: Expected exactly 1 Portable executable matching '*-Portable-*.exe', but found $($portableFiles.Count)."
+            Write-Error "Validation failed: Expected exactly 1 Portable executable matching '*-Portable-*.exe' in $outputDir, found $($portableFiles.Count)."
             exit 1
           }
 
-          Write-Host "✓ Verified Setup Installer: $($setupFiles[0].Name)"
-          Write-Host "✓ Verified Portable Executable: $($portableFiles[0].Name)"
-          Write-Host "✓ Bundled offline static ffmpeg.exe in extraResources for air-gapped .WMV/.FLV/.MOV/.AVI decoding."
+          foreach ($artifact in @($setupFiles[0], $portableFiles[0])) {
+            if ($artifact.Length -le $minExeBytes) {
+              Write-Error "Artifact '$($artifact.Name)' is unexpectedly small ($([math]::Round($artifact.Length / 1MB, 2)) MB <= 50 MB)."
+              exit 1
+            }
+            Write-Host "✓ Verified artifact: $($artifact.Name) ($([math]::Round($artifact.Length / 1MB, 2)) MB)"
+          }
 
       - name: Upload Windows Executables
         uses: actions/upload-artifact@v4
         with:
           name: Tracker-Windows-Executables
-          path: dist-electron/*.exe
+          path: release-exe/*.exe
           if-no-files-found: error

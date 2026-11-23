@@ -25,8 +25,8 @@ describe('Part A: Numerical Stress Tests - Prototype Normal Equations vs. Robust
         15 // small convergence angle
       );
 
-      const p1 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, dltCam1);
-      const p2 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, dltCam2);
+      const p1 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, dltCam1)!;
+      const p2 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, dltCam2)!;
 
       const robust = triangulateDLTRobust(p1.u, p1.v, dltCam1, p2.u, p2.v, dltCam2, {
         minRayAngleDeg: 0.5,
@@ -56,8 +56,8 @@ describe('Part A: Numerical Stress Tests - Prototype Normal Equations vs. Robust
       0.05  // 0.05 deg convergence
     );
 
-    const p1 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, dltCam1);
-    const p2 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, dltCam2);
+    const p1 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, dltCam1)!;
+    const p2 = project3DToDLT(groundTruth.x, groundTruth.y, groundTruth.z, dltCam2)!;
 
     const robust = triangulateDLTRobust(p1.u, p1.v, dltCam1, p2.u, p2.v, dltCam2, {
       minRayAngleDeg: 1.5,
@@ -81,8 +81,8 @@ describe('Part A: Numerical Stress Tests - Prototype Normal Equations vs. Robust
     );
 
     const gt = { x: 0.5, y: 0.6, z: 0.7 };
-    const p1 = project3DToDLT(gt.x, gt.y, gt.z, dltCam1);
-    const p2 = project3DToDLT(gt.x, gt.y, gt.z, dltCam2);
+    const p1 = project3DToDLT(gt.x, gt.y, gt.z, dltCam1)!;
+    const p2 = project3DToDLT(gt.x, gt.y, gt.z, dltCam2)!;
 
     const noiseLevels = [0.1, 0.5, 2.0, 5.0];
     let prevError = 0;
@@ -118,8 +118,8 @@ describe('Part A: Numerical Stress Tests - Prototype Normal Equations vs. Robust
     );
 
     const distantPt = { x: 5.0, y: 2.0, z: 80.0 };
-    const p1 = project3DToDLT(distantPt.x, distantPt.y, distantPt.z, dltCam1);
-    const p2 = project3DToDLT(distantPt.x, distantPt.y, distantPt.z, dltCam2);
+    const p1 = project3DToDLT(distantPt.x, distantPt.y, distantPt.z, dltCam1)!;
+    const p2 = project3DToDLT(distantPt.x, distantPt.y, distantPt.z, dltCam2)!;
 
     const robust = triangulateDLTRobust(p1.u, p1.v, dltCam1, p2.u, p2.v, dltCam2, {
       minRayAngleDeg: 0.1,

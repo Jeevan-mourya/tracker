@@ -29,7 +29,7 @@ describe('Hardened Empirical Camera Calibration & Point Normalization Tests', ()
     ];
 
     const controlPoints: CalibrationControlPoint3D[] = points3D.map((p, i) => {
-      const proj = project3DToDLT(p.x, p.y, p.z, dltCam1);
+      const proj = project3DToDLT(p.x, p.y, p.z, dltCam1)!;
       return { id: `cp-${i}`, x: p.x, y: p.y, z: p.z, u: proj.u, v: proj.v };
     });
 
@@ -48,8 +48,8 @@ describe('Hardened Empirical Camera Calibration & Point Normalization Tests', ()
     ];
 
     for (const q of queryPoints) {
-      const expected = project3DToDLT(q.x, q.y, q.z, dltCam1);
-      const actual = project3DToDLT(q.x, q.y, q.z, cal.dlt);
+      const expected = project3DToDLT(q.x, q.y, q.z, dltCam1)!;
+      const actual = project3DToDLT(q.x, q.y, q.z, cal.dlt)!;
       expect(actual.u).toBeCloseTo(expected.u, 2);
       expect(actual.v).toBeCloseTo(expected.v, 2);
     }
@@ -80,7 +80,7 @@ describe('Hardened Empirical Camera Calibration & Point Normalization Tests', ()
     for (const noise of noiseLevels) {
       // Deterministic pseudo-noise
       const controlPoints: CalibrationControlPoint3D[] = basePoints.map((p, idx) => {
-        const proj = project3DToDLT(p.x, p.y, p.z, dltCam1);
+        const proj = project3DToDLT(p.x, p.y, p.z, dltCam1)!;
         const signU = idx % 2 === 0 ? 1 : -1;
         const signV = idx % 3 === 0 ? 1 : -1;
         return {
@@ -99,8 +99,8 @@ describe('Hardened Empirical Camera Calibration & Point Normalization Tests', ()
 
       // Evaluate ground-truth projection error on an independent probe
       const probe = { x: 0.15, y: -0.25, z: 1.35 };
-      const trueProj = project3DToDLT(probe.x, probe.y, probe.z, dltCam1);
-      const recoveredProj = project3DToDLT(probe.x, probe.y, probe.z, cal.dlt);
+      const trueProj = project3DToDLT(probe.x, probe.y, probe.z, dltCam1)!;
+      const recoveredProj = project3DToDLT(probe.x, probe.y, probe.z, cal.dlt)!;
       const probeError = Math.hypot(recoveredProj.u - trueProj.u, recoveredProj.v - trueProj.v);
 
       results.push({
@@ -147,7 +147,7 @@ describe('Hardened Empirical Camera Calibration & Point Normalization Tests', ()
 
     const controlPoints: CalibrationControlPoint3D[] = points3D.map((p, i) => {
       // Scale down to standard projection then map
-      const proj = project3DToDLT(p.x / scaleFactor, p.y / scaleFactor, p.z / scaleFactor, dltCam1);
+      const proj = project3DToDLT(p.x / scaleFactor, p.y / scaleFactor, p.z / scaleFactor, dltCam1)!;
       return { id: `large-${i}`, x: p.x, y: p.y, z: p.z, u: proj.u, v: proj.v };
     });
 

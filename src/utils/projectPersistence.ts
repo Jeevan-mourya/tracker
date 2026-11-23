@@ -28,14 +28,38 @@ import {
   filterAndSortZipImageEntries,
   LazyZipImageEntry,
 } from '../video/imageSequenceLoader';
+import {
+  isValidSequenceTiffPath,
+  naturalCompareFilenames,
+} from '../video/unifiedFrameSource';
+import {
+  PROJECT_FORMAT_ID,
+  PROJECT_SCHEMA_VERSION,
+  checkZipBundleRamBudget,
+  deepSanitizeForJson,
+  findBestProjectEntryInZip,
+  sanitizeCameraMetric,
+  sanitizeObservationSteps,
+  upgradeProjectDataToSchemaV2,
+} from './projectSerializer';
 
-export const CURRENT_PROJECT_VERSION = '2.1.0';
+export const CURRENT_PROJECT_VERSION = '2.2.0';
 export const AUTOSAVE_STORAGE_KEY_V2 = 'tracker_autosave_session_v2';
 export const AUTOSAVE_STORAGE_KEY = 'tracker_autosave_session';
+export const MAX_INDEXEDDB_MEDIA_CACHE_BYTES = 250 * 1024 * 1024; // 250 MB zero-copy disk-backed threshold
 const IDB_DB_NAME = 'tracker_defense_workspace_db';
 const IDB_DB_VERSION = 1;
 const IDB_STORE_PROJECT = 'project_state';
 const IDB_STORE_MEDIA = 'video_media';
+
+/**
+ * Mandatory Mod #5: Bypass IndexedDB binary caching for files > 250 MB
+ * so multi-GB .cine / .mraw / .tiff files stream directly from disk via File.slice().
+ */
+export function shouldBypassIndexedDBCache(file: { size: number; name?: string } | null | undefined): boolean {
+  if (!file) return false;
+  return file.size > MAX_INDEXEDDB_MEDIA_CACHE_BYTES;
+}
 
 export type ProjectErrorStage =
   | 'File Read'
@@ -92,6 +116,14 @@ export function inferMediaMimeTypeFromFilename(fileName: string): string {
       return 'image/webp';
     case '.bmp':
       return 'image/bmp';
+    case '.tif':
+    case '.tiff':
+      return 'image/tiff';
+    case '.cine':
+    case '.mraw':
+    case '.cih':
+    case '.cihx':
+      return 'application/octet-stream';
     default:
       return 'application/octet-stream';
   }
@@ -128,6 +160,8 @@ export interface ParseProjectResult {
   videoFileCam1?: File;
   videoFileCam2?: File;
   zipImageEntries?: LazyZipImageEntry[];
+  zipTiffEntries?: Array<{ name: string; entry: JSZip.JSZipObject }>;
+  photronPair?: { mrawFile: File; cihFile: File };
   archiveFileName?: string;
   stage?: ProjectErrorStage;
   error?: string;
@@ -136,11 +170,20 @@ export interface ParseProjectResult {
 }
 
 export interface IngestedWorkstationFileResult extends Partial<ParseProjectResult> {
-  kind: 'project' | 'video' | 'image-sequence';
-  route: 'zip-bundle' | 'zip-image-sequence' | 'json-trk' | 'osp-xml-trk' | 'video-decoder';
+  kind: 'project' | 'video' | 'image-sequence' | 'tiff-sequence' | 'photron-pair';
+  route:
+    | 'zip-bundle'
+    | 'zip-image-sequence'
+    | 'zip-tiff-sequence'
+    | 'zip-photron-pair'
+    | 'json-trk'
+    | 'osp-xml-trk'
+    | 'video-decoder';
   projectResult?: ParseProjectResult;
   videoFile?: File;
   zipImageEntries?: LazyZipImageEntry[];
+  zipTiffEntries?: Array<{ name: string; entry: JSZip.JSZipObject }>;
+  photronPair?: { mrawFile: File; cihFile: File };
   archiveFileName?: string;
 }
 
@@ -150,17 +193,24 @@ export interface SerializeProjectOptions {
   currentExpId?: string;
   activeTrackId?: string;
   currentFrame?: number;
+  currentFrameCam2?: number;
   isSynthetic?: boolean;
   syntheticType?: string;
   videoMetadata?: VideoTelemetryMetadata;
   videoMetadataCam2?: VideoTelemetryMetadata;
   sixDofState?: SavedProjectData['sixDofState'];
+  monocular6DoFConfig?: SavedProjectData['sixDofState'];
+  virtualPoints?: SavedProjectData['virtualPoints'];
+  layoutSplitRatios?: SavedProjectData['layoutSplitRatios'];
+  cam1Metric?: SavedProjectData['cam1Metric'];
+  cam2Metric?: SavedProjectData['cam2Metric'];
   camera1?: {
     videoName?: string;
     videoUrl?: string;
     clip: ClipSettings;
     calibration: Calibration;
     origin: { x: number; y: number };
+    metric?: SavedProjectData['cam1Metric'];
     videoMetadata?: VideoTelemetryMetadata;
   };
   camera2?: {
@@ -169,6 +219,7 @@ export interface SerializeProjectOptions {
     clip: ClipSettings;
     calibration: Calibration;
     origin: { x: number; y: number };
+    metric?: SavedProjectData['cam2Metric'];
     videoMetadata?: VideoTelemetryMetadata;
   };
   videoUrl?: string;
@@ -194,6 +245,7 @@ export interface SaveProjectResult {
   pathOrName: string;
   filesWritten: string[];
   omittedVideos?: string[];
+  ramGuardTriggered?: boolean;
 }
 
 const OPTIONAL_NUMERIC_STEP_KEYS: Array<keyof PointStep> = [
@@ -238,6 +290,9 @@ const OPTIONAL_NUMERIC_STEP_KEYS: Array<keyof PointStep> = [
   'cam1Time',
   'cam2Time',
   'cam2Frame',
+  'eventTimeSec',
+  'sourceCam1Frame',
+  'sourceCam2Frame',
   'temporalDeltaSeconds',
   'markerCountA',
   'markerCountL',
@@ -374,25 +429,38 @@ export function sanitizePointStep(
     toFiniteOrUndefined(clone.cam1?.py) ??
     0;
 
+  const isRejectedOrOccluded = clone.rejected === true || clone.valid === false;
+
   let x = toFiniteOrUndefined(clone.x);
   let y = toFiniteOrUndefined(clone.y);
-  if (x === undefined || y === undefined) {
-    if (axes && calibration) {
-      const world = pixelToWorld(px, py, axes, calibration);
-      if (x === undefined) x = Number.isFinite(world.x) ? world.x : 0;
-      if (y === undefined) y = Number.isFinite(world.y) ? world.y : 0;
-    } else {
-      if (x === undefined) x = 0;
-      if (y === undefined) y = 0;
+  if (isRejectedOrOccluded) {
+    clone.frame = frame;
+    clone.time = time;
+    clone.px = px;
+    clone.py = py;
+    clone.x = x !== undefined ? x : Number.NaN;
+    clone.y = y !== undefined ? y : Number.NaN;
+    if (clone.rejected === true) clone.rejected = true;
+    if (clone.valid === false) clone.valid = false;
+  } else {
+    if (x === undefined || y === undefined) {
+      if (axes && calibration) {
+        const world = pixelToWorld(px, py, axes, calibration);
+        if (x === undefined) x = Number.isFinite(world.x) ? world.x : 0;
+        if (y === undefined) y = Number.isFinite(world.y) ? world.y : 0;
+      } else {
+        if (x === undefined) x = 0;
+        if (y === undefined) y = 0;
+      }
     }
-  }
 
-  clone.frame = frame;
-  clone.time = time;
-  clone.px = px;
-  clone.py = py;
-  clone.x = x;
-  clone.y = y;
+    clone.frame = frame;
+    clone.time = time;
+    clone.px = px;
+    clone.py = py;
+    clone.x = x;
+    clone.y = y;
+  }
 
   for (const key of OPTIONAL_NUMERIC_STEP_KEYS) {
     if (key in clone) {
@@ -486,11 +554,17 @@ export function sanitizeProjectPayload(raw: any): any {
           showTrails: trk.showTrails !== false,
           showLabels: trk.showLabels !== false,
           steps: sanitizedSteps,
+          ...(Array.isArray(trk.stepsCam1)
+            ? { stepsCam1: sanitizeObservationSteps(trk.stepsCam1) }
+            : {}),
+          ...(Array.isArray(trk.stepsCam2)
+            ? { stepsCam2: sanitizeObservationSteps(trk.stepsCam2) }
+            : {}),
         };
       });
   }
 
-  return payload;
+  return deepSanitizeForJson(payload);
 }
 
 /**
@@ -519,16 +593,11 @@ export function serializeProject(params: SerializeProjectOptions): SavedProjectD
   const cam1Origin =
     params.camera1?.origin || params.triangulation?.originCam1 || { x: 320, y: 240 };
 
+  // Fix C11: Never clone cam1Clip into cam2Clip when Cam 2 has no independent clip configured
   const cam2Clip: ClipSettings | undefined =
     params.camera2?.clip ||
     params.clipCam2 ||
-    params.triangulation?.clipCam2 ||
-    (is3D
-      ? {
-          ...cam1Clip,
-          fps: params.triangulation?.fpsCam2 || cam1Clip.fps,
-        }
-      : undefined);
+    params.triangulation?.clipCam2;
 
   const cam2Cal: Calibration | undefined =
     params.camera2?.calibration ||
@@ -662,7 +731,9 @@ export function serializeProject(params: SerializeProjectOptions): SavedProjectD
       }
     : undefined;
 
-  return {
+  const baseSerialized: SavedProjectData = {
+    format: PROJECT_FORMAT_ID,
+    schemaVersion: PROJECT_SCHEMA_VERSION,
     version: CURRENT_PROJECT_VERSION,
     analysisMode: params.analysisMode,
     timestamp: new Date().toISOString(),
@@ -670,17 +741,38 @@ export function serializeProject(params: SerializeProjectOptions): SavedProjectD
     currentExpId: params.currentExpId,
     activeTrackId: resolvedActiveTrackId,
     currentFrame: params.currentFrame ?? cam1Clip.startFrame ?? 0,
+    currentFrameCam2: params.currentFrameCam2 ?? cam2Clip?.startFrame,
     isSynthetic: params.isSynthetic,
     syntheticType: params.syntheticType,
     videoMetadata: videoMetadataCam1,
     videoMetadataCam2,
-    sixDofState,
+    sixDofState: params.monocular6DoFConfig || sixDofState,
+    monocular6DoFConfig: params.monocular6DoFConfig || sixDofState,
+    virtualPoints: params.virtualPoints,
+    layoutSplitRatios: params.layoutSplitRatios ? { ...params.layoutSplitRatios } : undefined,
+    cam1Clip: { ...cam1Clip },
+    cam2Clip: cam2Clip ? { ...cam2Clip } : undefined,
+    cam1Metric: params.cam1Metric
+      ? sanitizeCameraMetric(params.cam1Metric)
+      : params.camera1?.metric
+      ? sanitizeCameraMetric(params.camera1.metric)
+      : params.triangulation?.cam1Metric
+      ? sanitizeCameraMetric(params.triangulation.cam1Metric)
+      : undefined,
+    cam2Metric: params.cam2Metric
+      ? sanitizeCameraMetric(params.cam2Metric)
+      : params.camera2?.metric
+      ? sanitizeCameraMetric(params.camera2.metric)
+      : params.triangulation?.cam2Metric
+      ? sanitizeCameraMetric(params.triangulation.cam2Metric)
+      : undefined,
     camera1: {
       videoName: resolvedVideoNameCam1,
       videoUrl: rawUrlCam1?.startsWith('blob:') ? undefined : rawUrlCam1,
       clip: { ...cam1Clip },
       calibration: { ...cam1Cal },
       origin: { ...cam1Origin },
+      metric: params.cam1Metric || params.camera1?.metric || params.triangulation?.cam1Metric,
       videoMetadata: videoMetadataCam1,
     },
     camera2:
@@ -688,14 +780,16 @@ export function serializeProject(params: SerializeProjectOptions): SavedProjectD
         ? {
             videoName: resolvedVideoNameCam2,
             videoUrl: rawUrlCam2?.startsWith('blob:') ? undefined : rawUrlCam2,
-            clip: { ...(cam2Clip || cam1Clip) },
+            clip: cam2Clip ? { ...cam2Clip } : undefined,
             calibration: normalizeCalibrationForPersistence(cam2Cal || cam1Cal),
             origin: { ...cam2Origin },
+            metric: params.cam2Metric || params.camera2?.metric || params.triangulation?.cam2Metric,
             videoMetadata: videoMetadataCam2,
           }
         : undefined,
     synchronization: canonicalSync,
     triangulation: serializedTriangulation,
+    stereoCalibration: serializedTriangulation,
     // Top-level backward compatibility
     calibration: { ...cam1Cal },
     clip: { ...cam1Clip },
@@ -703,30 +797,25 @@ export function serializeProject(params: SerializeProjectOptions): SavedProjectD
     tracks: sanitizedTracks,
     graphConfig: params.graphConfig ? { ...params.graphConfig } : undefined,
   };
+
+  return deepSanitizeForJson(upgradeProjectDataToSchemaV2(baseSerialized));
 }
 
 /**
- * Serializes project state directly to a formatted, sanitized `.trk` JSON string
- * (converting any residual NaN/Infinity values cleanly to undefined before serialization).
+ * Serializes project state directly to a formatted, deeply sanitized Schema v2 `.trk` JSON string
+ * (stripping cycles, runtime instances, expired blob: URLs, converting TypedArrays -> plain arrays,
+ * and mapping non-finite NaN/Infinity values cleanly to null).
  */
 export function serializeProjectToTrk(
   projectOrOptions: SavedProjectData | SerializeProjectOptions
 ): string {
   const projectData: SavedProjectData =
     'version' in projectOrOptions && 'timestamp' in projectOrOptions
-      ? sanitizeProjectPayload(projectOrOptions)
+      ? upgradeProjectDataToSchemaV2(sanitizeProjectPayload(projectOrOptions))
       : serializeProject(projectOrOptions as SerializeProjectOptions);
 
-  return JSON.stringify(
-    projectData,
-    (_key, value) => {
-      if (typeof value === 'number' && !Number.isFinite(value)) {
-        return undefined;
-      }
-      return value;
-    },
-    2
-  );
+  const deepClean = deepSanitizeForJson(projectData);
+  return JSON.stringify(deepClean, null, 2);
 }
 
 /**
@@ -1027,11 +1116,20 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
   }
 
   if (!Array.isArray(parsed.tracks)) {
-    const msg = formatProjectStageError(
-      'Schema Validation',
-      "Missing required 'tracks' array in project data."
-    );
-    return { valid: false, stage: 'Schema Validation', error: msg, errors: [msg] };
+    // Allow calibration/clip-only v2 or v1 projects that omitted `tracks` if valid project markers exist
+    const looksLikeValidProject =
+      parsed.format === PROJECT_FORMAT_ID ||
+      parsed.schemaVersion === 2 ||
+      Boolean(parsed.cam1Clip || parsed.camera1?.clip || parsed.clip);
+    if (looksLikeValidProject && parsed.tracks === undefined) {
+      parsed = { ...parsed, tracks: [] };
+    } else {
+      const msg = formatProjectStageError(
+        'Schema Validation',
+        "Missing required 'tracks' array in project data."
+      );
+      return { valid: false, stage: 'Schema Validation', error: msg, errors: [msg] };
+    }
   }
 
   for (let tIdx = 0; tIdx < parsed.tracks.length; tIdx++) {
@@ -1098,15 +1196,11 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
   const camera1Origin =
     parsed.camera1?.origin || parsed.triangulation?.originCam1 || { x: 320, y: 240 };
 
+  // Fix C11: Never clone camera1Clip into camera2Clip when Cam 2 clip is omitted
   const rawCam2Clip: ClipSettings | undefined =
+    parsed.cam2Clip ||
     parsed.triangulation?.clipCam2 ||
-    parsed.camera2?.clip ||
-    (is3D
-      ? {
-          ...camera1Clip,
-          fps: parsed.triangulation?.fpsCam2 || camera1Clip.fps,
-        }
-      : undefined);
+    parsed.camera2?.clip;
 
   const camera2Clip: ClipSettings | undefined = rawCam2Clip
     ? {
@@ -1174,8 +1268,11 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
       Number.isFinite(Number(trk.mass)) && Number(trk.mass) > 0 ? Number(trk.mass) : 1.0;
     const needsKinematics =
       rawSteps.length >= 2 && rawSteps.every((s) => s.vx === undefined && s.v === undefined);
+    const hasEventTimeFusion = rawSteps.some(
+      (s) => s.eventTimeSec !== undefined || s.sourceCam2Frame !== undefined
+    );
     const computedSteps = needsKinematics
-      ? is3D
+      ? is3D || hasEventTimeFusion
         ? computeKinematics3D(rawSteps, trackMass)
         : computeKinematics(rawSteps, trackMass)
       : rawSteps;
@@ -1242,7 +1339,9 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
     ? { ...parsed.graphConfig }
     : undefined;
 
-  const normalizedProject: SavedProjectData = {
+  const normalizedProject: SavedProjectData = upgradeProjectDataToSchemaV2({
+    format: PROJECT_FORMAT_ID,
+    schemaVersion: PROJECT_SCHEMA_VERSION,
     version: parsed.version || CURRENT_PROJECT_VERSION,
     analysisMode: is6DOF ? '6DOF' : is3D ? '3D' : '2D',
     timestamp: parsed.timestamp || new Date().toISOString(),
@@ -1252,38 +1351,62 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
     currentFrame: Number.isFinite(Number(parsed.currentFrame))
       ? Number(parsed.currentFrame)
       : camera1Clip.startFrame || 0,
+    currentFrameCam2:
+      parsed.currentFrameCam2 !== undefined && Number.isFinite(Number(parsed.currentFrameCam2))
+        ? Number(parsed.currentFrameCam2)
+        : camera2Clip?.startFrame,
     isSynthetic: parsed.isSynthetic,
     syntheticType: parsed.syntheticType,
     videoMetadata,
     videoMetadataCam2,
-    sixDofState: parsed.sixDofState,
+    sixDofState: parsed.monocular6DoFConfig || parsed.sixDofState,
+    monocular6DoFConfig: parsed.monocular6DoFConfig || parsed.sixDofState,
+    virtualPoints: parsed.virtualPoints,
+    layoutSplitRatios: parsed.layoutSplitRatios,
+    cam1Clip: parsed.cam1Clip ? { ...camera1Clip, ...parsed.cam1Clip, userTrimmed: true } : camera1Clip,
+    cam2Clip: parsed.cam2Clip
+      ? ({ ...(camera2Clip || {}), ...parsed.cam2Clip, userTrimmed: true } as ClipSettings)
+      : camera2Clip,
+    cam1Metric: parsed.cam1Metric || parsed.camera1?.metric || parsed.triangulation?.cam1Metric,
+    cam2Metric: parsed.cam2Metric || parsed.camera2?.metric || parsed.triangulation?.cam2Metric,
     camera1: {
       videoName: resolvedVideoNameCam1,
-      videoUrl: parsed.camera1?.videoUrl || parsed.videoUrl,
+      videoUrl:
+        typeof (parsed.camera1?.videoUrl || parsed.videoUrl) === 'string' &&
+        !(parsed.camera1?.videoUrl || parsed.videoUrl).startsWith('blob:')
+          ? parsed.camera1?.videoUrl || parsed.videoUrl
+          : undefined,
       clip: camera1Clip,
       calibration: camera1Cal,
       origin: camera1Origin,
+      metric: parsed.cam1Metric || parsed.camera1?.metric || parsed.triangulation?.cam1Metric,
       videoMetadata,
     },
     camera2:
-      is3D && camera2Cal && camera2Clip
+      is3D && (camera2Cal || camera2Clip)
         ? {
             videoName: resolvedVideoNameCam2,
-            videoUrl: parsed.camera2?.videoUrl || parsed.videoUrlCam2,
+            videoUrl:
+              typeof (parsed.camera2?.videoUrl || parsed.videoUrlCam2) === 'string' &&
+              !(parsed.camera2?.videoUrl || parsed.videoUrlCam2).startsWith('blob:')
+                ? parsed.camera2?.videoUrl || parsed.videoUrlCam2
+                : undefined,
             clip: camera2Clip,
-            calibration: camera2Cal,
+            calibration: camera2Cal || camera1Cal,
             origin: camera2Origin,
+            metric: parsed.cam2Metric || parsed.camera2?.metric || parsed.triangulation?.cam2Metric,
             videoMetadata: videoMetadataCam2,
           }
         : undefined,
     synchronization,
     triangulation: restoredTriangulation,
+    stereoCalibration: restoredTriangulation,
     calibration: camera1Cal,
     clip: camera1Clip,
     axes,
     tracks: normalizedTracks,
     graphConfig: restoredGraphConfig,
-  };
+  });
 
   return {
     valid: true,
@@ -1311,9 +1434,11 @@ export async function loadZipOrTrzBundle(file: File): Promise<ParseProjectResult
     return { valid: false, stage: 'JSON/ZIP Parse', error: msg, errors: [msg] };
   }
 
-  let trkEntry: JSZip.JSZipObject | null = null;
   const videoEntries: Array<{ path: string; entry: JSZip.JSZipObject }> = [];
   const imageEntries: Array<{ path: string; entry: JSZip.JSZipObject }> = [];
+  const tiffEntries: Array<{ name: string; entry: JSZip.JSZipObject }> = [];
+  let mrawEntry: { path: string; entry: JSZip.JSZipObject } | null = null;
+  let cihEntry: { path: string; entry: JSZip.JSZipObject } | null = null;
   const videoExts = [
     '.mp4',
     '.mov',
@@ -1331,21 +1456,28 @@ export async function loadZipOrTrzBundle(file: File): Promise<ParseProjectResult
     '.mpg',
     '.mpeg',
     '.gif',
+    '.cine',
   ];
   const imageExts = ['.png', '.jpg', '.jpeg', '.webp', '.bmp'];
+
+  const bestProject = await findBestProjectEntryInZip(loadedZip);
+  const trkEntry: JSZip.JSZipObject | null = bestProject ? bestProject.entry : null;
 
   loadedZip.forEach((relPath, entry) => {
     if (entry.dir) return;
     if (/(^|\/)__MACOSX(\/|$)/i.test(relPath)) return;
     const base = relPath.split('/').pop() || '';
     if (base.startsWith('.')) return;
+    if (bestProject && relPath === bestProject.path) return;
     const low = relPath.toLowerCase();
-    if (low.endsWith('project.trk')) {
-      trkEntry = entry;
-    } else if (!trkEntry && (low.endsWith('.trk') || low.endsWith('.json'))) {
-      trkEntry = entry;
+    if (low.endsWith('.mraw') && !mrawEntry) {
+      mrawEntry = { path: relPath, entry };
+    } else if ((low.endsWith('.cih') || low.endsWith('.cihx')) && !cihEntry) {
+      cihEntry = { path: relPath, entry };
     } else if (videoExts.some((ext) => low.endsWith(ext))) {
       videoEntries.push({ path: relPath, entry });
+    } else if (isValidSequenceTiffPath(relPath)) {
+      tiffEntries.push({ name: relPath, entry });
     } else if (imageExts.some((ext) => low.endsWith(ext))) {
       imageEntries.push({ path: relPath, entry });
     }
@@ -1481,6 +1613,27 @@ export async function loadZipOrTrzBundle(file: File): Promise<ParseProjectResult
     };
   }
 
+  // Phase 4: Photron .MRAW + .CIH/.CIHX pair bundled inside a ZIP archive
+  if (mrawEntry && cihEntry) {
+    const mrawFile = await materializeZipEntry(mrawEntry);
+    const cihFile = await materializeZipEntry(cihEntry);
+    return {
+      valid: true,
+      photronPair: { mrawFile, cihFile },
+      archiveFileName: fileName,
+    };
+  }
+
+  // Phase 4: Scientific 8/12/16-bit .TIFF sequence bundled inside a ZIP archive (lazy)
+  if (tiffEntries.length > 0) {
+    tiffEntries.sort((a, b) => naturalCompareFilenames(a.name, b.name));
+    return {
+      valid: true,
+      zipTiffEntries: tiffEntries,
+      archiveFileName: fileName,
+    };
+  }
+
   // Phase 1 preservation: if ZIP contains no .trk/.json and no video, check for a numbered image sequence
   const lazyImageEntries = await filterAndSortZipImageEntries(loadedZip);
   if (lazyImageEntries.length > 0) {
@@ -1493,7 +1646,7 @@ export async function loadZipOrTrzBundle(file: File): Promise<ParseProjectResult
 
   const msg = formatProjectStageError(
     'JSON/ZIP Parse',
-    `Archive "${fileName}" does not contain a valid project.trk, video file, or image sequence.`
+    `Archive "${fileName}" does not contain a valid project.trk, video file, Photron MRAW+CIH pair, or image/TIFF sequence.`
   );
   return {
     valid: false,
@@ -1559,6 +1712,29 @@ export async function ingestWorkstationFile(file: File): Promise<IngestedWorksta
   if (isZipMagic || lowerName.endsWith('.zip') || lowerName.endsWith('.trz')) {
     try {
       const projectResult = await loadZipOrTrzBundle(file);
+      if (projectResult.valid && projectResult.photronPair && !projectResult.data) {
+        return {
+          ...projectResult,
+          kind: 'photron-pair',
+          route: 'zip-photron-pair',
+          photronPair: projectResult.photronPair,
+          archiveFileName: projectResult.archiveFileName || fileName,
+        };
+      }
+      if (
+        projectResult.valid &&
+        projectResult.zipTiffEntries &&
+        projectResult.zipTiffEntries.length > 0 &&
+        !projectResult.data
+      ) {
+        return {
+          ...projectResult,
+          kind: 'tiff-sequence',
+          route: 'zip-tiff-sequence',
+          zipTiffEntries: projectResult.zipTiffEntries,
+          archiveFileName: projectResult.archiveFileName || fileName,
+        };
+      }
       if (
         projectResult.valid &&
         projectResult.zipImageEntries &&
@@ -1615,6 +1791,31 @@ export async function ingestWorkstationFile(file: File): Promise<IngestedWorksta
       leadingText += String.fromCharCode(magicBytes[i]);
     }
     leadingText = leadingText.trimStart();
+  }
+
+  // 1B. Explicitly route raw scientific camera binaries (.cine, .mraw, .tif, .tiff) to video decoder
+  //     before XML/JSON checks so binary files or .cihx XML headers are never treated as OSP Tracker XML.
+  const isCineMagic =
+    magicBytes.length >= 2 && magicBytes[0] === 0x43 && magicBytes[1] === 0x49;
+  const isTiffMagic =
+    magicBytes.length >= 4 &&
+    ((magicBytes[0] === 0x49 && magicBytes[1] === 0x49 && (magicBytes[2] === 0x2a || magicBytes[2] === 0x2b) && magicBytes[3] === 0x00) ||
+      (magicBytes[0] === 0x4d && magicBytes[1] === 0x4d && magicBytes[2] === 0x00 && (magicBytes[3] === 0x2a || magicBytes[3] === 0x2b)));
+  if (
+    isCineMagic ||
+    isTiffMagic ||
+    lowerName.endsWith('.cine') ||
+    lowerName.endsWith('.mraw') ||
+    lowerName.endsWith('.cih') ||
+    lowerName.endsWith('.cihx') ||
+    lowerName.endsWith('.tif') ||
+    lowerName.endsWith('.tiff')
+  ) {
+    return {
+      kind: 'video',
+      route: 'video-decoder',
+      videoFile: file,
+    };
   }
 
   // 2. Check XML magic prefix (`<?xml` or `<object`)
@@ -1909,6 +2110,10 @@ export async function saveWorkspaceMediaToIndexedDB(
   file: File,
   expId?: string
 ): Promise<boolean> {
+  // Mandatory Mod #5: Zero-Copy IndexedDB Guard (> 250 MB raw files stream directly from disk via File.slice())
+  if (shouldBypassIndexedDBCache(file)) {
+    return false;
+  }
   const db = await openWorkspaceIndexedDB();
   if (!db) return false;
   return new Promise((resolve) => {
@@ -2071,16 +2276,38 @@ export async function clearSavedWorkspaceSession(): Promise<void> {
 }
 
 /**
- * Generates kinematic CSV string for all steps across tracks.
+ * Generates kinematic CSV string for ALL tracks, preserving unified `eventTimeSec ?? time`,
+ * track identity (`Track`), and multi-camera source frame columns (`sourceCam1Frame`, `sourceCam2Frame`).
  */
 export function generateKinematicsCSV(tracks: Track[]): string {
-  const activeTrack = tracks[0];
-  if (!activeTrack || activeTrack.steps.length === 0) return 'Frame,Time_s,x_m,y_m\n';
+  const validTracks = (tracks || []).filter((t) => Array.isArray(t.steps) && t.steps.length > 0);
+  if (validTracks.length === 0) {
+    return 'Track,Frame,sourceCam1Frame,sourceCam2Frame,Time_s,x_m,y_m\n';
+  }
 
-  const hasZ = activeTrack.steps.some((s) => s.z !== undefined);
+  const escapeCsvCell = (val: string): string => {
+    if (/[",\n\r]/.test(val)) {
+      return `"${val.replace(/"/g, '""')}"`;
+    }
+    return val;
+  };
+
+  const hasZ = validTracks.some((t) =>
+    t.steps.some(
+      (s) =>
+        s.z !== undefined ||
+        s.sourceCam2Frame !== undefined ||
+        s.cam2Frame !== undefined ||
+        s.cam2Px !== undefined ||
+        s.cam2 !== undefined
+    )
+  );
   const headers = hasZ
     ? [
+        'Track',
         'Frame',
+        'sourceCam1Frame',
+        'sourceCam2Frame',
         'Time_s',
         'x_m',
         'y_m',
@@ -2100,7 +2327,10 @@ export function generateKinematicsCSV(tracks: Track[]): string {
         'accel_mag_mps2',
       ]
     : [
+        'Track',
         'Frame',
+        'sourceCam1Frame',
+        'sourceCam2Frame',
         'Time_s',
         'x_m',
         'y_m',
@@ -2114,48 +2344,61 @@ export function generateKinematicsCSV(tracks: Track[]): string {
         'accel_mag_mps2',
       ];
 
-  const rows = activeTrack.steps.map((rawStep) => {
-    const s = sanitizePointStep(rawStep);
-    const base = [
-      s.frame,
-      s.time.toFixed(5),
-      s.x.toFixed(5),
-      s.y.toFixed(5),
-    ];
-    if (hasZ) {
-      base.push((s.z ?? 0).toFixed(5));
+  const rows: string[] = [];
+  for (const track of validTracks) {
+    const trackLabel = escapeCsvCell(track.name || track.id || 'Track');
+    for (const rawStep of track.steps) {
+      const s = sanitizePointStep(rawStep);
+      const effectiveTime =
+        s.eventTimeSec !== undefined && Number.isFinite(s.eventTimeSec)
+          ? s.eventTimeSec
+          : s.time;
+      const srcCam1 = s.sourceCam1Frame ?? s.frame;
+      const srcCam2 = s.sourceCam2Frame ?? s.cam2Frame;
+      const base: Array<string | number> = [
+        trackLabel,
+        s.frame,
+        srcCam1 !== undefined ? srcCam1 : '',
+        srcCam2 !== undefined ? srcCam2 : '',
+        effectiveTime.toFixed(6),
+        s.x.toFixed(5),
+        s.y.toFixed(5),
+      ];
+      if (hasZ) {
+        base.push((s.z ?? 0).toFixed(5));
+        base.push(
+          s.cam1?.px != null ? s.cam1.px.toString() : s.cam1Px != null ? s.cam1Px.toString() : '',
+          s.cam1?.py != null ? s.cam1.py.toString() : s.cam1Py != null ? s.cam1Py.toString() : '',
+          s.cam2?.px != null ? s.cam2.px.toString() : s.cam2Px != null ? s.cam2Px.toString() : '',
+          s.cam2?.py != null ? s.cam2.py.toString() : s.cam2Py != null ? s.cam2Py.toString() : '',
+          s.triangulationResidual != null
+            ? s.triangulationResidual.toFixed(3)
+            : s.residual != null
+            ? s.residual.toFixed(3)
+            : ''
+        );
+      } else {
+        base.push(s.px.toString(), s.py.toString());
+      }
       base.push(
-        s.cam1?.px != null ? s.cam1.px.toString() : s.cam1Px != null ? s.cam1Px.toString() : '',
-        s.cam1?.py != null ? s.cam1.py.toString() : s.cam1Py != null ? s.cam1Py.toString() : '',
-        s.cam2?.px != null ? s.cam2.px.toString() : s.cam2Px != null ? s.cam2Px.toString() : '',
-        s.cam2?.py != null ? s.cam2.py.toString() : s.cam2Py != null ? s.cam2Py.toString() : '',
-        s.triangulationResidual != null
-          ? s.triangulationResidual.toFixed(3)
-          : s.residual != null
-          ? s.residual.toFixed(3)
-          : ''
+        s.vx != null ? s.vx.toFixed(4) : '',
+        s.vy != null ? s.vy.toFixed(4) : ''
       );
-    } else {
-      base.push(s.px.toString(), s.py.toString());
+      if (hasZ) {
+        base.push(s.vz != null ? s.vz.toFixed(4) : '');
+      }
+      base.push(
+        s.v != null ? s.v.toFixed(4) : '',
+        s.ax != null ? s.ax.toFixed(4) : '',
+        s.ay != null ? s.ay.toFixed(4) : ''
+      );
+      if (hasZ) {
+        base.push(s.az != null ? s.az.toFixed(4) : '');
+      }
+      base.push(s.a != null ? s.a.toFixed(4) : '');
+      rows.push(base.join(','));
     }
-    base.push(
-      s.vx != null ? s.vx.toFixed(4) : '',
-      s.vy != null ? s.vy.toFixed(4) : ''
-    );
-    if (hasZ) {
-      base.push(s.vz != null ? s.vz.toFixed(4) : '');
-    }
-    base.push(
-      s.v != null ? s.v.toFixed(4) : '',
-      s.ax != null ? s.ax.toFixed(4) : '',
-      s.ay != null ? s.ay.toFixed(4) : ''
-    );
-    if (hasZ) {
-      base.push(s.az != null ? s.az.toFixed(4) : '');
-    }
-    base.push(s.a != null ? s.a.toFixed(4) : '');
-    return base.join(',');
-  });
+  }
 
   return [headers.join(','), ...rows].join('\n');
 }
@@ -2251,7 +2494,7 @@ export async function saveProjectToFolderOrBundle(
 
   const buildReadme = (mediaFiles: string[], omitted: string[]): string => {
     const lines = [
-      `Tracker / Open Source Physics – Defense Photogrammetry Project`,
+      `Optical Trajectory & Photogrammetry Project Bundle`,
       `================================================================`,
       `Title:        ${projectData.experimentTitle}`,
       `Date:         ${projectData.timestamp}`,
@@ -2335,18 +2578,25 @@ export async function saveProjectToFolderOrBundle(
     }
   }
 
-  // Fallback: Generate self-contained ZIP bundle containing project.trk + tracking_data.csv + README_PROJECT.txt + optional video (<= 150 MB)
+  // Fallback: Generate self-contained ZIP bundle containing project.trk + tracking_data.csv + README_PROJECT.txt
+  // Uses explicit DEFLATE for text/JSON and explicit STORE (zero-recompression) for binary video entries.
+  // Revision #4: Enforces 400 MB total video RAM guard + 150 MB per-file in-memory ZIP cap.
   const zip = new JSZip();
-  zip.file('project.trk', projectJson);
-  zip.file('tracking_data.csv', csvContent);
+  zip.file('project.trk', projectJson, { compression: 'DEFLATE' });
+  zip.file('tracking_data.csv', csvContent, { compression: 'DEFLATE' });
 
   const MAX_BUNDLE_VIDEO_BYTES = 150 * 1024 * 1024;
+  const ramBudget = checkZipBundleRamBudget(videoFileCam1, videoFileCam2);
   const bundledMediaNames: string[] = [];
   const omittedVideos: string[] = [];
+  let accumulatedZipMediaBytes = 0;
 
   if (videoFileCam1 && nameCam1) {
-    if (videoFileCam1.size <= MAX_BUNDLE_VIDEO_BYTES) {
-      zip.file(nameCam1, videoFileCam1);
+    const withinPerFile = videoFileCam1.size <= MAX_BUNDLE_VIDEO_BYTES;
+    const withinTotalRam = !ramBudget.exceedsRamGuard && accumulatedZipMediaBytes + videoFileCam1.size <= 400 * 1024 * 1024;
+    if (withinPerFile && withinTotalRam) {
+      zip.file(nameCam1, videoFileCam1, { compression: 'STORE' });
+      accumulatedZipMediaBytes += videoFileCam1.size;
       filesWritten.push(nameCam1);
       bundledMediaNames.push(nameCam1);
     } else {
@@ -2356,8 +2606,11 @@ export async function saveProjectToFolderOrBundle(
   }
 
   if (videoFileCam2 && nameCam2) {
-    if (videoFileCam2.size <= MAX_BUNDLE_VIDEO_BYTES) {
-      zip.file(nameCam2, videoFileCam2);
+    const withinPerFile = videoFileCam2.size <= MAX_BUNDLE_VIDEO_BYTES;
+    const withinTotalRam = !ramBudget.exceedsRamGuard && accumulatedZipMediaBytes + videoFileCam2.size <= 400 * 1024 * 1024;
+    if (withinPerFile && withinTotalRam) {
+      zip.file(nameCam2, videoFileCam2, { compression: 'STORE' });
+      accumulatedZipMediaBytes += videoFileCam2.size;
       filesWritten.push(nameCam2);
       bundledMediaNames.push(nameCam2);
     } else {
@@ -2366,7 +2619,9 @@ export async function saveProjectToFolderOrBundle(
     }
   }
 
-  zip.file('README_PROJECT.txt', buildReadme(bundledMediaNames, omittedVideos));
+  zip.file('README_PROJECT.txt', buildReadme(bundledMediaNames, omittedVideos), {
+    compression: 'DEFLATE',
+  });
 
   const blob = await zip.generateAsync({ type: 'blob' });
   const zipFilename = `${safeName}_project_bundle.zip`;
@@ -2375,8 +2630,17 @@ export async function saveProjectToFolderOrBundle(
   const a = document.createElement('a');
   a.href = url;
   a.download = zipFilename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(url);
+  document.body.removeChild(a);
+  setTimeout(() => {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }, 5000);
 
   return {
     savedAsFolder: false,
@@ -2384,5 +2648,6 @@ export async function saveProjectToFolderOrBundle(
     pathOrName: zipFilename,
     filesWritten,
     omittedVideos: omittedVideos.length > 0 ? omittedVideos : undefined,
+    ramGuardTriggered: ramBudget.exceedsRamGuard || undefined,
   };
 }

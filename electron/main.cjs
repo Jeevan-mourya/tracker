@@ -74,6 +74,11 @@ ipcMain.handle('transcode-legacy-video', async (event, payload) => {
     }
 
     const ffmpegBin = resolveBundledFfmpegPath();
+    if (!ffmpegBin || (ffmpegBin !== 'ffmpeg' && !fs.existsSync(ffmpegBin))) {
+      throw new Error(
+        `Bundled offline FFmpeg binary was not found on disk (${ffmpegBin || 'null'}). Verify extraResources/asarUnpack packaging.`
+      );
+    }
 
     event.sender.send('transcode-legacy-video-progress', {
       fileName,
@@ -201,7 +206,7 @@ function createWindow() {
   });
 
   const devUrl = process.env.ELECTRON_START_URL;
-  const distIndex = path.join(__dirname, '..', 'dist', 'index.html');
+  const distIndex = path.join(__dirname, '../dist/index.html');
 
   if (devUrl) {
     mainWindow.loadURL(devUrl);
