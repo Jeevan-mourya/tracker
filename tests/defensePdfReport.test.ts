@@ -21,14 +21,22 @@ import {
   ReportSnapshotItem,
   ReportSnapshotLayout,
   buildReportNarrativePackage,
+  computeSixDofAngularRates,
   createDefaultDefenseReportConfig,
+  resolveVirtualPointClearanceM,
   selectEvenlySpacedFrames,
   selectPhysicalMilestoneFrames,
   selectTelemetryTableRows,
 } from '../src/utils/reportNarrativeBuilder';
 import {
+  REPORT_GRAPH_CATALOG,
+  SPATIAL_3D_VIEW_CATALOG,
   buildDefenseTechnicalPdfBytes,
+  buildExtendedKinematicsTableSpec,
+  buildSixDofExtendedTableSpec,
   buildTelemetryTableSpec,
+  computeTrackSummary,
+  getAvailableReportGraphs,
 } from '../src/utils/generatePdfReport';
 
 // Valid 1x1 blue PNG data URL (RFC 2083 compliant, embeds cleanly in pdf-lib)
@@ -796,5 +804,421 @@ describe('Official Word-Style Defense Technical PDF Engine & Report Builder', ()
     expect(combinedText).not.toMatch(/tracker optical metrology/i);
     expect(combinedText).toContain('Test ID: RANGE-TEST-77 | Generated:');
     expect(combinedText).toContain(`Page ${res.pageCount} of ${res.pageCount}`);
+  });
+
+  it('supports flexible official document authoring (Objective, Test Article, Custom Sections, Conclusions, Custom Signatories, Multi-Track) and complete defense drop-test values', async () => {
+    const cal = makeCalibration();
+    const axes = makeAxes();
+    const trackPrimary = make6DoFTrack(40, 500);
+    const trackSecondary = make3DStereoTrack(30, 500);
+    const clip: ClipSettings = {
+      startFrame: 0,
+      endFrame: 39,
+      stepSize: 1,
+      fps: 500,
+      totalFrames: 40,
+      cameraModel: 'Phantom v2512',
+    };
+
+    const cfg = createDefaultDefenseReportConfig('Mk-82 Wing Pylon Drop Separation Qualification');
+    cfg.documentSubtitle = 'Official Flight Test Qualification Deliverable';
+    cfg.testObjective =
+      'Verify safe aerodynamic separation of inert Mk-82 test article under 1g release conditions with minimum pylon clearance >= 40 mm.';
+    cfg.conclusionsAndRecommendations =
+      'Store achieved clean positive separation with zero structural interference. Recommended for clearance envelope expansion.';
+    cfg.testArticle = {
+      storeDesignation: 'Inert Mk-82 Mod-4',
+      releaseHeightM: '14.2 m AGL',
+      carrierPlatform: 'Static Drop Tower Rig-B',
+      ejectorSystem: 'BRU-32 Twin Ejector',
+      ambientConditions: '22 C, 1013 hPa, 2 kt crosswind',
+      targetSpec: 'Min Pylon Clearance >= 40.0 mm',
+    };
+    cfg.customSections = [
+      {
+        id: 'cs-1',
+        title: 'Range Safety & Optical Sightline Verification',
+        body: 'Dual orthogonal optical towers maintained unobstructed target lock across the full drop corridor.',
+        placement: 'after-exec',
+      },
+      {
+        id: 'cs-2',
+        title: 'Post-Drop Recovery Inspection',
+        body: 'No fin deformation or lug scuffing observed upon recovery pad inspection.',
+        placement: 'before-signoff',
+      },
+    ];
+    cfg.signOffRoles = [
+      { id: 'r1', role: 'Lead Metrology Engineer', name: 'Dr. A. Sharma', date: '2026-11-23' },
+      { id: 'r2', role: 'Flight Test Director', name: 'Col. R. Verma', date: '2026-11-23' },
+      { id: 'r3', role: 'Quality Assurance Officer', name: 'S. Nair', date: '' },
+    ];
+    cfg.includeDropTestSummary = true;
+    cfg.includeExtendedVelocityTable = true;
+    cfg.includeMultiTrackComparison = true;
+
+    const res = await buildDefenseTechnicalPdfBytes({
+      config: cfg,
+      track: trackPrimary,
+      allTracks: [trackPrimary, trackSecondary],
+      clip,
+      calibration: cal,
+      axes,
+      analysisMode: '6DOF',
+      snapshots: [],
+    });
+
+    // Verify full drop-test and 6-DOF narrative tables are populated
+    const summaryLabels = res.narrative.section4SummaryRows.map((r) => r[0]);
+    expect(summaryLabels).toContain('Vx Velocity (m/s)');
+    expect(summaryLabels).toContain('Vy Velocity (m/s)');
+    expect(summaryLabels).toContain('Vz Velocity (m/s)');
+    expect(summaryLabels).toContain('Ax Accel (m/s^2)');
+    expect(summaryLabels).toContain('Load Factor (G)');
+    expect(summaryLabels).toContain('Mach Number (a = 343 m/s)');
+    expect(summaryLabels.some((l) => l.startsWith('Kinetic Energy KE'))).toBe(true);
+
+    const dropLabels = res.narrative.section4DropTestRows.map((r) => r[0]);
+    expect(dropLabels).toContain('Time of Flight / Observation Window');
+    expect(dropLabels).toContain('Initial Release Velocity (t0)');
+    expect(dropLabels).toContain('Terminal / Impact Velocity (t_end)');
+    expect(dropLabels).toContain('Measured Mean Vertical Accel vs. 1g');
+    expect(dropLabels).toContain('6-DOF Peak Angular Rates (Roll / Pitch / Yaw)');
+    expect(dropLabels).toContain('Minimum Store-to-Pylon Virtual Clearance');
+
+    expect(res.narrative.section2TestArticleRows).not.toBeNull();
+    expect(res.narrative.section4MultiTrackRows).toHaveLength(2);
+    expect(res.narrative.section4SixDofRows?.some((r) => r[0].includes('Pitch Rate'))).toBe(true);
+
+    // Inspect decompressed PDF text to verify custom official content rendered cleanly
+    const doc = await PDFDocument.load(res.pdfBytes);
+    expect(doc.getPageCount()).toBe(res.pageCount);
+    const decodePdfHexTj = (streamStr: string): string => {
+      const chunks: string[] = [];
+      const hexRe = /<([0-9A-Fa-f]+)>\s*Tj/g;
+      let m: RegExpExecArray | null;
+      while ((m = hexRe.exec(streamStr)) !== null) {
+        chunks.push(Buffer.from(m[1], 'hex').toString('latin1'));
+      }
+      return chunks.join('\n');
+    };
+    const allTextParts: string[] = [];
+    for (const [, obj] of doc.context.enumerateIndirectObjects()) {
+      if (obj instanceof PDFRawStream) {
+        const filter = obj.dict.get(PDFName.of('Filter'));
+        const bytes = obj.getContents();
+        let rawStr = '';
+        if (filter && filter.toString().includes('FlateDecode')) {
+          try {
+            rawStr = inflateSync(Buffer.from(bytes)).toString('latin1');
+          } catch {
+            // skip image streams
+          }
+        } else {
+          rawStr = Buffer.from(bytes).toString('latin1');
+        }
+        if (rawStr) allTextParts.push(decodePdfHexTj(rawStr));
+      }
+    }
+    const fullText = allTextParts.join('\n');
+    expect(fullText).toContain('Inert Mk-82 Mod-4');
+    expect(fullText).toContain('Range Safety & Optical Sightline Verification');
+    expect(fullText).toContain('Post-Drop Recovery Inspection');
+    expect(fullText).toContain('Flight Test Director');
+    expect(fullText).toContain('Col. R. Verma');
+    expect(fullText).toContain('Table 6.2:');
+    expect(fullText).not.toMatch(/trackeye/i);
+  });
+
+  it('guards drop-test summary & telemetry tables against NaN/rejected/monocular steps and exposes complete graph & 5-angle 3D catalogs', () => {
+    const base3D = make3DStereoTrack(12, 1000);
+    // Inject a rejected DLT point (NaN) at the end and a monocular-only point in the middle
+    base3D.steps[5] = {
+      ...base3D.steps[5],
+      isMonocularOnly: true,
+      z: undefined,
+      vz: undefined,
+      az: undefined,
+      eventTimeSec: 0.0052,
+    };
+    base3D.steps.push({
+      frame: 12,
+      time: 0.012,
+      eventTimeSec: 0.012,
+      px: 220,
+      py: 300,
+      x: Number.NaN,
+      y: Number.NaN,
+      z: Number.NaN,
+      rejected: true,
+    });
+
+    const summary = computeTrackSummary(base3D, 1000, true);
+    expect(summary).not.toBeNull();
+    expect(Number.isFinite(summary!.totalDisplacement)).toBe(true);
+    expect(Number.isFinite(summary!.maxVelocity)).toBe(true);
+    expect(Number.isFinite(summary!.pathLength!)).toBe(true);
+    expect(summary!.rejectedStepCount).toBe(1);
+    expect(summary!.monocularStepCount).toBe(1);
+
+    const rows = selectTelemetryTableRows({
+      steps: base3D.steps,
+      mode: 'complete',
+      analysisMode: '3D',
+    });
+    const spec3D = buildTelemetryTableSpec('3D', rows);
+    // 3D residual column must be Res (px) and NOT multiplied by 1000
+    expect(spec3D.columns.some((c) => c.header === 'Res (px)')).toBe(true);
+    // Monocular row (index 5) must show '--' for Z and [MONO] tag, and use eventTimeSec 0.0052
+    expect(spec3D.rows[5][0]).toContain('[MONO]');
+    expect(spec3D.rows[5][1]).toBe('0.0052');
+    expect(spec3D.rows[5][4]).toBe('--');
+    // Rejected row (last) must show '--' for X, Y, Z and [REJ] tag (never NaN)
+    const rejRow = spec3D.rows[spec3D.rows.length - 1];
+    expect(rejRow[0]).toContain('[REJ]');
+    expect(rejRow[2]).toBe('--');
+    expect(rejRow[3]).toBe('--');
+    expect(rejRow[4]).toBe('--');
+    expect(spec3D.rows.flat().join(' ')).not.toContain('NaN');
+
+    // Table 6.2 Extended Kinematics column widths must strictly sum to CONTENT_WIDTH_PT in all modes
+    for (const mode of ['2D', '3D', '6DOF'] as const) {
+      const extSpec = buildExtendedKinematicsTableSpec(mode, rows, 4.2);
+      const totalW = extSpec.columns.reduce((acc, c) => acc + c.width, 0);
+      expect(Math.abs(totalW - CONTENT_WIDTH_PT)).toBeLessThan(0.01);
+      expect(extSpec.rows.flat().join(' ')).not.toContain('NaN');
+    }
+
+    // Verify full 14-graph catalog & 7-angle 3D multi-view catalog coverage
+    expect(REPORT_GRAPH_CATALOG.length).toBe(14);
+    expect(getAvailableReportGraphs('2D', make2DTrack(10, 500)).length).toBe(9);
+    // Track with reprojectionRMSE + virtualPoints + 6-DOF attitude unlocks all 14 presets
+    const rich6Dof = make6DoFTrack(10, 500);
+    rich6Dof.steps.forEach((s) => {
+      s.reprojectionRMSE = 0.42;
+    });
+    expect(getAvailableReportGraphs('6DOF', rich6Dof).length).toBe(14);
+    expect(SPATIAL_3D_VIEW_CATALOG.map((v) => v.id)).toEqual([
+      'isometric',
+      'oblique-rear',
+      'oblique-front-left',
+      'high-oblique',
+      'front-xy',
+      'side-zy',
+      'top-xz',
+    ]);
+  });
+
+  it('reads canonical clearanceM & virtualPoint names, computes 6-DOF angular accelerations/Table 4.4/Table 6.3, merges 3D & 2D figures independently, and renders full official document chrome', async () => {
+    // Build a realistic 6-DOF store separation track using canonical src/types.ts fields
+    const steps: PointStep[] = Array.from({ length: 30 }, (_, i) => {
+      const t = i / 500;
+      const rollDeg = 4.0 * Math.sin(20 * t);
+      const pitchDeg = -14.0 * Math.sin(15 * t);
+      const yawDeg = 3.5 * t * 10;
+      const finClrM = i === 12 ? 0.0365 : 0.14 + Math.abs(i - 12) * 0.012;
+      const noseClrM = 0.22 + i * 0.008;
+      return {
+        frame: i,
+        time: t,
+        eventTimeSec: t,
+        px: 200 + i * 3,
+        py: 180 + i * 4,
+        x: -0.3 * t,
+        y: 0.05 * t,
+        z: 4.905 * t * t,
+        vx: -0.3,
+        vy: 0.05,
+        vz: 9.81 * t,
+        v: Math.hypot(-0.3, 0.05, 9.81 * t),
+        ax: 0,
+        ay: 0,
+        az: 9.81,
+        a: 9.81,
+        roll: rollDeg,
+        rollDeg,
+        pitch: pitchDeg,
+        elevationDeg: pitchDeg,
+        yaw: yawDeg,
+        azimuthDeg: yawDeg,
+        omegaRoll: 80 * Math.cos(20 * t),
+        omegaPitch: -210 * Math.cos(15 * t),
+        omegaYaw: 35,
+        alphaRoll: -1600 * Math.sin(20 * t),
+        alphaPitch: 3150 * Math.sin(15 * t),
+        alphaYaw: 0,
+        reprojectionRMSE: i === 18 ? 1.85 : 0.42,
+        sigmaX: 0.0012,
+        sigmaY: 0.0014,
+        sigmaZ: 0.0028,
+        sigmaRoll: 0.22,
+        sigmaPitch: 0.18,
+        sigmaYaw: 0.25,
+        virtualPoints: {
+          vp_nose: {
+            name: 'Nose Fuze Tip',
+            x: 0.9,
+            y: 0,
+            z: 0.1 + i * 0.01,
+            clearanceM: noseClrM,
+          },
+          vp_aft_fin: {
+            name: 'Aft Upper Stabilizer Fin',
+            x: -0.95,
+            y: 0.12,
+            z: 0.05 + i * 0.01,
+            clearanceM: finClrM,
+          },
+        },
+      };
+    });
+    const canonical6DofTrack: Track = {
+      id: 'trk-canon-6dof',
+      name: 'Store Separation Canonical 6-DOF',
+      color: '#0F172A',
+      mass: 227.0,
+      steps,
+      visible: true,
+    };
+
+    // 1. Verify resolveVirtualPointClearanceM prefers canonical clearanceM over norm(x,y,z)
+    expect(resolveVirtualPointClearanceM(steps[12].virtualPoints!.vp_aft_fin)).toBeCloseTo(0.0365, 5);
+
+    // 2. Verify computeSixDofAngularRates returns angular accelerations and uses solver alpha* when provided
+    const angStats = computeSixDofAngularRates(steps);
+    expect(angStats.maxPitchRate).toBeGreaterThan(150);
+    expect(angStats.maxPitchAccel).toBeGreaterThan(1000);
+    expect(angStats.pitchAccels).toHaveLength(steps.length);
+
+    // 3. Verify Table 6.3 column widths sum strictly to CONTENT_WIDTH_PT
+    const selRows = selectTelemetryTableRows({
+      steps,
+      mode: 'summary-25',
+      analysisMode: '6DOF',
+    });
+    const spec63 = buildSixDofExtendedTableSpec(steps, selRows);
+    const totalW63 = spec63.columns.reduce((acc, c) => acc + c.width, 0);
+    expect(Math.abs(totalW63 - CONTENT_WIDTH_PT)).toBeLessThan(0.01);
+    expect(spec63.rows.flat().join(' ')).not.toContain('NaN');
+    expect(spec63.rows.some((r) => r[9] === '36.5')).toBe(true); // 0.0365 m -> 36.5 mm
+
+    // 4. Verify full official document authoring + independent 3D/2D figure merging
+    const cfg = createDefaultDefenseReportConfig('Official Wing-Pylon Store Separation Report');
+    cfg.programOrContract = 'CONTRACT-DRDO-2026-SEP-04';
+    cfg.distributionStatement = 'DISTRIBUTION STATEMENT C: Authorized for defense range personnel only.';
+    cfg.organizationLogoDataUrl = VALID_PNG_1X1;
+    cfg.executiveSummaryOverride =
+      'Custom analyst executive summary confirming 36.5 mm minimum Aft Upper Stabilizer Fin clearance.';
+    cfg.referencesAndStandards =
+      'MIL-HDBK-1763 Aircraft/Stores Compatibility\nIRIG Standard 200-04 Time Code Formats';
+    cfg.revisionHistory = [
+      { id: 'rev-1', revision: 'Rev 1.0', date: '2026-11-20', author: 'Dr. A. Sharma', description: 'Initial draft release' },
+      { id: 'rev-2', revision: 'Rev 1.1', date: '2026-11-24', author: 'Col. R. Verma', description: 'Approved final 6-DOF clearance table' },
+    ];
+    cfg.customSections = [
+      { id: 'c1', title: 'Custom After Exec', body: 'Body 1.', placement: 'after-exec' },
+      { id: 'c2', title: 'Custom After Config', body: 'Body 2.', placement: 'after-config' },
+      { id: 'c3', title: 'Custom After Calibration', body: 'Body 3.', placement: 'after-calibration' },
+      { id: 'c4', title: 'Custom After Kinematics', body: 'Body 4.', placement: 'after-kinematics' },
+      { id: 'c5', title: 'Custom Before Signoff', body: 'Body 5.', placement: 'before-signoff' },
+    ];
+    cfg.includeSixDofExtendedTable = true;
+
+    // Pass 1 curated spatial-3d snap AND 1 auto trajectory-graph snap -> BOTH must appear in Section 4.3!
+    const curated3DOnly: ReportSnapshotItem[] = [
+      {
+        id: 'curated-3d-only',
+        dataUrl: VALID_PNG_1X1,
+        mimeType: 'image/png',
+        kind: 'spatial-3d',
+        title: 'Custom Az 60 El 35 View',
+        caption: 'Curated 3D camera angle should not suppress auto 2D graphs.',
+        included: true,
+        layout: 'pair-2up',
+      },
+    ];
+    const auto2DGraph: ReportSnapshotItem[] = [
+      {
+        id: 'auto-2d-graph',
+        dataUrl: VALID_PNG_1X1,
+        mimeType: 'image/png',
+        kind: 'trajectory-graph',
+        title: 'Auto Velocity Plot',
+        caption: 'Must remain included alongside curated 3D view.',
+        included: true,
+        layout: 'pair-2up',
+      },
+    ];
+
+    const res = await buildDefenseTechnicalPdfBytes({
+      config: cfg,
+      track: canonical6DofTrack,
+      clip: { startFrame: 0, endFrame: 29, stepSize: 1, fps: 500, totalFrames: 30 },
+      calibration: makeCalibration(),
+      axes: makeAxes(),
+      analysisMode: '6DOF',
+      snapshots: curated3DOnly,
+      autoGraphSnapshots: auto2DGraph,
+    });
+
+    // Independent kind merge: 1 curated spatial-3d + 1 auto trajectory-graph = 2 Section 4 figures
+    expect(res.section4FigureCount).toBe(2);
+    // Table 4.4 clearance envelope populated with human-readable virtual point names
+    expect(res.narrative.section4ClearanceEnvelopeRows).toHaveLength(2);
+    expect(res.narrative.section4ClearanceEnvelopeRows![0][0]).toBe('Aft Upper Stabilizer Fin');
+    expect(res.narrative.minClearanceMeters).toBeCloseTo(0.0365, 4);
+    expect(res.narrative.minClearanceFrame).toBe(12);
+    // Table 4.3 6-DOF rows include angular accelerations, PnP RMSE, and SE(3) 1-sigma bounds
+    const sixDofLabels = res.narrative.section4SixDofRows!.map((r) => r[0]);
+    expect(sixDofLabels).toContain('Pitch Accel alpha_theta (deg/s^2)');
+    expect(sixDofLabels).toContain('PnP Reprojection RMSE (px)');
+    expect(sixDofLabels).toContain('SE(3) 1-Sigma Pos. RSS (mm)');
+    expect(sixDofLabels).toContain('SE(3) 1-Sigma Max Att. (deg)');
+
+    // Verify rendered PDF text contains all official sections, Table 4.4, Table 6.3, and zero TrackEye strings
+    const doc = await PDFDocument.load(res.pdfBytes);
+    expect(doc.getPageCount()).toBe(res.pageCount);
+    const decodePdfHexTj = (streamStr: string): string => {
+      const chunks: string[] = [];
+      const hexRe = /<([0-9A-Fa-f]+)>\s*Tj/g;
+      let m: RegExpExecArray | null;
+      while ((m = hexRe.exec(streamStr)) !== null) {
+        chunks.push(Buffer.from(m[1], 'hex').toString('latin1'));
+      }
+      return chunks.join('\n');
+    };
+    const parts: string[] = [];
+    for (const [, obj] of doc.context.enumerateIndirectObjects()) {
+      if (obj instanceof PDFRawStream) {
+        const filter = obj.dict.get(PDFName.of('Filter'));
+        const bytes = obj.getContents();
+        let rawStr = '';
+        if (filter && filter.toString().includes('FlateDecode')) {
+          try {
+            rawStr = inflateSync(Buffer.from(bytes)).toString('latin1');
+          } catch {
+            // skip image streams
+          }
+        } else {
+          rawStr = Buffer.from(bytes).toString('latin1');
+        }
+        if (rawStr) parts.push(decodePdfHexTj(rawStr));
+      }
+    }
+    const text = parts.join('\n');
+    expect(text).toContain('CONTRACT-DRDO-2026-SEP-04');
+    expect(text).toContain('DISTRIBUTION STATEMENT C');
+    expect(text).toContain('Custom analyst executive summary');
+    expect(text).toContain('Table 4.4:');
+    expect(text).toContain('Aft Upper Stabilizer Fin');
+    expect(text).toContain('Table 6.3:');
+    expect(text).toContain('MIL-HDBK-1763');
+    expect(text).toContain('Rev 1.1');
+    expect(text).toContain('Custom After Exec');
+    expect(text).toContain('Custom After Config');
+    expect(text).toContain('Custom After Calibration');
+    expect(text).toContain('Custom After Kinematics');
+    expect(text).toContain('Custom Before Signoff');
+    expect(text).not.toMatch(/trackeye/i);
   });
 });

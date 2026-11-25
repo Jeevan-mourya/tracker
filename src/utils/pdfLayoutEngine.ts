@@ -348,6 +348,11 @@ export class WordPdfDocumentEngine {
     });
   }
 
+  public async addEmbeddedLogo(dataUrl?: string | null): Promise<PDFImage | null> {
+    if (!dataUrl) return null;
+    return this.embedImageSafe(dataUrl);
+  }
+
   /**
    * Option 1 (Default): Compact Official Word Title Block on Page 1.
    * Pure white paper, crisp black typography, zero dark header boxes.
@@ -357,10 +362,12 @@ export class WordPdfDocumentEngine {
     documentTitle: string;
     subtitle: string;
     metaRows: Array<[string, string, string, string]>;
+    logoImage?: PDFImage | null;
+    distributionStatement?: string;
   }): void {
     const page = this.currentPage;
 
-    // Top classification marking line (centered, 9 pt bold)
+    // Top classification marking line (centered, 8.5 pt bold)
     if (params.classification) {
       const cls = sanitizeWinAnsiAscii(params.classification).toUpperCase();
       const clsW = this.fontBold.widthOfTextAtSize(cls, 8.5);
@@ -374,8 +381,32 @@ export class WordPdfDocumentEngine {
       this.cursorY -= 16;
     }
 
+    const headerTopY = this.cursorY;
+    let logoReservedW = 0;
+    let logoBottomY = headerTopY;
+
+    if (params.logoImage && params.logoImage.width > 0 && params.logoImage.height > 0) {
+      const maxLogoW = 76;
+      const maxLogoH = 44;
+      const scale = Math.min(maxLogoW / params.logoImage.width, maxLogoH / params.logoImage.height);
+      const drawW = params.logoImage.width * scale;
+      const drawH = params.logoImage.height * scale;
+      const drawX = MARGIN_X_PT + CONTENT_WIDTH_PT - drawW;
+      const drawY = headerTopY + 10 - drawH;
+      page.drawImage(params.logoImage, {
+        x: drawX,
+        y: drawY,
+        width: drawW,
+        height: drawH,
+      });
+      logoReservedW = drawW + 14;
+      logoBottomY = drawY - 4;
+    }
+
+    const titleWrapW = Math.max(180, CONTENT_WIDTH_PT - logoReservedW);
+
     // Main Document Title (18 pt Bold #000000, wrapped safely)
-    const titleLines = this.wrapText(params.documentTitle, this.fontBold, 18, CONTENT_WIDTH_PT);
+    const titleLines = this.wrapText(params.documentTitle, this.fontBold, 18, titleWrapW);
     for (const line of titleLines) {
       this.drawSafeText(page, line, {
         x: MARGIN_X_PT,
@@ -389,7 +420,7 @@ export class WordPdfDocumentEngine {
 
     // Subtitle (10 pt Italic #555555)
     if (params.subtitle) {
-      const subLines = this.wrapText(params.subtitle, this.fontItalic, 10, CONTENT_WIDTH_PT);
+      const subLines = this.wrapText(params.subtitle, this.fontItalic, 10, titleWrapW);
       for (const line of subLines) {
         this.drawSafeText(page, line, {
           x: MARGIN_X_PT,
@@ -400,6 +431,10 @@ export class WordPdfDocumentEngine {
         });
         this.cursorY -= 13;
       }
+    }
+
+    if (logoReservedW > 0) {
+      this.cursorY = Math.min(this.cursorY, logoBottomY);
     }
 
     // Crisp 1.0 pt black title rule
@@ -481,7 +516,40 @@ export class WordPdfDocumentEngine {
       this.cursorY = rowBottom;
     }
 
-    this.cursorY -= 12;
+    this.cursorY -= 8;
+
+    if (params.distributionStatement && params.distributionStatement.trim().length > 0) {
+      const distLines = this.wrapText(
+        `DISTRIBUTION / HANDLING: ${params.distributionStatement.trim()}`,
+        this.fontRegular,
+        8.2,
+        CONTENT_WIDTH_PT - 14
+      );
+      const distH = Math.max(18, distLines.length * 11 + 8);
+      page.drawRectangle({
+        x: MARGIN_X_PT,
+        y: this.cursorY - distH,
+        width: CONTENT_WIDTH_PT,
+        height: distH,
+        color: WORD_COLORS.zebraTint,
+        borderColor: WORD_COLORS.borderLight,
+        borderWidth: 0.5,
+      });
+      let dy = this.cursorY - 12;
+      for (const dl of distLines) {
+        this.drawSafeText(page, dl, {
+          x: MARGIN_X_PT + 7,
+          y: dy,
+          size: 8.2,
+          font: this.fontRegular,
+          color: WORD_COLORS.textDark,
+        });
+        dy -= 11;
+      }
+      this.cursorY -= distH + 8;
+    } else {
+      this.cursorY -= 4;
+    }
   }
 
   /**
@@ -499,6 +567,9 @@ export class WordPdfDocumentEngine {
     testDate: string;
     analysisModeLabel: string;
     verdictSummary: string;
+    programOrContract?: string;
+    distributionStatement?: string;
+    logoImage?: PDFImage | null;
   }): void {
     this.hasDedicatedCover = true;
     const page = this.currentPage;
@@ -513,6 +584,21 @@ export class WordPdfDocumentEngine {
       font: this.fontBold,
       color: WORD_COLORS.black,
     });
+
+    // Optional Organization Logo / Crest above top double rule
+    if (params.logoImage && params.logoImage.width > 0 && params.logoImage.height > 0) {
+      const maxW = 110;
+      const maxH = 44;
+      const scale = Math.min(maxW / params.logoImage.width, maxH / params.logoImage.height);
+      const drawW = params.logoImage.width * scale;
+      const drawH = params.logoImage.height * scale;
+      page.drawImage(params.logoImage, {
+        x: MARGIN_X_PT + CONTENT_WIDTH_PT - drawW,
+        y: A4_HEIGHT_PT - 104,
+        width: drawW,
+        height: drawH,
+      });
+    }
 
     // Top formal double hairline
     page.drawLine({
@@ -605,25 +691,62 @@ export class WordPdfDocumentEngine {
     }
 
     // Formal Document Control Table anchored in lower third of cover
-    this.cursorY = Math.min(y - boxH - 36, 320);
+    const coverRows: string[][] = [
+      ['Test ID / Trial Code', params.testId],
+      ...(params.programOrContract?.trim()
+        ? [['Program / Contract Ref.', params.programOrContract.trim()]]
+        : []),
+      ['Analysis Methodology', params.analysisModeLabel],
+      ['Test Facility / Range', params.facility],
+      ['Prepared By (Analyst)', params.author],
+      ['Reviewed By (Range Safety)', params.reviewer],
+      ['Test / Report Date', params.testDate],
+      ['Classification / Distribution', params.classification],
+    ];
+    this.cursorY = Math.min(y - boxH - 28, 345);
     this.addTable({
       columns: [
         { header: 'Document Control Field', width: 165, align: 'left' },
         { header: 'Recorded Trial Specification', width: CONTENT_WIDTH_PT - 165, align: 'left' },
       ],
-      rows: [
-        ['Test ID / Trial Code', params.testId],
-        ['Analysis Methodology', params.analysisModeLabel],
-        ['Test Facility / Range', params.facility],
-        ['Prepared By (Analyst)', params.author],
-        ['Reviewed By (Range Safety)', params.reviewer],
-        ['Test / Report Date', params.testDate],
-        ['Classification / Distribution', params.classification],
-      ],
-      fontSize: 9.5,
-      headerFontSize: 9,
-      rowPaddingY: 5,
+      rows: coverRows,
+      fontSize: 9.2,
+      headerFontSize: 8.8,
+      rowPaddingY: 4.5,
     });
+
+    if (params.distributionStatement && params.distributionStatement.trim().length > 0) {
+      const distLines = this.wrapText(
+        `DISTRIBUTION STATEMENT: ${params.distributionStatement.trim()}`,
+        this.fontRegular,
+        8.3,
+        CONTENT_WIDTH_PT - 16
+      );
+      const distH = Math.max(20, distLines.length * 11 + 10);
+      const boxTop = Math.min(this.cursorY, 130);
+      if (boxTop - distH > 62) {
+        page.drawRectangle({
+          x: MARGIN_X_PT,
+          y: boxTop - distH,
+          width: CONTENT_WIDTH_PT,
+          height: distH,
+          color: WORD_COLORS.zebraTint,
+          borderColor: WORD_COLORS.borderLight,
+          borderWidth: 0.5,
+        });
+        let dy = boxTop - 13;
+        for (const dl of distLines) {
+          this.drawSafeText(page, dl, {
+            x: MARGIN_X_PT + 8,
+            y: dy,
+            size: 8.3,
+            font: this.fontRegular,
+            color: WORD_COLORS.textDark,
+          });
+          dy -= 11;
+        }
+      }
+    }
 
     // Bottom classification marking on cover
     const clsBottomW = this.fontBold.widthOfTextAtSize(cls, 9.5);
@@ -1197,7 +1320,29 @@ export class WordPdfDocumentEngine {
     reviewer: string;
     facility: string;
     dateStr: string;
+    customRoles?: Array<{ role: string; name: string; date?: string }>;
   }): void {
+    const customRows =
+      params.customRoles && params.customRoles.length > 0
+        ? params.customRoles
+            .filter((r) => (r.role && r.role.trim()) || (r.name && r.name.trim()))
+            .map((r) => [
+              r.role?.trim() || 'Signatory Authority',
+              r.name?.trim() || '',
+              '',
+              r.date !== undefined ? r.date : '',
+            ])
+        : [];
+
+    const rows =
+      customRows.length > 0
+        ? customRows
+        : [
+            ['Prepared By (Analyst)', params.author || 'Optical Metrology Engineer', '', params.dateStr],
+            ['Reviewed By (Range Safety Officer)', params.reviewer || 'Range Safety Authority', '', ''],
+            ['Facility / Issuing Authority', params.facility || 'Optical Test Range', '', ''],
+          ];
+
     this.addTable({
       columns: [
         { header: 'Role / Authority', width: 130, align: 'left' },
@@ -1205,11 +1350,7 @@ export class WordPdfDocumentEngine {
         { header: 'Signature', width: 116, align: 'left' },
         { header: 'Date', width: 70, align: 'center', mono: true },
       ],
-      rows: [
-        ['Prepared By (Analyst)', params.author || 'Optical Metrology Engineer', '', params.dateStr],
-        ['Reviewed By (Range Safety Officer)', params.reviewer || 'Range Safety Authority', '', ''],
-        ['Facility / Issuing Authority', params.facility || 'Optical Test Range', '', ''],
-      ],
+      rows,
       fontSize: 8.8,
       headerFontSize: 8.5,
       rowPaddingY: 8,

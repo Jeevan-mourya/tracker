@@ -29,10 +29,16 @@ import {
 import type { UnifiedFrameMetadata } from '../video/unifiedFrameSource';
 import {
   DefenseReportConfig,
+  ReportCustomSection,
+  ReportCustomSectionPlacement,
+  ReportGraphPresetId,
   ReportMediaSummary,
+  ReportRevisionEntry,
+  ReportSignOffRole,
   ReportSnapshotItem,
   ReportSnapshotKind,
   ReportSnapshotLayout,
+  Spatial3DViewPreset,
   TelemetryTableMode,
   buildReportNarrativePackage,
   createDefaultDefenseReportConfig,
@@ -42,8 +48,13 @@ import {
   selectTelemetryTableRows,
 } from '../utils/reportNarrativeBuilder';
 import {
+  SPATIAL_3D_VIEW_CATALOG,
   buildDefaultPublicationGraphSnapshots,
   downloadDefenseTechnicalPdf,
+  generate3DMultiViewSnapshots,
+  generateCustom3DViewSnapshot,
+  generateSelectedTestGraphs,
+  getAvailableReportGraphs,
 } from '../utils/generatePdfReport';
 import {
   loadReportConfigDefaults,
@@ -173,7 +184,26 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string>('');
+  const [selectedGraphPresets, setSelectedGraphPresets] = useState<ReportGraphPresetId[]>([
+    'trajectory-yx',
+    'position-xyz-time',
+    'speed-time',
+    'velocity-components-time',
+    'accel-gforce-time',
+    'energy-mach-time',
+  ]);
+  const [selected3DViews, setSelected3DViews] = useState<Spatial3DViewPreset[]>([
+    'isometric',
+    'front-xy',
+    'side-zy',
+    'top-xz',
+  ]);
+  const [custom3DAzimuth, setCustom3DAzimuth] = useState<number>(60);
+  const [custom3DElevation, setCustom3DElevation] = useState<number>(28);
+  const [showCustom3DBuilder, setShowCustom3DBuilder] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const templateInputRef = useRef<HTMLInputElement | null>(null);
 
   // Sync selected track if active track changes while modal is closed/opened
   React.useEffect(() => {
@@ -204,9 +234,73 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
     );
   }, [tracks, selectedTrackId, activeTrackId]);
 
+  const availableGraphs = useMemo(
+    () => getAvailableReportGraphs(analysisMode, activeTrack),
+    [analysisMode, activeTrack]
+  );
+
+  const has3DData = useMemo(
+    () =>
+      analysisMode === '3D' ||
+      analysisMode === '6DOF' ||
+      (activeTrack.steps || []).some((s) => s.z !== undefined && Number.isFinite(s.z)),
+    [analysisMode, activeTrack.steps]
+  );
+
+  const has6DofData = useMemo(
+    () =>
+      analysisMode === '6DOF' ||
+      (activeTrack.steps || []).some(
+        (s) =>
+          (typeof s.rollDeg === 'number' && Number.isFinite(s.rollDeg)) ||
+          (typeof s.pitch === 'number' && Number.isFinite(s.pitch))
+      ),
+    [analysisMode, activeTrack.steps]
+  );
+
+  const custom3DPreviewUrl = useMemo(() => {
+    if (!showCustom3DBuilder || !has3DData) return null;
+    const snap = generateCustom3DViewSnapshot({
+      track: activeTrack,
+      triangulation,
+      azimuthDeg: custom3DAzimuth,
+      elevationDeg: custom3DElevation,
+      analysisMode,
+      graphConfig,
+      width: 560,
+      height: 320,
+    });
+    return snap?.dataUrl || null;
+  }, [
+    showCustom3DBuilder,
+    has3DData,
+    activeTrack,
+    triangulation,
+    custom3DAzimuth,
+    custom3DElevation,
+    analysisMode,
+    graphConfig,
+  ]);
+
+  // Ensure 6-DOF presets are pre-checked automatically when entering 6-DOF mode or 6-DOF data is present
+  React.useEffect(() => {
+    if (analysisMode === '6DOF' || has6DofData) {
+      setSelectedGraphPresets((prev) => {
+        const set = new Set<ReportGraphPresetId>(prev);
+        set.add('attitude-rpy-time');
+        set.add('angular-rates-time');
+        set.add('angular-accel-time');
+        set.add('reproj-uncertainty-time');
+        set.add('clearance-time');
+        return Array.from(set);
+      });
+    }
+  }, [analysisMode, has6DofData]);
+
   const liveNarrative = useMemo(() => {
     return buildReportNarrativePackage({
       track: activeTrack,
+      allTracks: tracks,
       clip,
       calibration,
       axes,
@@ -214,11 +308,13 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
       triangulation,
       graphConfig,
       media,
+      testArticle: config.testArticle,
       frameMetaCam1,
       frameMetaCam2,
     });
   }, [
     activeTrack,
+    tracks,
     clip,
     calibration,
     axes,
@@ -226,6 +322,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
     triangulation,
     graphConfig,
     media,
+    config.testArticle,
     frameMetaCam1,
     frameMetaCam2,
   ]);
@@ -282,6 +379,283 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
       ...prev,
       sections: { ...prev.sections, [key]: checked },
     }));
+  };
+
+  const updateTestArticle = (
+    key: keyof NonNullable<DefenseReportConfig['testArticle']>,
+    value: string
+  ) => {
+    setConfig((prev) => ({
+      ...prev,
+      testArticle: { ...(prev.testArticle || {}), [key]: value },
+    }));
+  };
+
+  const handleAddCustomSection = () => {
+    const newSec: ReportCustomSection = {
+      id: `custom-sec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: 'Test Methodology & Special Conditions',
+      body: '',
+      placement: 'after-exec',
+    };
+    setConfig((prev) => ({
+      ...prev,
+      customSections: [...(prev.customSections || []), newSec],
+    }));
+  };
+
+  const handleUpdateCustomSection = (id: string, patch: Partial<ReportCustomSection>) => {
+    setConfig((prev) => ({
+      ...prev,
+      customSections: (prev.customSections || []).map((cs) =>
+        cs.id === id ? { ...cs, ...patch } : cs
+      ),
+    }));
+  };
+
+  const handleRemoveCustomSection = (id: string) => {
+    setConfig((prev) => ({
+      ...prev,
+      customSections: (prev.customSections || []).filter((cs) => cs.id !== id),
+    }));
+  };
+
+  const handleMoveCustomSection = (id: string, dir: 'up' | 'down') => {
+    setConfig((prev) => {
+      const list = [...(prev.customSections || [])];
+      const idx = list.findIndex((cs) => cs.id === id);
+      if (idx < 0) return prev;
+      const target = dir === 'up' ? idx - 1 : idx + 1;
+      if (target < 0 || target >= list.length) return prev;
+      const tmp = list[idx];
+      list[idx] = list[target];
+      list[target] = tmp;
+      return { ...prev, customSections: list };
+    });
+  };
+
+  const handleAddRevisionEntry = () => {
+    const newRev: ReportRevisionEntry = {
+      id: `rev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      revision: config.revision || 'Rev 1.0',
+      date: config.testDate || new Date().toISOString().slice(0, 10),
+      author: config.author || 'Optical Metrology Analyst',
+      description: 'Initial official test data release',
+    };
+    setConfig((prev) => ({
+      ...prev,
+      revisionHistory: [...(prev.revisionHistory || []), newRev],
+    }));
+  };
+
+  const handleUpdateRevisionEntry = (id: string, patch: Partial<ReportRevisionEntry>) => {
+    setConfig((prev) => ({
+      ...prev,
+      revisionHistory: (prev.revisionHistory || []).map((r) => (r.id === id ? { ...r, ...patch } : r)),
+    }));
+  };
+
+  const handleRemoveRevisionEntry = (id: string) => {
+    setConfig((prev) => ({
+      ...prev,
+      revisionHistory: (prev.revisionHistory || []).filter((r) => r.id !== id),
+    }));
+  };
+
+  const handleLogoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErrorMessage('');
+    normalizeExternalImageFile(file, 480, 0.92).then((normalized) => {
+      if (normalized) {
+        setConfig((prev) => ({ ...prev, organizationLogoDataUrl: normalized.dataUrl }));
+        setStatusMessage(`Loaded organization emblem (${file.name}) for report header/cover.`);
+      } else {
+        setErrorMessage('Could not decode organization logo file. Use PNG or JPG.');
+      }
+    });
+    e.target.value = '';
+  };
+
+  const handleExportTemplateJson = () => {
+    const { organizationLogoDataUrl: _omitLogo, ...serializableConfig } = config;
+    const payload = {
+      format: 'official-report-template-v1',
+      exportedAt: new Date().toISOString(),
+      config: serializableConfig,
+      selectedGraphPresets,
+      selected3DViews,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(config.testId || 'Official_Report').replace(/[^a-zA-Z0-9_-]/g, '_')}_Template.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setStatusMessage('Saved reusable official report template (.json).');
+  };
+
+  const handleImportTemplateJson = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErrorMessage('');
+    file
+      .text()
+      .then((text) => {
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object' || !parsed.config) {
+          throw new Error('Invalid report template file.');
+        }
+        const loadedCfg = parsed.config as Partial<DefenseReportConfig>;
+        setConfig((prev) => ({
+          ...prev,
+          ...loadedCfg,
+          organizationLogoDataUrl: prev.organizationLogoDataUrl,
+          sections: { ...prev.sections, ...(loadedCfg.sections || {}) },
+          testArticle: { ...(prev.testArticle || {}), ...(loadedCfg.testArticle || {}) },
+        }));
+        if (Array.isArray(parsed.selectedGraphPresets)) {
+          setSelectedGraphPresets(parsed.selectedGraphPresets);
+        }
+        if (Array.isArray(parsed.selected3DViews)) {
+          setSelected3DViews(parsed.selected3DViews);
+        }
+        setStatusMessage(`Loaded official report template "${file.name}".`);
+      })
+      .catch(() => {
+        setErrorMessage('Could not import report template JSON. Verify file format.');
+      });
+    e.target.value = '';
+  };
+
+  const handleAddSignOffRole = () => {
+    const newRole: ReportSignOffRole = {
+      id: `sign-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      role: 'Test Director / Quality Assurance',
+      name: '',
+      date: config.testDate || '',
+    };
+    setConfig((prev) => {
+      const existing = prev.signOffRoles || [];
+      // Seed defaults on first customization so user doesn't lose Analyst/Reviewer
+      const base =
+        existing.length === 0
+          ? [
+              { id: 'sign-analyst', role: 'Prepared By (Analyst)', name: prev.author || '', date: prev.testDate || '' },
+              { id: 'sign-rso', role: 'Reviewed By (Range Safety Officer)', name: prev.reviewerName || '', date: '' },
+              { id: 'sign-fac', role: 'Facility / Issuing Authority', name: prev.facility || '', date: '' },
+            ]
+          : existing;
+      return { ...prev, signOffRoles: [...base, newRole] };
+    });
+  };
+
+  const handleUpdateSignOffRole = (id: string, patch: Partial<ReportSignOffRole>) => {
+    setConfig((prev) => ({
+      ...prev,
+      signOffRoles: (prev.signOffRoles || []).map((r) => (r.id === id ? { ...r, ...patch } : r)),
+    }));
+  };
+
+  const handleRemoveSignOffRole = (id: string) => {
+    setConfig((prev) => ({
+      ...prev,
+      signOffRoles: (prev.signOffRoles || []).filter((r) => r.id !== id),
+    }));
+  };
+
+  const toggleGraphPreset = (id: ReportGraphPresetId) => {
+    setSelectedGraphPresets((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const toggle3DView = (view: Spatial3DViewPreset) => {
+    setSelected3DViews((prev) =>
+      prev.includes(view) ? prev.filter((x) => x !== view) : [...prev, view]
+    );
+  };
+
+  const handleAddSelectedGraphsClick = (allAvailable: boolean) => {
+    setErrorMessage('');
+    const targets = allAvailable
+      ? availableGraphs.map((g) => g.id)
+      : selectedGraphPresets.filter((id) => availableGraphs.some((g) => g.id === id));
+    if (targets.length === 0) {
+      setErrorMessage('Select at least one graph from the test graph suite first.');
+      return;
+    }
+    const generated = generateSelectedTestGraphs({
+      presetIds: targets,
+      track: activeTrack,
+      clip,
+      calibration,
+      axes,
+      analysisMode,
+      triangulation,
+      graphConfig,
+      layout: config.defaultSnapshotLayout,
+    });
+    if (generated.length === 0) {
+      setErrorMessage('Active track requires at least 2 valid tracked frames to render test graphs.');
+      return;
+    }
+    onAddSnapshots(generated);
+    setStatusMessage(
+      `Generated & queued ${generated.length} Publication-Light test ${generated.length === 1 ? 'graph' : 'graphs'} for Section 4.`
+    );
+  };
+
+  const handleAddSelected3DViewsClick = (mode: 'selected' | 'four-pack' | 'all-seven') => {
+    setErrorMessage('');
+    const views: Spatial3DViewPreset[] =
+      mode === 'four-pack'
+        ? ['isometric', 'front-xy', 'side-zy', 'top-xz']
+        : mode === 'all-seven'
+        ? SPATIAL_3D_VIEW_CATALOG.map((v) => v.id)
+        : selected3DViews;
+    if (views.length === 0) {
+      setErrorMessage('Select at least one 3D camera projection view first.');
+      return;
+    }
+    const generated = generate3DMultiViewSnapshots({
+      track: activeTrack,
+      triangulation,
+      views,
+      analysisMode,
+      graphConfig,
+      layout: mode === 'four-pack' ? 'grid-2x2' : config.defaultSnapshotLayout,
+    });
+    if (generated.length === 0) {
+      setErrorMessage('No valid 3D trajectory points available to render multi-view projections.');
+      return;
+    }
+    onAddSnapshots(generated);
+    setStatusMessage(
+      `Generated & queued ${generated.length} 3D trajectory ${generated.length === 1 ? 'view' : 'views'}.`
+    );
+  };
+
+  const handleAddCustom3DAngleClick = () => {
+    setErrorMessage('');
+    const snap = generateCustom3DViewSnapshot({
+      track: activeTrack,
+      triangulation,
+      azimuthDeg: custom3DAzimuth,
+      elevationDeg: custom3DElevation,
+      analysisMode,
+      graphConfig,
+      layout: config.defaultSnapshotLayout,
+    });
+    if (!snap) {
+      setErrorMessage('No valid 3D trajectory points available to render custom angle.');
+      return;
+    }
+    onAddSnapshots([snap]);
+    setStatusMessage(`Queued custom 3D view (Az ${custom3DAzimuth} deg, El ${custom3DElevation} deg).`);
   };
 
   /**
@@ -509,9 +883,73 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
   };
 
   /**
-   * 1-Click Quick Export (Option 1 Confirmed Defaults):
+   * Builds auto-included Section 4 graphs & 3D views strictly honoring user checkbox selections
+   * whenever those figure kinds have not already been manually curated in the snapshot queue.
+   */
+  const resolveAutoSection4Figures = async (
+    currentSnaps: ReportSnapshotItem[]
+  ): Promise<ReportSnapshotItem[]> => {
+    const activeSnaps = currentSnaps.filter((s) => s.included && Boolean(s.dataUrl));
+    const hasCurated2DGraphs = activeSnaps.some((s) => s.kind === 'trajectory-graph');
+    const hasCurated3DPlots = activeSnaps.some((s) => s.kind === 'spatial-3d');
+    const autoList: ReportSnapshotItem[] = [];
+
+    if (has3DData && !hasCurated3DPlots && selected3DViews.length > 0) {
+      const views3D = generate3DMultiViewSnapshots({
+        track: activeTrack,
+        triangulation,
+        views: selected3DViews,
+        analysisMode,
+        graphConfig,
+        layout: config.defaultSnapshotLayout,
+      });
+      autoList.push(...views3D);
+    }
+
+    if (!hasCurated2DGraphs) {
+      const checkedPresets = selectedGraphPresets.filter((id) =>
+        availableGraphs.some((g) => g.id === id)
+      );
+      if (checkedPresets.length > 0) {
+        const graphs2D = generateSelectedTestGraphs({
+          presetIds: checkedPresets,
+          track: activeTrack,
+          clip,
+          calibration,
+          axes,
+          analysisMode,
+          triangulation,
+          graphConfig,
+          layout: config.defaultSnapshotLayout,
+        });
+        autoList.push(...graphs2D);
+      } else {
+        let fallback: ReportSnapshotItem[] = [];
+        if (onCaptureCurrentGraphs) {
+          fallback = await onCaptureCurrentGraphs();
+        }
+        if (fallback.length === 0) {
+          fallback = buildDefaultPublicationGraphSnapshots({
+            track: activeTrack,
+            clip,
+            calibration,
+            axes,
+            analysisMode,
+            triangulation,
+            graphConfig,
+          });
+        }
+        autoList.push(...fallback.filter((s) => s.kind === 'trajectory-graph'));
+      }
+    }
+
+    return autoList;
+  };
+
+  /**
+   * 1-Click Quick Export:
    * Uses curated snapshots if already present, OR automatically extracts 4 deduplicated
-   * physical milestones (1 snap fallback if single-frame media) + Publication-Light graphs
+   * physical milestones + checked Publication-Light test graphs & 3D multi-view plots
    * + 25-row extrema-marked summary table, then downloads immediately.
    */
   const handleQuickExportNow = async () => {
@@ -531,27 +969,10 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
         }
       }
 
-      setStatusMessage('Rendering Publication-Light graphs & compiling official PDF...');
-      let autoGraphs: ReportSnapshotItem[] = [];
-      const hasCuratedGraphs = workingSnapshots.some(
-        (s) => s.included && (s.kind === 'trajectory-graph' || s.kind === 'spatial-3d')
-      );
-      if (!hasCuratedGraphs) {
-        if (onCaptureCurrentGraphs) {
-          autoGraphs = await onCaptureCurrentGraphs();
-        }
-        if (autoGraphs.length === 0) {
-          autoGraphs = buildDefaultPublicationGraphSnapshots({
-            track: activeTrack,
-            clip,
-            calibration,
-            axes,
-            analysisMode,
-            triangulation,
-            graphConfig,
-          });
-        }
-      }
+      setStatusMessage('Rendering Publication-Light graphs, 3D views & compiling official PDF...');
+      const autoGraphs = config.sections.section4KinematicAnalysis
+        ? await resolveAutoSection4Figures(workingSnapshots)
+        : [];
 
       const result = await downloadDefenseTechnicalPdf({
         config,
@@ -571,12 +992,12 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
       });
 
       setStatusMessage(
-        `Exported ${result.pageCount}-page official technical PDF (${result.selectedRowCount} telemetry rows, ${result.includedSnapshotCount} snapshots).`
+        `Exported ${result.pageCount}-page official technical PDF (${result.selectedRowCount} telemetry rows, ${result.section4FigureCount} plots, ${result.section5FigureCount} frame snaps).`
       );
       onExportComplete?.({
         pageCount: result.pageCount,
         rowCount: result.selectedRowCount,
-        snapCount: result.includedSnapshotCount,
+        snapCount: result.section4FigureCount + result.section5FigureCount,
       });
     } catch (err) {
       setErrorMessage(
@@ -588,33 +1009,17 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
   };
 
   /**
-   * Standard configured export honoring exact user curation in Tabs 1–3.
+   * Standard configured export honoring exact user curation in Tabs 1–3
+   * AND automatically rendering checked graphs & 3D views from Tab 2 if not manually queued.
    */
   const handleConfiguredExport = async () => {
     setErrorMessage('');
     setIsExporting(true);
     try {
-      setStatusMessage('Building official Word-style technical PDF...');
-      const hasCuratedGraphs = includedSnapshots.some(
-        (s) => s.kind === 'trajectory-graph' || s.kind === 'spatial-3d'
-      );
-      let autoGraphs: ReportSnapshotItem[] = [];
-      if (!hasCuratedGraphs && config.sections.section4KinematicAnalysis) {
-        if (onCaptureCurrentGraphs) {
-          autoGraphs = await onCaptureCurrentGraphs();
-        }
-        if (autoGraphs.length === 0) {
-          autoGraphs = buildDefaultPublicationGraphSnapshots({
-            track: activeTrack,
-            clip,
-            calibration,
-            axes,
-            analysisMode,
-            triangulation,
-            graphConfig,
-          });
-        }
-      }
+      setStatusMessage('Rendering selected test graphs, 3D views & building official PDF...');
+      const autoGraphs = config.sections.section4KinematicAnalysis
+        ? await resolveAutoSection4Figures(snapshots)
+        : [];
 
       const result = await downloadDefenseTechnicalPdf({
         config,
@@ -634,12 +1039,12 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
       });
 
       setStatusMessage(
-        `Exported ${result.pageCount}-page official technical PDF (${result.selectedRowCount} telemetry rows).`
+        `Exported ${result.pageCount}-page official technical PDF (${result.selectedRowCount} telemetry rows, ${result.section4FigureCount} plots, ${result.section5FigureCount} frame snaps).`
       );
       onExportComplete?.({
         pageCount: result.pageCount,
         rowCount: result.selectedRowCount,
-        snapCount: result.includedSnapshotCount,
+        snapCount: result.section4FigureCount + result.section5FigureCount,
       });
     } catch (err) {
       setErrorMessage(
@@ -721,9 +1126,36 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
 
             <button
               type="button"
+              onClick={handleExportTemplateJson}
+              title="Save current document control fields, custom sections, references, sign-off roles, and graph/3D presets as a reusable JSON template"
+              className="inline-flex h-8 items-center gap-1 border border-slate-300 bg-white px-2.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+            >
+              <FileDown className="h-3.5 w-3.5" />
+              Save Template
+            </button>
+
+            <button
+              type="button"
+              onClick={() => templateInputRef.current?.click()}
+              title="Load a previously saved official report JSON template"
+              className="inline-flex h-8 items-center gap-1 border border-slate-300 bg-white px-2.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Load Template
+            </button>
+            <input
+              ref={templateInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={handleImportTemplateJson}
+              className="hidden"
+            />
+
+            <button
+              type="button"
               onClick={handleQuickExportNow}
               disabled={isExporting || isExtracting}
-              title="Immediately export an Official Word-Style PDF with 4 automatic physical milestones, Publication-Light graphs, and 25 extrema-marked telemetry rows"
+              title="Immediately export an Official Word-Style PDF with 4 automatic physical milestones, selected Publication-Light graphs & 3D views, and 25 extrema-marked telemetry rows"
               className="inline-flex h-8 items-center gap-1.5 border border-blue-700 bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Zap className="h-3.5 w-3.5" />
@@ -753,7 +1185,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
             }`}
           >
             <FileText className="h-3.5 w-3.5" />
-            1. Document Info &amp; Sections
+            1. Document Info &amp; Writing
           </button>
           <button
             type="button"
@@ -765,7 +1197,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
             }`}
           >
             <ImageIcon className="h-3.5 w-3.5" />
-            2. Snapshots &amp; Figures
+            2. Graphs, 3D Views &amp; Snapshots
             <span className="font-mono text-[11px] tabular-nums text-slate-500">
               ({includedSnapshots.length}/{snapshots.length})
             </span>
@@ -780,7 +1212,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
             }`}
           >
             <Table2 className="h-3.5 w-3.5" />
-            3. Table &amp; Layout
+            3. Tables, Sign-Off &amp; Layout
           </button>
         </div>
 
@@ -940,17 +1372,351 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
 
                 <div>
                   <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-                    Range Engineer / Analyst Notes (Appended to Section 1.1)
+                    Document Subtitle (Optional)
                   </label>
-                  <textarea
-                    rows={3}
-                    value={config.analystNotes}
+                  <input
+                    type="text"
+                    value={config.documentSubtitle ?? ''}
                     onChange={(e) =>
-                      setConfig((p) => ({ ...p, analystNotes: e.target.value }))
+                      setConfig((p) => ({ ...p, documentSubtitle: e.target.value }))
                     }
-                    placeholder="Optional test observations, wind/ambient notes, optical anomaly remarks, or store release conditions..."
-                    className="w-full border border-slate-300 bg-white p-2.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    placeholder="Leave blank for automatic Analysis Mode | Track | Metrology Grade subtitle"
+                    className="h-8 w-full border border-slate-300 bg-white px-2.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
                   />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                      Program / Contract Ref. (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={config.programOrContract ?? ''}
+                      onChange={(e) =>
+                        setConfig((p) => ({ ...p, programOrContract: e.target.value }))
+                      }
+                      placeholder="e.g., PRG-SEP-2026 / W911QX-26-C-001"
+                      className="h-8 w-full border border-slate-300 bg-white px-2.5 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                      Organization Crest / Emblem (Optional)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => logoInputRef.current?.click()}
+                        className="inline-flex h-8 items-center gap-1.5 border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800 hover:border-blue-500"
+                      >
+                        <Upload className="h-3.5 w-3.5 text-slate-600" />
+                        {config.organizationLogoDataUrl ? 'Replace Logo' : 'Upload PNG/JPG'}
+                      </button>
+                      {config.organizationLogoDataUrl && (
+                        <>
+                          <img
+                            src={config.organizationLogoDataUrl}
+                            alt="Organization Logo"
+                            className="h-8 max-w-[64px] border border-slate-200 bg-white object-contain p-0.5"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setConfig((p) => ({ ...p, organizationLogoDataUrl: '' }))}
+                            title="Remove Logo"
+                            className="inline-flex h-7 w-7 items-center justify-center border border-red-200 text-red-600 hover:bg-red-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
+                      <input
+                        ref={logoInputRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        onChange={handleLogoFileChange}
+                        className="hidden"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                    Distribution Statement / Handling Notice (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={config.distributionStatement ?? ''}
+                    onChange={(e) =>
+                      setConfig((p) => ({ ...p, distributionStatement: e.target.value }))
+                    }
+                    placeholder="e.g., Distribution Statement A: Approved for public release; distribution is unlimited."
+                    className="h-8 w-full border border-slate-300 bg-white px-2.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+
+                {/* Defense Drop-Test Article & Release Conditions */}
+                <div className="border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                    Defense Drop-Test Article &amp; Release Conditions (Optional Table 2.2)
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <input
+                      type="text"
+                      value={config.testArticle?.storeDesignation ?? ''}
+                      onChange={(e) => updateTestArticle('storeDesignation', e.target.value)}
+                      placeholder="Store / Test Article (e.g., Inert Mk-82 / Pod #04)"
+                      className="h-8 w-full border border-slate-300 bg-white px-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={config.testArticle?.releaseHeightM ?? ''}
+                      onChange={(e) => updateTestArticle('releaseHeightM', e.target.value)}
+                      placeholder="Release Height / Altitude (e.g., 12.5 m AGL)"
+                      className="h-8 w-full border border-slate-300 bg-white px-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={config.testArticle?.carrierPlatform ?? ''}
+                      onChange={(e) => updateTestArticle('carrierPlatform', e.target.value)}
+                      placeholder="Carrier Platform / Drop Rig (e.g., Tower Rig B)"
+                      className="h-8 w-full border border-slate-300 bg-white px-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={config.testArticle?.ejectorSystem ?? ''}
+                      onChange={(e) => updateTestArticle('ejectorSystem', e.target.value)}
+                      placeholder="Release / Ejector System (e.g., BRU-32 / Gravity)"
+                      className="h-8 w-full border border-slate-300 bg-white px-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={config.testArticle?.ambientConditions ?? ''}
+                      onChange={(e) => updateTestArticle('ambientConditions', e.target.value)}
+                      placeholder="Ambient / Wind Conditions (e.g., 24 C, 3 kt headwind)"
+                      className="h-8 w-full border border-slate-300 bg-white px-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={config.testArticle?.targetSpec ?? ''}
+                      onChange={(e) => updateTestArticle('targetSpec', e.target.value)}
+                      placeholder="Acceptance / Clearance Spec (e.g., Min Clr >= 50 mm)"
+                      className="h-8 w-full border border-slate-300 bg-white px-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Official Narrative Writing Fields */}
+                <div className="space-y-2.5">
+                  <div className="border-b border-slate-200 pb-1 text-xs font-bold uppercase tracking-wider text-slate-700">
+                    Official Document Narrative &amp; Authoring
+                  </div>
+
+                  <div>
+                    <div className="mb-1 flex items-center justify-between">
+                      <label className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                        Executive Summary Override (Section 1.0 — Optional)
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfig((p) => ({
+                              ...p,
+                              executiveSummaryOverride: liveNarrative.section1Paragraphs.join('\n\n'),
+                            }))
+                          }
+                          className="border border-slate-300 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:border-blue-500 hover:text-blue-700"
+                        >
+                          Load Auto Narrative to Edit
+                        </button>
+                        {config.executiveSummaryOverride && (
+                          <button
+                            type="button"
+                            onClick={() => setConfig((p) => ({ ...p, executiveSummaryOverride: '' }))}
+                            className="border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-500 hover:text-red-600"
+                          >
+                            Reset Auto
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={config.executiveSummaryOverride ?? ''}
+                      onChange={(e) =>
+                        setConfig((p) => ({ ...p, executiveSummaryOverride: e.target.value }))
+                      }
+                      placeholder="Leave blank to use automatic quantitative metrology narrative, or click 'Load Auto Narrative to Edit' to write custom official wording..."
+                      className="w-full border border-slate-300 bg-white p-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                      Test Objective &amp; Scope (Section 1.1)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={config.testObjective ?? ''}
+                      onChange={(e) =>
+                        setConfig((p) => ({ ...p, testObjective: e.target.value }))
+                      }
+                      placeholder="State the official purpose of this drop test, store separation verification criteria, and evaluation scope..."
+                      className="w-full border border-slate-300 bg-white p-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                      Range Engineer &amp; Analyst Observations (Section 1.x)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={config.analystNotes}
+                      onChange={(e) =>
+                        setConfig((p) => ({ ...p, analystNotes: e.target.value }))
+                      }
+                      placeholder="Test observations, optical tracking behavior, release dynamics, or anomaly remarks..."
+                      className="w-full border border-slate-300 bg-white p-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                      Conclusions &amp; Engineering Recommendations (Before Sign-Off)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={config.conclusionsAndRecommendations ?? ''}
+                      onChange={(e) =>
+                        setConfig((p) => ({ ...p, conclusionsAndRecommendations: e.target.value }))
+                      }
+                      placeholder="Formal pass/fail engineering conclusion, clearance margin assessment, and follow-up test recommendations..."
+                      className="w-full border border-slate-300 bg-white p-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="mb-1 flex items-center justify-between">
+                      <label className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+                        Governing Standards &amp; Technical References (One Per Line)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConfig((p) => ({
+                            ...p,
+                            referencesAndStandards:
+                              'MIL-HDBK-1763: Aircraft/Stores Compatibility Systems Engineering Data Requirements\nRCC 253: Optical Instrumentation & Range Metrology Standards\nIRIG Standard 200-04: Serial Time Code Formats (IRIG-B)',
+                          }))
+                        }
+                        className="border border-slate-300 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:border-blue-500 hover:text-blue-700"
+                      >
+                        Insert Defense Standards
+                      </button>
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={config.referencesAndStandards ?? ''}
+                      onChange={(e) =>
+                        setConfig((p) => ({ ...p, referencesAndStandards: e.target.value }))
+                      }
+                      placeholder="MIL-HDBK-1763, RCC 253, Test Plan Ref. #TP-04..."
+                      className="w-full border border-slate-300 bg-white p-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                    />
+                  </div>
+
+                  {/* Custom User-Authored Official Sections */}
+                  <div className="border border-slate-200 bg-slate-50/70 p-2.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                        Custom Official Sections ({(config.customSections || []).length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleAddCustomSection}
+                        className="inline-flex h-7 items-center gap-1 border border-blue-600 bg-white px-2 text-[11px] font-semibold text-blue-700 hover:bg-blue-50"
+                      >
+                        <Plus className="h-3 w-3" />
+                        Add Custom Section
+                      </button>
+                    </div>
+                    {(config.customSections || []).length === 0 ? (
+                      <p className="text-[11px] text-slate-500">
+                        Add custom titled sections (e.g., Instrumentation Layout, Safety Constraints, Post-Drop Inspection) placed anywhere in the report.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {(config.customSections || []).map((cs, csIdx) => (
+                          <div key={cs.id} className="border border-slate-300 bg-white p-2 space-y-1.5">
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={cs.title}
+                                onChange={(e) =>
+                                  handleUpdateCustomSection(cs.id, { title: e.target.value })
+                                }
+                                placeholder="Section Heading"
+                                className="h-7 flex-1 border border-slate-300 px-2 text-xs font-semibold text-slate-900 focus:border-blue-600 focus:outline-none"
+                              />
+                              <select
+                                value={cs.placement}
+                                onChange={(e) =>
+                                  handleUpdateCustomSection(cs.id, {
+                                    placement: e.target.value as ReportCustomSectionPlacement,
+                                  })
+                                }
+                                className="h-7 border border-slate-300 bg-slate-50 px-1.5 text-[11px] text-slate-800"
+                              >
+                                <option value="after-exec">After Executive Summary</option>
+                                <option value="after-config">After Test Configuration</option>
+                                <option value="after-calibration">After Calibration &amp; Error</option>
+                                <option value="after-kinematics">After Kinematic Analysis</option>
+                                <option value="before-signoff">Before Sign-Off</option>
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() => handleMoveCustomSection(cs.id, 'up')}
+                                disabled={csIdx === 0}
+                                title="Move Section Up"
+                                className="inline-flex h-7 w-7 items-center justify-center border border-slate-300 text-slate-600 hover:bg-slate-100 disabled:opacity-35"
+                              >
+                                <ArrowUp className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleMoveCustomSection(cs.id, 'down')}
+                                disabled={csIdx === (config.customSections || []).length - 1}
+                                title="Move Section Down"
+                                className="inline-flex h-7 w-7 items-center justify-center border border-slate-300 text-slate-600 hover:bg-slate-100 disabled:opacity-35"
+                              >
+                                <ArrowDown className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveCustomSection(cs.id)}
+                                title="Remove Section"
+                                className="inline-flex h-7 w-7 items-center justify-center border border-red-200 text-red-600 hover:bg-red-50"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                            <textarea
+                              rows={2}
+                              value={cs.body}
+                              onChange={(e) =>
+                                handleUpdateCustomSection(cs.id, { body: e.target.value })
+                              }
+                              placeholder="Write formal engineering prose (use blank lines to separate paragraphs)..."
+                              className="w-full border border-slate-300 p-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -1010,11 +1776,11 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                     {[
                       {
                         key: 'section1ExecutiveSummary' as const,
-                        label: '1.0 Executive Summary & Metrology Verdict',
+                        label: '1.0 Executive Summary, Objective & Verdict',
                       },
                       {
                         key: 'section2TestConfiguration' as const,
-                        label: '2.0 Test Configuration, Media & IRIG-B Timing',
+                        label: '2.0 Test Configuration, Article & IRIG-B Timing',
                       },
                       {
                         key: 'section3CalibrationErrorBudget' as const,
@@ -1022,7 +1788,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                       },
                       {
                         key: 'section4KinematicAnalysis' as const,
-                        label: '4.0 Kinematic Analysis & Publication-Light Plots',
+                        label: '4.0 Kinematics, Drop-Test Metrics & All Plots',
                       },
                       {
                         key: 'section5VisualSnapshots' as const,
@@ -1030,11 +1796,11 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                       },
                       {
                         key: 'section6TelemetryTable' as const,
-                        label: '6.0 Certified Telemetry Data Tabulation',
+                        label: '6.0 Certified Telemetry & Velocity/Accel Tables',
                       },
                       {
                         key: 'section7SignOffBlock' as const,
-                        label: '7.0 Formal Approval & Range Sign-Off Block',
+                        label: '7.0/8.0 Formal Approval & Range Sign-Off Block',
                       },
                     ].map((sec) => (
                       <label
@@ -1049,6 +1815,67 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                         <span>{sec.label}</span>
                       </label>
                     ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-2 border-b border-slate-200 pb-1 text-xs font-bold uppercase tracking-wider text-slate-700">
+                    Defense Drop-Test Data Tables
+                  </div>
+                  <div className="space-y-1.5 border border-slate-200 bg-white p-3 text-xs">
+                    <label className="flex cursor-pointer items-center gap-2 py-0.5 text-slate-800">
+                      <input
+                        type="checkbox"
+                        checked={config.includeDropTestSummary !== false}
+                        onChange={(e) =>
+                          setConfig((p) => ({ ...p, includeDropTestSummary: e.target.checked }))
+                        }
+                      />
+                      <span>Include Table 4.2 Drop-Test &amp; Ballistic Summary</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 py-0.5 text-slate-800">
+                      <input
+                        type="checkbox"
+                        checked={config.includeExtendedVelocityTable !== false}
+                        onChange={(e) =>
+                          setConfig((p) => ({
+                            ...p,
+                            includeExtendedVelocityTable: e.target.checked,
+                          }))
+                        }
+                      />
+                      <span>Include Table 6.2 Full Vx/Vy/Vz, Ax/Ay/Az, G, Mach &amp; KE</span>
+                    </label>
+                    {has6DofData && (
+                      <label className="flex cursor-pointer items-center gap-2 py-0.5 text-slate-800">
+                        <input
+                          type="checkbox"
+                          checked={config.includeSixDofExtendedTable !== false}
+                          onChange={(e) =>
+                            setConfig((p) => ({
+                              ...p,
+                              includeSixDofExtendedTable: e.target.checked,
+                            }))
+                          }
+                        />
+                        <span>Include Table 6.3 6-DOF Angular Rates, Accel, RMSE &amp; Clearance</span>
+                      </label>
+                    )}
+                    {tracks.length > 1 && (
+                      <label className="flex cursor-pointer items-center gap-2 py-0.5 text-slate-800">
+                        <input
+                          type="checkbox"
+                          checked={config.includeMultiTrackComparison !== false}
+                          onChange={(e) =>
+                            setConfig((p) => ({
+                              ...p,
+                              includeMultiTrackComparison: e.target.checked,
+                            }))
+                          }
+                        />
+                        <span>Include Multi-Track Comparison Table ({tracks.length} tracks)</span>
+                      </label>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1122,6 +1949,194 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                 </div>
               </div>
 
+              {/* Respective Test Graph Suite Generator (All Test Graphs) */}
+              <div className="border border-slate-300 bg-white p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                      <LineChart className="h-3.5 w-3.5 text-blue-700" />
+                      Respective Test Graph Suite (Publication-Light White Paper)
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-600">
+                      Checked graphs are <strong>auto-included on PDF export</strong> (or click Add Selected below to customize titles/captions/order).
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleAddSelectedGraphsClick(false)}
+                      className="inline-flex h-7 items-center gap-1 border border-blue-600 bg-blue-600 px-2.5 text-[11px] font-semibold text-white hover:bg-blue-700"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Queue Selected ({selectedGraphPresets.filter((id) => availableGraphs.some((g) => g.id === id)).length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleAddSelectedGraphsClick(true)}
+                      className="inline-flex h-7 items-center gap-1 border border-slate-700 bg-slate-800 px-2.5 text-[11px] font-semibold text-white hover:bg-slate-900"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Queue All {availableGraphs.length} Graphs
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-4">
+                  {availableGraphs.map((g) => {
+                    const checked = selectedGraphPresets.includes(g.id);
+                    return (
+                      <label
+                        key={g.id}
+                        title={g.description}
+                        className={`flex cursor-pointer items-center gap-2 border px-2 py-1.5 text-[11px] ${
+                          checked
+                            ? 'border-blue-600 bg-blue-50/50 font-semibold text-blue-900'
+                            : 'border-slate-200 bg-slate-50/50 text-slate-700 hover:border-slate-300'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleGraphPreset(g.id)}
+                        />
+                        <span className="truncate">{g.shortLabel}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Multi-View 3D Spatial Trajectory Generator + Custom Camera Angle */}
+              {has3DData && (
+                <div className="border border-slate-300 bg-slate-50/80 p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                        <Layers className="h-3.5 w-3.5 text-blue-700" />
+                        3D Spatial Trajectory Multi-View Projections &amp; Custom Angle
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-600">
+                        Checked views are <strong>auto-included on PDF export</strong>. Choose from 7 standard 3D/orthographic angles or dial any custom camera Azimuth/Elevation.
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleAddSelected3DViewsClick('selected')}
+                        className="inline-flex h-7 items-center gap-1 border border-blue-600 bg-white px-2.5 text-[11px] font-semibold text-blue-700 hover:bg-blue-50"
+                      >
+                        <Plus className="h-3 w-3" />
+                        Queue Selected ({selected3DViews.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAddSelected3DViewsClick('four-pack')}
+                        className="inline-flex h-7 items-center gap-1 border border-slate-700 bg-slate-800 px-2.5 text-[11px] font-semibold text-white hover:bg-slate-900"
+                      >
+                        <Layers className="h-3 w-3" />
+                        4-View Pack (2x2)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowCustom3DBuilder((v) => !v)}
+                        className={`inline-flex h-7 items-center gap-1 border px-2.5 text-[11px] font-semibold ${
+                          showCustom3DBuilder
+                            ? 'border-blue-700 bg-blue-600 text-white'
+                            : 'border-slate-300 bg-white text-slate-700 hover:border-blue-500'
+                        }`}
+                      >
+                        Custom Angle
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4 lg:grid-cols-7">
+                    {SPATIAL_3D_VIEW_CATALOG.map((v) => {
+                      const checked = selected3DViews.includes(v.id);
+                      return (
+                        <label
+                          key={v.id}
+                          title={v.description}
+                          className={`flex cursor-pointer items-center gap-1.5 border px-2 py-1.5 text-[11px] ${
+                            checked
+                              ? 'border-blue-600 bg-white font-semibold text-blue-900'
+                              : 'border-slate-200 bg-white/70 text-slate-700 hover:border-slate-300'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggle3DView(v.id)}
+                          />
+                          <span className="truncate">{v.shortLabel}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  {showCustom3DBuilder && (
+                    <div className="grid grid-cols-1 gap-3 border border-slate-300 bg-white p-3 sm:grid-cols-12">
+                      <div className="space-y-2.5 sm:col-span-5">
+                        <div className="text-[11px] font-bold uppercase tracking-wider text-slate-700">
+                          Custom 3D Camera Orbit
+                        </div>
+                        <div>
+                          <div className="flex justify-between font-mono text-[11px] text-slate-700">
+                            <span>Azimuth (Yaw)</span>
+                            <span className="font-semibold">{custom3DAzimuth} deg</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={360}
+                            step={5}
+                            value={custom3DAzimuth}
+                            onChange={(e) => setCustom3DAzimuth(Number(e.target.value))}
+                            className="w-full"
+                          />
+                        </div>
+                        <div>
+                          <div className="flex justify-between font-mono text-[11px] text-slate-700">
+                            <span>Elevation (Pitch)</span>
+                            <span className="font-semibold">{custom3DElevation} deg</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-45}
+                            max={85}
+                            step={5}
+                            value={custom3DElevation}
+                            onChange={(e) => setCustom3DElevation(Number(e.target.value))}
+                            className="w-full"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleAddCustom3DAngleClick}
+                          className="inline-flex h-8 w-full items-center justify-center gap-1.5 border border-blue-700 bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          Queue Custom 3D Angle ({custom3DAzimuth} deg / {custom3DElevation} deg)
+                        </button>
+                      </div>
+                      <div className="sm:col-span-7">
+                        {custom3DPreviewUrl ? (
+                          <img
+                            src={custom3DPreviewUrl}
+                            alt="Custom 3D Angle Preview"
+                            className="h-44 w-full border border-slate-200 bg-white object-contain"
+                          />
+                        ) : (
+                          <div className="flex h-44 items-center justify-center border border-dashed border-slate-300 text-xs text-slate-500">
+                            No valid 3D trajectory points to preview
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Manual Capture & Upload Toolbar */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1139,16 +2154,16 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                     className="inline-flex h-8 items-center gap-1.5 border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800 hover:border-blue-500 hover:bg-blue-50/40"
                   >
                     <LineChart className="h-3.5 w-3.5 text-blue-700" />
-                    + Capture Graphs (Light)
+                    + Capture Active Plot View
                   </button>
-                  {(analysisMode === '3D' || analysisMode === '6DOF') && (
+                  {has3DData && (
                     <button
                       type="button"
                       onClick={handleCapture3DClick}
                       className="inline-flex h-8 items-center gap-1.5 border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-800 hover:border-blue-500 hover:bg-blue-50/40"
                     >
                       <Layers className="h-3.5 w-3.5 text-blue-700" />
-                      + Capture 3D Plot
+                      + Capture Live 3D Viewport
                     </button>
                   )}
                   <button
@@ -1447,10 +2462,132 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                     )}
                   </div>
                 </div>
+                {/* Editable Approval & Sign-Off Authorities */}
+                <div>
+                  <div className="mb-2 flex items-center justify-between border-b border-slate-200 pb-1">
+                    <span className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                      Approval &amp; Sign-Off Signatories
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleAddSignOffRole}
+                      className="inline-flex h-6 items-center gap-1 border border-blue-600 bg-white px-2 text-[11px] font-semibold text-blue-700 hover:bg-blue-50"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Add Signatory
+                    </button>
+                  </div>
+                  {(config.signOffRoles || []).length === 0 ? (
+                    <p className="text-[11px] text-slate-600">
+                      Using default 3-row official sign-off block (Prepared By Analyst, Range Safety Officer, Issuing Facility). Click <strong>+ Add Signatory</strong> to customize roles or add Test Director / QA approvers.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {(config.signOffRoles || []).map((sr) => (
+                        <div key={sr.id} className="grid grid-cols-12 gap-1.5">
+                          <input
+                            type="text"
+                            value={sr.role}
+                            onChange={(e) => handleUpdateSignOffRole(sr.id, { role: e.target.value })}
+                            placeholder="Role / Authority"
+                            className="col-span-5 h-7 border border-slate-300 bg-white px-2 text-[11px] text-slate-900"
+                          />
+                          <input
+                            type="text"
+                            value={sr.name}
+                            onChange={(e) => handleUpdateSignOffRole(sr.id, { name: e.target.value })}
+                            placeholder="Name / Title"
+                            className="col-span-4 h-7 border border-slate-300 bg-white px-2 text-[11px] text-slate-900"
+                          />
+                          <input
+                            type="text"
+                            value={sr.date ?? ''}
+                            onChange={(e) => handleUpdateSignOffRole(sr.id, { date: e.target.value })}
+                            placeholder="Date"
+                            className="col-span-2 h-7 border border-slate-300 bg-white px-1.5 font-mono text-[11px] text-slate-900"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveSignOffRole(sr.id)}
+                            title="Remove Signatory"
+                            className="col-span-1 inline-flex h-7 items-center justify-center border border-red-200 bg-white text-red-600 hover:bg-red-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Formal Document Revision History Log */}
+                <div>
+                  <div className="mb-2 flex items-center justify-between border-b border-slate-200 pb-1">
+                    <span className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                      Document Revision History (Optional)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleAddRevisionEntry}
+                      className="inline-flex h-6 items-center gap-1 border border-blue-600 bg-white px-2 text-[11px] font-semibold text-blue-700 hover:bg-blue-50"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Add Revision Entry
+                    </button>
+                  </div>
+                  {(config.revisionHistory || []).length === 0 ? (
+                    <p className="text-[11px] text-slate-600">
+                      Optional revision control table (Rev, Date, Author, Change Description) printed before Sign-Off.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {(config.revisionHistory || []).map((rv) => (
+                        <div key={rv.id} className="grid grid-cols-12 gap-1.5">
+                          <input
+                            type="text"
+                            value={rv.revision}
+                            onChange={(e) => handleUpdateRevisionEntry(rv.id, { revision: e.target.value })}
+                            placeholder="Rev 1.0"
+                            className="col-span-2 h-7 border border-slate-300 bg-white px-1.5 font-mono text-[11px] text-slate-900"
+                          />
+                          <input
+                            type="text"
+                            value={rv.date}
+                            onChange={(e) => handleUpdateRevisionEntry(rv.id, { date: e.target.value })}
+                            placeholder="YYYY-MM-DD"
+                            className="col-span-2 h-7 border border-slate-300 bg-white px-1.5 font-mono text-[11px] text-slate-900"
+                          />
+                          <input
+                            type="text"
+                            value={rv.author}
+                            onChange={(e) => handleUpdateRevisionEntry(rv.id, { author: e.target.value })}
+                            placeholder="Author"
+                            className="col-span-3 h-7 border border-slate-300 bg-white px-1.5 text-[11px] text-slate-900"
+                          />
+                          <input
+                            type="text"
+                            value={rv.description}
+                            onChange={(e) => handleUpdateRevisionEntry(rv.id, { description: e.target.value })}
+                            placeholder="Description of change"
+                            className="col-span-4 h-7 border border-slate-300 bg-white px-1.5 text-[11px] text-slate-900"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveRevisionEntry(rv.id)}
+                            title="Remove Revision"
+                            className="col-span-1 inline-flex h-7 items-center justify-center border border-red-200 bg-white text-red-600 hover:bg-red-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
 
-              {/* Right Column: Official Specification Summary */}
-              <div className="lg:col-span-5">
+              {/* Right Column: Official Specification & Drop-Test Metrics Preview */}
+              <div className="space-y-3 lg:col-span-5">
                 <div className="border border-slate-300 bg-slate-50 p-4">
                   <div className="border-b border-slate-300 pb-2 text-xs font-bold uppercase tracking-wider text-slate-800">
                     Publication Specification Preview
@@ -1486,6 +2623,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                       <dt className="text-slate-600">Section 6.0 Table Rows</dt>
                       <dd className="font-mono font-semibold tabular-nums text-slate-900">
                         {selectedRowsPreview.length} / {activeTrack.steps.length}
+                        {config.includeExtendedVelocityTable !== false ? ' (+ Table 6.2)' : ''}
                       </dd>
                     </div>
                     <div className="flex justify-between">
@@ -1516,6 +2654,63 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                     </div>
                   )}
                 </div>
+
+                {/* Live Calculated Drop-Test & Ballistic Telemetry Summary */}
+                {liveNarrative.summary && (
+                  <div className="border border-slate-300 bg-white p-3.5">
+                    <div className="border-b border-slate-200 pb-1.5 text-xs font-bold uppercase tracking-wider text-slate-800">
+                      Calculated Drop-Test Values Included
+                    </div>
+                    <dl className="mt-2.5 space-y-1.5 font-mono text-[11px] tabular-nums">
+                      <div className="flex justify-between">
+                        <dt className="text-slate-600">Time of Flight (dt)</dt>
+                        <dd className="font-semibold text-slate-900">
+                          {liveNarrative.summary.deltaTime.toFixed(4)} s
+                        </dd>
+                      </div>
+                      <div className="flex justify-between">
+                        <dt className="text-slate-600">Vertical Drop / Net Disp.</dt>
+                        <dd className="font-semibold text-slate-900">
+                          {(liveNarrative.summary.dropHeight ?? 0).toFixed(3)} m / {liveNarrative.summary.totalDisplacement.toFixed(3)} m
+                        </dd>
+                      </div>
+                      <div className="flex justify-between">
+                        <dt className="text-slate-600">Release / Peak / Term |v|</dt>
+                        <dd className="font-semibold text-slate-900">
+                          {(liveNarrative.summary.releaseVelocity ?? 0).toFixed(2)} / {liveNarrative.summary.maxVelocity.toFixed(2)} / {(liveNarrative.summary.terminalVelocity ?? 0).toFixed(2)} m/s
+                        </dd>
+                      </div>
+                      <div className="flex justify-between">
+                        <dt className="text-slate-600">Peak Load / Mach</dt>
+                        <dd className="font-semibold text-slate-900">
+                          {liveNarrative.summary.maxGForce.toFixed(2)} G / M {(liveNarrative.summary.machNumber ?? 0).toFixed(3)}
+                        </dd>
+                      </div>
+                      <div className="flex justify-between">
+                        <dt className="text-slate-600">Peak KE / Delta PE</dt>
+                        <dd className="font-semibold text-slate-900">
+                          {(liveNarrative.summary.peakKineticEnergy ?? 0).toFixed(1)} J / {(liveNarrative.summary.potentialEnergyChange ?? 0).toFixed(1)} J
+                        </dd>
+                      </div>
+                      {liveNarrative.section4ClearanceEnvelopeRows && (
+                        <div className="flex justify-between">
+                          <dt className="text-slate-600">6-DOF Critical Points</dt>
+                          <dd className="font-semibold text-slate-900">
+                            {liveNarrative.section4ClearanceEnvelopeRows.length} tracked (Table 4.4)
+                          </dd>
+                        </div>
+                      )}
+                      {liveNarrative.minClearanceMeters !== null && (
+                        <div className="flex justify-between">
+                          <dt className="text-slate-600">6-DOF Min Clearance</dt>
+                          <dd className="font-semibold text-blue-700">
+                            {(liveNarrative.minClearanceMeters * 1000).toFixed(1)} mm ({liveNarrative.minClearanceLabel} · F{liveNarrative.minClearanceFrame})
+                          </dd>
+                        </div>
+                      )}
+                    </dl>
+                  </div>
+                )}
               </div>
             </div>
           )}

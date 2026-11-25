@@ -57,10 +57,79 @@ export interface DefenseReportSectionToggles {
   section7SignOffBlock: boolean;
 }
 
+export type ReportCustomSectionPlacement =
+  | 'after-exec'
+  | 'after-config'
+  | 'after-calibration'
+  | 'after-kinematics'
+  | 'before-signoff';
+
+export interface ReportCustomSection {
+  id: string;
+  title: string;
+  body: string;
+  placement: ReportCustomSectionPlacement;
+}
+
+export interface ReportSignOffRole {
+  id: string;
+  role: string;
+  name: string;
+  date?: string;
+}
+
+export interface ReportRevisionEntry {
+  id: string;
+  revision: string;
+  date: string;
+  author: string;
+  description: string;
+}
+
+export interface ReportTestArticleInfo {
+  storeDesignation?: string;
+  releaseHeightM?: string;
+  carrierPlatform?: string;
+  ejectorSystem?: string;
+  ambientConditions?: string;
+  targetSpec?: string;
+}
+
+export type ReportGraphPresetId =
+  | 'trajectory-yx'
+  | 'position-xyz-time'
+  | 'speed-time'
+  | 'velocity-components-time'
+  | 'accel-gforce-time'
+  | 'accel-components-time'
+  | 'energy-mach-time'
+  | 'mach-flightpath-time'
+  | 'path-slant-time'
+  | 'attitude-rpy-time'
+  | 'angular-rates-time'
+  | 'angular-accel-time'
+  | 'reproj-uncertainty-time'
+  | 'clearance-time';
+
+export type Spatial3DViewPreset =
+  | 'isometric'
+  | 'oblique-rear'
+  | 'oblique-front-left'
+  | 'high-oblique'
+  | 'front-xy'
+  | 'side-zy'
+  | 'top-xz';
+
 export interface DefenseReportConfig {
   documentTitle: string;
+  /** Optional custom subtitle under document title */
+  documentSubtitle?: string;
   testId: string;
+  /** Optional Program / Project / Contract Reference Number */
+  programOrContract?: string;
   classification: string;
+  /** Optional Distribution Statement / Handling Caveat displayed on Cover / Page 1 */
+  distributionStatement?: string;
   revision: string;
   author: string;
   facility: string;
@@ -68,7 +137,34 @@ export interface DefenseReportConfig {
   testDate: string;
   /** Optional organization or custom running footer label (defaults to blank -> Test ID | Generated) */
   footerLabel?: string;
+  /** Optional memory-only PNG/JPG Data URL for organization crest / emblem (never saved to localStorage) */
+  organizationLogoDataUrl?: string;
+  /** Optional custom override for Section 1.0 Executive Summary prose (leave blank for automated narrative) */
+  executiveSummaryOverride?: string;
+  /** Official Test Objective / Purpose & Scope statement (Section 1.1) */
+  testObjective?: string;
+  /** Range Engineer / Analyst Observations (Section 1.x) */
   analystNotes: string;
+  /** Official Conclusions & Engineering Recommendations (before Sign-Off) */
+  conclusionsAndRecommendations?: string;
+  /** Governing References & Standards (one per line, e.g., MIL-HDBK-1763, RCC 253) */
+  referencesAndStandards?: string;
+  /** Optional formal document revision history rows */
+  revisionHistory?: ReportRevisionEntry[];
+  /** Defense drop-test / store separation article & release parameters (Table 2.2) */
+  testArticle?: ReportTestArticleInfo;
+  /** User-authored custom narrative sections for arbitrary official document structures */
+  customSections?: ReportCustomSection[];
+  /** Optional custom signatory rows for Section 7.0 Sign-Off Block */
+  signOffRoles?: ReportSignOffRole[];
+  /** Include dedicated Table 4.2 Defense Drop-Test & Ballistic Performance Metrics (default true) */
+  includeDropTestSummary?: boolean;
+  /** Include complementary Table 6.2 Full Velocity, Acceleration, G-Force, Mach & KE Tabulation */
+  includeExtendedVelocityTable?: boolean;
+  /** Include complementary Table 6.3 6-DOF Angular Rates, Angular Accel, RMSE & Min Clearance Tabulation */
+  includeSixDofExtendedTable?: boolean;
+  /** Include Multi-Track Comparison Summary Table when multiple tracks exist (default true) */
+  includeMultiTrackComparison?: boolean;
   /** Option 1 default: false (Compact formal title block on Page 1); true enables full-page cover */
   includeDedicatedCoverPage: boolean;
   sections: DefenseReportSectionToggles;
@@ -131,13 +227,17 @@ export interface ReportNarrativePackage {
   section1VerdictBanner: string;
   section2Paragraph: string;
   section2ConfigRows: string[][];
+  section2TestArticleRows: string[][] | null;
   section3CalibrationParagraph: string;
   section3ErrorBudgetParagraph: string;
   section3BudgetRows: string[][];
   section4KinematicsParagraph: string;
   section4SummaryRows: string[][];
+  section4DropTestRows: string[][];
   section4SixDofParagraph: string | null;
   section4SixDofRows: string[][] | null;
+  section4ClearanceEnvelopeRows: string[][] | null;
+  section4MultiTrackRows: string[][] | null;
   section4PlotInterpretation: string;
 }
 
@@ -159,15 +259,38 @@ export function createDefaultDefenseReportConfig(
     documentTitle: experimentTitle
       ? `${experimentTitle} - Optical Trajectory Analysis Report`
       : 'Optical Trajectory & Metrology Technical Report',
+    documentSubtitle: '',
     testId: `TRK-${today.replace(/-/g, '')}-01`,
+    programOrContract: '',
     classification: 'UNCLASSIFIED // TECHNICAL REPORT',
+    distributionStatement: '',
     revision: 'Rev 1.0',
     author: 'Optical Metrology Analyst',
     facility: 'Optical Test Range Facility',
     reviewerName: 'Range Safety Officer',
     testDate: today,
     footerLabel: '',
+    organizationLogoDataUrl: '',
+    executiveSummaryOverride: '',
+    testObjective: '',
     analystNotes: '',
+    conclusionsAndRecommendations: '',
+    referencesAndStandards: '',
+    revisionHistory: [],
+    testArticle: {
+      storeDesignation: '',
+      releaseHeightM: '',
+      carrierPlatform: '',
+      ejectorSystem: '',
+      ambientConditions: '',
+      targetSpec: '',
+    },
+    customSections: [],
+    signOffRoles: [],
+    includeDropTestSummary: true,
+    includeExtendedVelocityTable: true,
+    includeSixDofExtendedTable: true,
+    includeMultiTrackComparison: true,
     includeDedicatedCoverPage: false, // Confirmed Option 1 default
     sections: { ...DEFAULT_DEFENSE_REPORT_SECTIONS },
     tableMode: 'summary-25', // Confirmed Option 1 default
@@ -194,7 +317,43 @@ export function getSnapshotKindLabel(kind: ReportSnapshotKind): string {
 }
 
 /**
- * Helper: extracts 6-DOF clearance distance (minimum virtual critical point distance or |Z|).
+ * Returns canonical physical timestamp for a step (preferring eventTimeSec for fused multi-rate stereo).
+ */
+export function resolveStepEventTimeSec(s: PointStep): number {
+  return s.eventTimeSec !== undefined && Number.isFinite(s.eventTimeSec) ? s.eventTimeSec : s.time;
+}
+
+/**
+ * Returns true if the step represents a valid, non-rejected, non-occluded spatial measurement.
+ */
+export function isValidKinematicsStep(s: PointStep): boolean {
+  if (!s) return false;
+  if (s.rejected === true || s.valid === false) return false;
+  return Number.isFinite(s.x) && Number.isFinite(s.y);
+}
+
+/**
+ * Canonical virtual critical point clearance extractor (handles clearanceM, legacy clearanceMeters, or Euclidean norm).
+ */
+export function resolveVirtualPointClearanceM(vp: {
+  x: number;
+  y: number;
+  z: number;
+  clearanceM?: number;
+  clearanceMeters?: number;
+}): number | null {
+  if (typeof vp.clearanceM === 'number' && Number.isFinite(vp.clearanceM)) {
+    return vp.clearanceM;
+  }
+  if (typeof vp.clearanceMeters === 'number' && Number.isFinite(vp.clearanceMeters)) {
+    return vp.clearanceMeters;
+  }
+  const norm = Math.hypot(vp.x, vp.y, vp.z);
+  return Number.isFinite(norm) ? norm : null;
+}
+
+/**
+ * Helper: extracts 6-DOF clearance distance (minimum virtual critical point distance).
  */
 function findMinClearanceStep(steps: PointStep[]): {
   stepIndex: number;
@@ -205,20 +364,145 @@ function findMinClearanceStep(steps: PointStep[]): {
   let best: { stepIndex: number; frame: number; value: number; label: string } | null = null;
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
+    if (!isValidKinematicsStep(s)) continue;
     if (s.virtualPoints && Object.keys(s.virtualPoints).length > 0) {
       for (const [vpKey, vp] of Object.entries(s.virtualPoints)) {
-        const explicitClr = (vp as { clearanceMeters?: number }).clearanceMeters;
-        const dist =
-          explicitClr !== undefined && Number.isFinite(explicitClr)
-            ? explicitClr
-            : Math.hypot(vp.x, vp.y, vp.z);
-        if (Number.isFinite(dist) && (!best || dist < best.value)) {
-          best = { stepIndex: i, frame: s.frame, value: dist, label: vpKey };
+        const dist = resolveVirtualPointClearanceM(vp as { x: number; y: number; z: number; clearanceM?: number; clearanceMeters?: number });
+        if (dist !== null && (!best || dist < best.value)) {
+          best = { stepIndex: i, frame: s.frame, value: dist, label: vp.name || vpKey };
         }
       }
     }
   }
   return best;
+}
+
+/**
+ * Computes unwrapped 6-DOF angular rates (deg/s) and angular accelerations (deg/s^2).
+ * Prefers solver-computed step.omegaRoll/Pitch/Yaw & step.alphaRoll/Pitch/Yaw when populated,
+ * falling back cleanly to unwrapped central finite-difference derivatives over eventTimeSec.
+ */
+export function computeSixDofAngularRates(steps: PointStep[]): {
+  rollRates: number[];
+  pitchRates: number[];
+  yawRates: number[];
+  rollAccels: number[];
+  pitchAccels: number[];
+  yawAccels: number[];
+  maxRollRate: number;
+  maxPitchRate: number;
+  maxYawRate: number;
+  maxRollAccel: number;
+  maxPitchAccel: number;
+  maxYawAccel: number;
+} {
+  const valid = steps.filter(isValidKinematicsStep);
+  if (valid.length < 2) {
+    return {
+      rollRates: [],
+      pitchRates: [],
+      yawRates: [],
+      rollAccels: [],
+      pitchAccels: [],
+      yawAccels: [],
+      maxRollRate: 0,
+      maxPitchRate: 0,
+      maxYawRate: 0,
+      maxRollAccel: 0,
+      maxPitchAccel: 0,
+      maxYawAccel: 0,
+    };
+  }
+
+  const unwrap = (vals: number[]): number[] => {
+    const out: number[] = [vals[0]];
+    for (let i = 1; i < vals.length; i++) {
+      let diff = vals[i] - vals[i - 1];
+      while (diff > 180) diff -= 360;
+      while (diff < -180) diff += 360;
+      out.push(out[i - 1] + diff);
+    }
+    return out;
+  };
+
+  const times = valid.map(resolveStepEventTimeSec);
+  const rolls = unwrap(valid.map((s) => s.rollDeg ?? s.roll ?? 0));
+  const pitches = unwrap(valid.map((s) => s.pitch ?? s.elevationDeg ?? 0));
+  const yaws = unwrap(valid.map((s) => s.yaw ?? s.azimuthDeg ?? 0));
+
+  const diffSeries = (arr: number[]): number[] => {
+    const out: number[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      let rate = 0;
+      if (i === 0) {
+        const dt = times[1] - times[0];
+        rate = dt > 1e-9 ? (arr[1] - arr[0]) / dt : 0;
+      } else if (i === arr.length - 1) {
+        const dt = times[i] - times[i - 1];
+        rate = dt > 1e-9 ? (arr[i] - arr[i - 1]) / dt : 0;
+      } else {
+        const dt = times[i + 1] - times[i - 1];
+        rate = dt > 1e-9 ? (arr[i + 1] - arr[i - 1]) / dt : 0;
+      }
+      out.push(Number.isFinite(rate) ? rate : 0);
+    }
+    return out;
+  };
+
+  const hasSolverOmega = valid.some(
+    (s) =>
+      (typeof s.omegaRoll === 'number' && Number.isFinite(s.omegaRoll)) ||
+      (typeof s.omegaPitch === 'number' && Number.isFinite(s.omegaPitch)) ||
+      (typeof s.omegaYaw === 'number' && Number.isFinite(s.omegaYaw))
+  );
+  const fdRollRates = diffSeries(rolls);
+  const fdPitchRates = diffSeries(pitches);
+  const fdYawRates = diffSeries(yaws);
+
+  const rollRates = hasSolverOmega
+    ? valid.map((s, i) => (typeof s.omegaRoll === 'number' && Number.isFinite(s.omegaRoll) ? s.omegaRoll : fdRollRates[i]))
+    : fdRollRates;
+  const pitchRates = hasSolverOmega
+    ? valid.map((s, i) => (typeof s.omegaPitch === 'number' && Number.isFinite(s.omegaPitch) ? s.omegaPitch : fdPitchRates[i]))
+    : fdPitchRates;
+  const yawRates = hasSolverOmega
+    ? valid.map((s, i) => (typeof s.omegaYaw === 'number' && Number.isFinite(s.omegaYaw) ? s.omegaYaw : fdYawRates[i]))
+    : fdYawRates;
+
+  const hasSolverAlpha = valid.some(
+    (s) =>
+      (typeof s.alphaRoll === 'number' && Number.isFinite(s.alphaRoll)) ||
+      (typeof s.alphaPitch === 'number' && Number.isFinite(s.alphaPitch)) ||
+      (typeof s.alphaYaw === 'number' && Number.isFinite(s.alphaYaw))
+  );
+  const fdRollAccels = diffSeries(rollRates);
+  const fdPitchAccels = diffSeries(pitchRates);
+  const fdYawAccels = diffSeries(yawRates);
+
+  const rollAccels = hasSolverAlpha
+    ? valid.map((s, i) => (typeof s.alphaRoll === 'number' && Number.isFinite(s.alphaRoll) ? s.alphaRoll : fdRollAccels[i]))
+    : fdRollAccels;
+  const pitchAccels = hasSolverAlpha
+    ? valid.map((s, i) => (typeof s.alphaPitch === 'number' && Number.isFinite(s.alphaPitch) ? s.alphaPitch : fdPitchAccels[i]))
+    : fdPitchAccels;
+  const yawAccels = hasSolverAlpha
+    ? valid.map((s, i) => (typeof s.alphaYaw === 'number' && Number.isFinite(s.alphaYaw) ? s.alphaYaw : fdYawAccels[i]))
+    : fdYawAccels;
+
+  return {
+    rollRates,
+    pitchRates,
+    yawRates,
+    rollAccels,
+    pitchAccels,
+    yawAccels,
+    maxRollRate: rollRates.length > 0 ? Math.max(...rollRates.map(Math.abs)) : 0,
+    maxPitchRate: pitchRates.length > 0 ? Math.max(...pitchRates.map(Math.abs)) : 0,
+    maxYawRate: yawRates.length > 0 ? Math.max(...yawRates.map(Math.abs)) : 0,
+    maxRollAccel: rollAccels.length > 0 ? Math.max(...rollAccels.map(Math.abs)) : 0,
+    maxPitchAccel: pitchAccels.length > 0 ? Math.max(...pitchAccels.map(Math.abs)) : 0,
+    maxYawAccel: yawAccels.length > 0 ? Math.max(...yawAccels.map(Math.abs)) : 0,
+  };
 }
 
 /**
@@ -563,6 +847,7 @@ export function selectTelemetryTableRows(params: {
  */
 export function buildReportNarrativePackage(params: {
   track: Track;
+  allTracks?: Track[];
   clip: ClipSettings;
   calibration: Calibration;
   axes: CoordinateAxes;
@@ -570,11 +855,13 @@ export function buildReportNarrativePackage(params: {
   triangulation?: TriangulationConfig;
   graphConfig?: GraphConfig;
   media?: ReportMediaSummary;
+  testArticle?: ReportTestArticleInfo;
   frameMetaCam1?: UnifiedFrameMetadata | null;
   frameMetaCam2?: UnifiedFrameMetadata | null;
 }): ReportNarrativePackage {
   const {
     track,
+    allTracks,
     clip,
     calibration,
     axes,
@@ -582,12 +869,14 @@ export function buildReportNarrativePackage(params: {
     triangulation,
     graphConfig = DEFAULT_GRAPH_CONFIG,
     media,
+    testArticle,
     frameMetaCam1,
     frameMetaCam2,
   } = params;
 
   const is3D = analysisMode === '3D' || analysisMode === '6DOF';
   const steps = track?.steps || [];
+  const validSteps = steps.filter(isValidKinematicsStep);
   const fps = Math.max(0.001, clip?.fps || 30);
   const summary = computeTrackSummary(track, fps, is3D);
 
@@ -625,7 +914,7 @@ export function buildReportNarrativePackage(params: {
     .filter((f) => f.isOutlier2Sigma)
     .map((f) => f.frame);
 
-  // Exact peak instants
+  // Exact peak instants (guarded against rejected/non-finite steps and using eventTimeSec)
   let peakVelocityFrame: number | null = null;
   let peakVelocityTimeSec: number | null = null;
   let bestV = -1;
@@ -635,16 +924,17 @@ export function buildReportNarrativePackage(params: {
   let peakPitchDeg: number | null = null;
   let peakPitchFrame: number | null = null;
 
-  for (const s of steps) {
+  for (const s of validSteps) {
+    const tSec = resolveStepEventTimeSec(s);
     if (s.v !== undefined && s.v !== null && Number.isFinite(s.v) && Math.abs(s.v) > bestV) {
       bestV = Math.abs(s.v);
       peakVelocityFrame = s.frame;
-      peakVelocityTimeSec = s.time;
+      peakVelocityTimeSec = tSec;
     }
     if (s.a !== undefined && s.a !== null && Number.isFinite(s.a) && Math.abs(s.a) > bestA) {
       bestA = Math.abs(s.a);
       peakAccelFrame = s.frame;
-      peakAccelTimeSec = s.time;
+      peakAccelTimeSec = tSec;
     }
     const pitchVal = s.pitch ?? s.elevationDeg;
     if (
@@ -822,64 +1112,199 @@ export function buildReportNarrativePackage(params: {
     src.description,
   ]);
 
+  // Optional Table 2.2: Test Article & Drop/Release Conditions
+  const section2TestArticleRows: string[][] | null = (() => {
+    if (!testArticle) return null;
+    const rows: string[][] = [];
+    if (testArticle.storeDesignation?.trim()) {
+      rows.push(['Test Article / Store Designation', testArticle.storeDesignation.trim()]);
+    }
+    if (track.mass !== undefined && Number.isFinite(track.mass)) {
+      rows.push(['Tracked Body / Store Mass', `${track.mass.toFixed(3)} kg`]);
+    }
+    if (testArticle.releaseHeightM?.trim()) {
+      rows.push(['Nominal Release Altitude / Drop Height', testArticle.releaseHeightM.trim()]);
+    }
+    if (testArticle.carrierPlatform?.trim()) {
+      rows.push(['Carrier Platform / Test Rig', testArticle.carrierPlatform.trim()]);
+    }
+    if (testArticle.ejectorSystem?.trim()) {
+      rows.push(['Release / Ejector Mechanism', testArticle.ejectorSystem.trim()]);
+    }
+    if (testArticle.ambientConditions?.trim()) {
+      rows.push(['Ambient / Meteorological Conditions', testArticle.ambientConditions.trim()]);
+    }
+    if (testArticle.targetSpec?.trim()) {
+      rows.push(['Acceptance / Clearance Specification', testArticle.targetSpec.trim()]);
+    }
+    // Only return a dedicated table if user provided at least one article/condition field
+    const userFieldCount = [
+      testArticle.storeDesignation,
+      testArticle.releaseHeightM,
+      testArticle.carrierPlatform,
+      testArticle.ejectorSystem,
+      testArticle.ambientConditions,
+      testArticle.targetSpec,
+    ].filter((v) => v && v.trim().length > 0).length;
+    return userFieldCount > 0 ? rows : null;
+  })();
+
   // ---------------- SECTION 4.0: QUANTITATIVE MOTION & KINEMATIC ANALYSIS ----------------
   const section4SummaryRows: string[][] = [];
-  if (summary && steps.length > 0) {
-    const xs = steps.map((s) => s.x);
-    const ys = steps.map((s) => s.y);
-    const vs = steps.map((s) => s.v ?? 0);
-    const as = steps.map((s) => s.a ?? 0);
-    const minOf = (arr: number[]) => Math.min(...arr);
-    const maxOf = (arr: number[]) => Math.max(...arr);
-    const meanOf = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / Math.max(1, arr.length);
+  const section4DropTestRows: string[][] = [];
+  const finiteStats = (vals: number[], digits: number, finalVal?: number | null): [string, string, string, string] => {
+    const clean = vals.filter((v) => Number.isFinite(v));
+    if (clean.length === 0) return ['--', '--', '--', '--'];
+    const mn = Math.min(...clean);
+    const mx = Math.max(...clean);
+    const avg = clean.reduce((a, b) => a + b, 0) / clean.length;
+    const fin = finalVal !== undefined && finalVal !== null && Number.isFinite(finalVal) ? finalVal : clean[clean.length - 1];
+    return [mn.toFixed(digits), mx.toFixed(digits), avg.toFixed(digits), fin.toFixed(digits)];
+  };
 
-    section4SummaryRows.push(
-      [
-        'X Position (m)',
-        minOf(xs).toFixed(4),
-        maxOf(xs).toFixed(4),
-        meanOf(xs).toFixed(4),
-        summary.finalPos.x.toFixed(4),
-      ],
-      [
-        'Y Position (m)',
-        minOf(ys).toFixed(4),
-        maxOf(ys).toFixed(4),
-        meanOf(ys).toFixed(4),
-        summary.finalPos.y.toFixed(4),
-      ]
-    );
+  if (summary && validSteps.length > 0) {
+    const firstValid = validSteps[0];
+    const lastValid = validSteps[validSteps.length - 1];
+    const massKg = Number.isFinite(track.mass) && track.mass > 0 ? track.mass : 1.0;
+
+    const xs = validSteps.map((s) => s.x);
+    const ys = validSteps.map((s) => s.y);
+    const zs = validSteps
+      .filter((s) => !s.isMonocularOnly && s.z !== undefined && Number.isFinite(s.z))
+      .map((s) => s.z as number);
+
+    const vxs = validSteps.map((s) => s.vx).filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const vys = validSteps.map((s) => s.vy).filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const vzs = validSteps
+      .filter((s) => !s.isMonocularOnly)
+      .map((s) => s.vz)
+      .filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const vs = validSteps.map((s) => s.v).filter((v): v is number => v !== undefined && Number.isFinite(v));
+
+    const axs = validSteps.map((s) => s.ax).filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const ays = validSteps.map((s) => s.ay).filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const azs = validSteps
+      .filter((s) => !s.isMonocularOnly)
+      .map((s) => s.az)
+      .filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const as = validSteps.map((s) => s.a).filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const gForces = as.map((a) => Math.abs(a) / 9.80665);
+    const machs = vs.map((v) => Math.abs(v) / 343.0);
+    const kes = vs.map((v) => 0.5 * massKg * v * v);
+
+    const pushRow = (label: string, stats: [string, string, string, string]) => {
+      section4SummaryRows.push([label, stats[0], stats[1], stats[2], stats[3]]);
+    };
+
+    pushRow('X Position (m)', finiteStats(xs, 4, summary.finalPos.x));
+    pushRow('Y Position (m)', finiteStats(ys, 4, summary.finalPos.y));
     if (is3D) {
-      const zs = steps.map((s) => s.z ?? 0);
-      section4SummaryRows.push([
-        'Z Position (m)',
-        minOf(zs).toFixed(4),
-        maxOf(zs).toFixed(4),
-        meanOf(zs).toFixed(4),
-        (summary.finalPos.z ?? 0).toFixed(4),
-      ]);
+      pushRow('Z Position (m)', finiteStats(zs, 4, summary.finalPos.z));
     }
-    section4SummaryRows.push(
+    pushRow('Vx Velocity (m/s)', finiteStats(vxs, 3, lastValid.vx));
+    pushRow('Vy Velocity (m/s)', finiteStats(vys, 3, lastValid.vy));
+    if (is3D) {
+      pushRow('Vz Velocity (m/s)', finiteStats(vzs, 3, lastValid.isMonocularOnly ? null : lastValid.vz));
+    }
+    pushRow('Resultant Speed |v| (m/s)', finiteStats(vs, 3, lastValid.v));
+    pushRow('Ax Accel (m/s^2)', finiteStats(axs, 3, lastValid.ax));
+    pushRow('Ay Accel (m/s^2)', finiteStats(ays, 3, lastValid.ay));
+    if (is3D) {
+      pushRow('Az Accel (m/s^2)', finiteStats(azs, 3, lastValid.isMonocularOnly ? null : lastValid.az));
+    }
+    pushRow('Resultant Accel |a| (m/s^2)', finiteStats(as, 3, lastValid.a));
+    const lastA = typeof lastValid.a === 'number' && Number.isFinite(lastValid.a) ? lastValid.a : null;
+    const lastV = typeof lastValid.v === 'number' && Number.isFinite(lastValid.v) ? lastValid.v : null;
+    pushRow('Load Factor (G)', finiteStats(gForces, 2, lastA !== null ? Math.abs(lastA) / 9.80665 : null));
+    pushRow('Mach Number (a = 343 m/s)', finiteStats(machs, 3, lastV !== null ? Math.abs(lastV) / 343.0 : null));
+    pushRow(`Kinetic Energy KE (J, m=${massKg.toFixed(2)} kg)`, finiteStats(kes, 2, lastV !== null ? 0.5 * massKg * lastV * lastV : null));
+
+    // Table 4.2: Defense Drop-Test & Ballistic Performance Metrics
+    const t0 = resolveStepEventTimeSec(firstValid);
+    const tEnd = resolveStepEventTimeSec(lastValid);
+    const initVStr =
+      summary.releaseVelocity !== undefined
+        ? `${summary.releaseVelocity.toFixed(3)} m/s`
+        : `${(firstValid.v ?? 0).toFixed(3)} m/s`;
+    const termVStr =
+      summary.terminalVelocity !== undefined
+        ? `${summary.terminalVelocity.toFixed(3)} m/s`
+        : `${(lastValid.v ?? 0).toFixed(3)} m/s`;
+    const firstVz =
+      is3D && !firstValid.isMonocularOnly && typeof firstValid.vz === 'number' && Number.isFinite(firstValid.vz)
+        ? firstValid.vz
+        : null;
+    const lastVz =
+      is3D && !lastValid.isMonocularOnly && typeof lastValid.vz === 'number' && Number.isFinite(lastValid.vz)
+        ? lastValid.vz
+        : null;
+    const initCompStr = `Vx=${(firstValid.vx ?? 0).toFixed(2)}, Vy=${(firstValid.vy ?? 0).toFixed(2)}${
+      firstVz !== null ? `, Vz=${firstVz.toFixed(2)}` : ''
+    } m/s`;
+    const termCompStr = `Vx=${(lastValid.vx ?? 0).toFixed(2)}, Vy=${(lastValid.vy ?? 0).toFixed(2)}${
+      lastVz !== null ? `, Vz=${lastVz.toFixed(2)}` : ''
+    } m/s`;
+    const qualityNote =
+      (summary.rejectedStepCount ?? 0) > 0 || (summary.monocularStepCount ?? 0) > 0
+        ? ` (${summary.rejectedStepCount ?? 0} rejected, ${summary.monocularStepCount ?? 0} monocular-only)`
+        : ' (100% valid)';
+
+    section4DropTestRows.push(
+      ['Time of Flight / Observation Window', `${summary.deltaTime.toFixed(4)} s (t0 = ${t0.toFixed(4)} s to t_end = ${tEnd.toFixed(4)} s)`],
+      ['Valid Kinematic Samples', `${validSteps.length} of ${steps.length} frames${qualityNote}`],
       [
-        'Resultant Speed |v| (m/s)',
-        minOf(vs).toFixed(3),
-        maxOf(vs).toFixed(3),
-        summary.meanVelocity.toFixed(3),
-        (steps[steps.length - 1].v ?? 0).toFixed(3),
+        'Vertical Drop / Elevation Excursion',
+        `${(summary.dropHeight ?? Math.abs(summary.displacementY)).toFixed(4)} m (dY = ${summary.displacementY.toFixed(4)} m${
+          summary.displacementZ !== undefined ? `, dZ = ${summary.displacementZ.toFixed(4)} m` : ''
+        })`,
       ],
       [
-        'Resultant Accel |a| (m/s^2)',
-        minOf(as).toFixed(3),
-        maxOf(as).toFixed(3),
-        summary.meanAcceleration.toFixed(3),
-        (steps[steps.length - 1].a ?? 0).toFixed(3),
+        'Horizontal Downrange / Lateral Drift',
+        `dX = ${summary.displacementX.toFixed(4)} m${
+          summary.displacementZ !== undefined ? ` | Cross/Depth dZ = ${summary.displacementZ.toFixed(4)} m` : ''
+        }`,
       ],
       [
-        'Peak Load Factor (G)',
-        '0.00',
-        summary.maxGForce.toFixed(2),
-        (summary.meanAcceleration / 9.80665).toFixed(2),
-        ((steps[steps.length - 1].a ?? 0) / 9.80665).toFixed(2),
+        'Total Path Length & Net Displacement',
+        `Path L = ${(summary.pathLength ?? summary.totalDisplacement).toFixed(4)} m | Net = ${summary.totalDisplacement.toFixed(4)} m${
+          summary.slantRange !== undefined ? ` | Slant Range R = ${summary.slantRange.toFixed(4)} m` : ''
+        }`,
+      ],
+      ['Initial Release Velocity (t0)', `${initVStr} (${initCompStr})`],
+      [
+        'Peak Resultant Velocity',
+        `${summary.maxVelocity.toFixed(3)} m/s${
+          peakVelocityFrame !== null && peakVelocityTimeSec !== null
+            ? ` at Frame ${peakVelocityFrame} (t = ${peakVelocityTimeSec.toFixed(4)} s)`
+            : ''
+        }`,
+      ],
+      ['Terminal / Impact Velocity (t_end)', `${termVStr} (${termCompStr})`],
+      [
+        'Flight-Path Angle (Release -> Terminal)',
+        `${summary.initialAngleDeg.toFixed(2)} deg -> ${(summary.impactAngleDeg ?? summary.initialAngleDeg).toFixed(2)} deg`,
+      ],
+      [
+        'Peak & Mean Load Factor (G)',
+        `Peak = ${summary.maxGForce.toFixed(2)} G (${summary.maxAcceleration.toFixed(2)} m/s^2)${
+          peakAccelFrame !== null ? ` at F${peakAccelFrame}` : ''
+        } | Mean = ${(summary.meanAcceleration / 9.80665).toFixed(2)} G`,
+      ],
+      [
+        'Measured Mean Vertical Accel vs. 1g',
+        `${(summary.effectiveVerticalAccelMps2 ?? summary.meanAy).toFixed(3)} m/s^2 (Ref g = 9.80665 m/s^2, |Delta| = ${Math.abs(Math.abs(summary.effectiveVerticalAccelMps2 ?? summary.meanAy) - 9.80665).toFixed(3)} m/s^2)`,
+      ],
+      [
+        'Peak Mach Number (ISA Sea-Level)',
+        `Mach ${(summary.machNumber ?? summary.maxVelocity / 343).toFixed(3)} (a = 343.0 m/s)`,
+      ],
+      [
+        'Kinetic Energy (Release / Peak / Terminal)',
+        `${(0.5 * massKg * Math.pow(summary.releaseVelocity ?? firstValid.v ?? 0, 2)).toFixed(2)} J / ${(summary.peakKineticEnergy ?? 0).toFixed(2)} J / ${(summary.terminalKineticEnergy ?? 0).toFixed(2)} J`,
+      ],
+      [
+        'Gravitational Potential Drop & Peak Momentum',
+        `Delta PE = ${(summary.potentialEnergyChange ?? massKg * 9.80665 * Math.abs(summary.displacementY)).toFixed(2)} J | Peak Momentum p = ${(summary.peakMomentum ?? massKg * summary.maxVelocity).toFixed(2)} kg*m/s`,
       ]
     );
   }
@@ -893,54 +1318,196 @@ export function buildReportNarrativePackage(params: {
         peakAccelTimeSec !== null && peakAccelFrame !== null
           ? ` at t = ${peakAccelTimeSec.toFixed(4)} s (Frame ${peakAccelFrame})`
           : ''
-      }. Across the ${summary.deltaTime.toFixed(4)} s observation window, total net displacement measured ${summary.totalDisplacement.toFixed(4)} m (dX = ${summary.displacementX.toFixed(4)} m, dY = ${summary.displacementY.toFixed(4)} m${
+      }. Across the ${summary.deltaTime.toFixed(4)} s observation window, total net displacement measured ${summary.totalDisplacement.toFixed(4)} m (path length L = ${(summary.pathLength ?? summary.totalDisplacement).toFixed(4)} m; dX = ${summary.displacementX.toFixed(4)} m, dY = ${summary.displacementY.toFixed(4)} m${
         summary.displacementZ !== undefined ? `, dZ = ${summary.displacementZ.toFixed(4)} m` : ''
-      }), with a mean translational speed of ${summary.meanVelocity.toFixed(3)} m/s (estimated Mach ${(summary.machNumber ?? 0).toFixed(2)}) and mean kinetic energy of ${summary.kineticEnergy.toFixed(3)} J.`
+      }), with a mean translational speed of ${summary.meanVelocity.toFixed(3)} m/s (terminal speed ${(summary.terminalVelocity ?? summary.meanVelocity).toFixed(3)} m/s, peak Mach ${(summary.machNumber ?? 0).toFixed(2)}) and mean kinetic energy of ${summary.kineticEnergy.toFixed(3)} J.`
     : 'Insufficient tracked coordinate samples to derive translational velocity and acceleration statistics.';
 
-  // 4.2 6-DOF Attitude & Clearance (only populated when 6-DOF data is present)
+  // 4.3 6-DOF Attitude, Angular Rates, Angular Accelerations, Pose Uncertainty & Virtual Clearance Envelope
   let section4SixDofParagraph: string | null = null;
   let section4SixDofRows: string[][] | null = null;
-  if (analysisMode === '6DOF' && steps.length > 0) {
-    const rolls = steps.map((s) => s.rollDeg ?? s.roll ?? 0);
-    const pitches = steps.map((s) => s.pitch ?? s.elevationDeg ?? 0);
-    const yaws = steps.map((s) => s.yaw ?? s.azimuthDeg ?? 0);
-    const minOf = (arr: number[]) => Math.min(...arr);
-    const maxOf = (arr: number[]) => Math.max(...arr);
-    const meanOf = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / Math.max(1, arr.length);
+  let section4ClearanceEnvelopeRows: string[][] | null = null;
+  const hasSixDofAttitudeData =
+    analysisMode === '6DOF' ||
+    validSteps.some(
+      (s) =>
+        (typeof s.rollDeg === 'number' && Number.isFinite(s.rollDeg)) ||
+        (typeof s.pitch === 'number' && Number.isFinite(s.pitch)) ||
+        (typeof s.yaw === 'number' && Number.isFinite(s.yaw))
+    );
+
+  if (hasSixDofAttitudeData && validSteps.length > 0) {
+    const rolls = validSteps.map((s) => s.rollDeg ?? s.roll ?? 0);
+    const pitches = validSteps.map((s) => s.pitch ?? s.elevationDeg ?? 0);
+    const yaws = validSteps.map((s) => s.yaw ?? s.azimuthDeg ?? 0);
+    const rates = computeSixDofAngularRates(validSteps);
+    const lastValid = validSteps[validSteps.length - 1];
+
+    const reprojVals = validSteps
+      .map((s) => s.reprojectionRMSE)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const sigmaPosVals = validSteps
+      .map((s) =>
+        typeof s.sigmaX === 'number' && typeof s.sigmaY === 'number' && typeof s.sigmaZ === 'number'
+          ? Math.hypot(s.sigmaX, s.sigmaY, s.sigmaZ) * 1000
+          : null
+      )
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const sigmaAttVals = validSteps
+      .map((s) =>
+        typeof s.sigmaRoll === 'number' && typeof s.sigmaPitch === 'number' && typeof s.sigmaYaw === 'number'
+          ? Math.max(Math.abs(s.sigmaRoll), Math.abs(s.sigmaPitch), Math.abs(s.sigmaYaw))
+          : null
+      )
+      .filter((v): v is number => v !== null && Number.isFinite(v));
 
     section4SixDofRows = [
-      [
-        'Roll Attitude (deg)',
-        minOf(rolls).toFixed(2),
-        maxOf(rolls).toFixed(2),
-        meanOf(rolls).toFixed(2),
-        (steps[steps.length - 1].rollDeg ?? steps[steps.length - 1].roll ?? 0).toFixed(2),
-      ],
-      [
-        'Pitch Attitude (deg)',
-        minOf(pitches).toFixed(2),
-        maxOf(pitches).toFixed(2),
-        meanOf(pitches).toFixed(2),
-        (steps[steps.length - 1].pitch ?? steps[steps.length - 1].elevationDeg ?? 0).toFixed(2),
-      ],
-      [
-        'Yaw Attitude (deg)',
-        minOf(yaws).toFixed(2),
-        maxOf(yaws).toFixed(2),
-        meanOf(yaws).toFixed(2),
-        (steps[steps.length - 1].yaw ?? steps[steps.length - 1].azimuthDeg ?? 0).toFixed(2),
-      ],
+      ['Roll Attitude phi (deg)', ...finiteStats(rolls, 2, lastValid.rollDeg ?? lastValid.roll ?? 0)],
+      ['Pitch Attitude theta (deg)', ...finiteStats(pitches, 2, lastValid.pitch ?? lastValid.elevationDeg ?? 0)],
+      ['Yaw Attitude psi (deg)', ...finiteStats(yaws, 2, lastValid.yaw ?? lastValid.azimuthDeg ?? 0)],
+      ['Roll Rate omega_phi (deg/s)', ...finiteStats(rates.rollRates, 2)],
+      ['Pitch Rate omega_theta (deg/s)', ...finiteStats(rates.pitchRates, 2)],
+      ['Yaw Rate omega_psi (deg/s)', ...finiteStats(rates.yawRates, 2)],
+      ['Roll Accel alpha_phi (deg/s^2)', ...finiteStats(rates.rollAccels, 1)],
+      ['Pitch Accel alpha_theta (deg/s^2)', ...finiteStats(rates.pitchAccels, 1)],
+      ['Yaw Accel alpha_psi (deg/s^2)', ...finiteStats(rates.yawAccels, 1)],
     ];
 
-    section4SixDofParagraph = `Rigid-body 6-DOF Euler orientation evaluated in the relative SE(3) frame "${graphConfig.referenceFrameMode || 'M_wrt_L'}" recorded Roll excursion from ${minOf(rolls).toFixed(2)} deg to ${maxOf(rolls).toFixed(2)} deg, Pitch from ${minOf(pitches).toFixed(2)} deg to ${maxOf(pitches).toFixed(2)} deg, and Yaw from ${minOf(yaws).toFixed(2)} deg to ${maxOf(yaws).toFixed(2)} deg.${
+    if (reprojVals.length > 0) {
+      section4SixDofRows.push(['PnP Reprojection RMSE (px)', ...finiteStats(reprojVals, 3, lastValid.reprojectionRMSE)]);
+    }
+    if (sigmaPosVals.length > 0) {
+      section4SixDofRows.push(['SE(3) 1-Sigma Pos. RSS (mm)', ...finiteStats(sigmaPosVals, 2)]);
+    }
+    if (sigmaAttVals.length > 0) {
+      section4SixDofRows.push(['SE(3) 1-Sigma Max Att. (deg)', ...finiteStats(sigmaAttVals, 3)]);
+    }
+
+    // Build Per-Critical-Point Virtual Store-to-Pylon Clearance Envelope Table
+    const vpEnvelopeMap = new Map<
+      string,
+      {
+        name: string;
+        minClrM: number;
+        maxClrM: number;
+        frame: number;
+        timeSec: number;
+        x: number;
+        y: number;
+        z: number;
+      }
+    >();
+    for (const s of validSteps) {
+      if (!s.virtualPoints) continue;
+      const tSec = resolveStepEventTimeSec(s);
+      for (const [vpKey, vp] of Object.entries(s.virtualPoints)) {
+        const clr = resolveVirtualPointClearanceM(
+          vp as { x: number; y: number; z: number; clearanceM?: number; clearanceMeters?: number }
+        );
+        if (clr === null) continue;
+        const label = vp.name || vpKey;
+        const existing = vpEnvelopeMap.get(vpKey);
+        if (!existing) {
+          vpEnvelopeMap.set(vpKey, {
+            name: label,
+            minClrM: clr,
+            maxClrM: clr,
+            frame: s.frame,
+            timeSec: tSec,
+            x: vp.x,
+            y: vp.y,
+            z: vp.z,
+          });
+        } else {
+          if (clr < existing.minClrM) {
+            existing.minClrM = clr;
+            existing.frame = s.frame;
+            existing.timeSec = tSec;
+            existing.x = vp.x;
+            existing.y = vp.y;
+            existing.z = vp.z;
+          }
+          if (clr > existing.maxClrM) existing.maxClrM = clr;
+        }
+      }
+    }
+    if (vpEnvelopeMap.size > 0) {
+      section4ClearanceEnvelopeRows = Array.from(vpEnvelopeMap.values())
+        .sort((a, b) => a.minClrM - b.minClrM)
+        .map((e) => [
+          e.name,
+          `${(e.minClrM * 1000).toFixed(1)} mm`,
+          `${e.minClrM.toFixed(4)} m`,
+          `F${e.frame} (${e.timeSec.toFixed(4)} s)`,
+          `(${e.x.toFixed(3)}, ${e.y.toFixed(3)}, ${e.z.toFixed(3)}) m`,
+        ]);
+    }
+
+    section4DropTestRows.push(
+      [
+        '6-DOF Peak Angular Rates (Roll / Pitch / Yaw)',
+        `${rates.maxRollRate.toFixed(2)} / ${rates.maxPitchRate.toFixed(2)} / ${rates.maxYawRate.toFixed(2)} deg/s`,
+      ],
+      [
+        '6-DOF Peak Angular Accel (Roll / Pitch / Yaw)',
+        `${rates.maxRollAccel.toFixed(1)} / ${rates.maxPitchAccel.toFixed(1)} / ${rates.maxYawAccel.toFixed(1)} deg/s^2`,
+      ]
+    );
+    if (reprojVals.length > 0) {
+      const meanRmse = reprojVals.reduce((a, b) => a + b, 0) / reprojVals.length;
+      section4DropTestRows.push([
+        '6-DOF PnP Reprojection Residual (Mean / Max)',
+        `${meanRmse.toFixed(3)} px / ${Math.max(...reprojVals).toFixed(3)} px`,
+      ]);
+    }
+    if (minClr) {
+      section4DropTestRows.push([
+        'Minimum Store-to-Pylon Virtual Clearance',
+        `${(minClr.value * 1000).toFixed(1)} mm (${minClr.value.toFixed(4)} m) at "${minClr.label}" on Frame ${minClr.frame}`,
+      ]);
+    }
+
+    const rollMin = Math.min(...rolls);
+    const rollMax = Math.max(...rolls);
+    const pitchMin = Math.min(...pitches);
+    const pitchMax = Math.max(...pitches);
+    const yawMin = Math.min(...yaws);
+    const yawMax = Math.max(...yaws);
+
+    section4SixDofParagraph = `Rigid-body 6-DOF Euler orientation evaluated in the relative SE(3) frame "${graphConfig.referenceFrameMode || 'M_wrt_L'}" recorded Roll excursion from ${rollMin.toFixed(2)} deg to ${rollMax.toFixed(2)} deg (peak rate ${rates.maxRollRate.toFixed(1)} deg/s, peak accel ${rates.maxRollAccel.toFixed(1)} deg/s^2), Pitch from ${pitchMin.toFixed(2)} deg to ${pitchMax.toFixed(2)} deg (peak rate ${rates.maxPitchRate.toFixed(1)} deg/s, peak accel ${rates.maxPitchAccel.toFixed(1)} deg/s^2), and Yaw from ${yawMin.toFixed(2)} deg to ${yawMax.toFixed(2)} deg (peak rate ${rates.maxYawRate.toFixed(1)} deg/s).${
+      reprojVals.length > 0
+        ? ` Mean PnP fiducial reprojection residual measured ${(reprojVals.reduce((a, b) => a + b, 0) / reprojVals.length).toFixed(3)} px.`
+        : ''
+    }${
       minClr
-        ? ` Virtual critical point clearance monitoring identified a minimum separation distance of ${minClr.value.toFixed(4)} m at "${minClr.label}" on Frame ${minClr.frame}.`
+        ? ` Virtual critical point clearance monitoring identified a minimum separation distance of ${minClr.value.toFixed(4)} m (${(minClr.value * 1000).toFixed(1)} mm) at "${minClr.label}" on Frame ${minClr.frame}.`
         : ' No virtual clearance violations were recorded across the separation envelope.'
     }`;
   }
 
-  const section4PlotInterpretation = `The Publication-Light plots below depict the physical trajectory and kinematic response of "${track.name}" plotted on calibrated white-paper axes. All plotted series incorporate the active ${filterDesc} conditioning and reflect the certified +/-${errorReport.p95ErrorPct.toFixed(3)}% (2-Sigma) measurement confidence envelope.`;
+  // Optional Multi-Track Comparison Summary when multiple tracks exist
+  const section4MultiTrackRows: string[][] | null = (() => {
+    if (!allTracks || allTracks.length <= 1) return null;
+    const populated = allTracks.filter((t) => t.steps && t.steps.length > 0);
+    if (populated.length <= 1) return null;
+    return populated.map((t) => {
+      const s = computeTrackSummary(t, fps, is3D);
+      if (!s) {
+        return [t.name, '0', '--', '--', '--', '--', '--'];
+      }
+      return [
+        t.name + (t.id === track.id ? ' [Primary]' : ''),
+        String(s.validStepCount ?? s.stepCount),
+        `${s.deltaTime.toFixed(3)} s`,
+        `${s.totalDisplacement.toFixed(3)} m`,
+        `${s.maxVelocity.toFixed(2)} m/s`,
+        `${(s.terminalVelocity ?? s.meanVelocity).toFixed(2)} m/s`,
+        `${s.maxGForce.toFixed(2)} G`,
+      ];
+    });
+  })();
+
+  const section4PlotInterpretation = `The Publication-Light plots below depict the physical trajectory, multi-view spatial geometry, and kinematic response of "${track.name}" plotted on calibrated white-paper axes. All plotted series incorporate the active ${filterDesc} conditioning and reflect the certified +/-${errorReport.p95ErrorPct.toFixed(3)}% (2-Sigma) measurement confidence envelope.`;
 
   return {
     analysisMode,
@@ -963,13 +1530,17 @@ export function buildReportNarrativePackage(params: {
     section1VerdictBanner: gradeHeadline,
     section2Paragraph,
     section2ConfigRows,
+    section2TestArticleRows,
     section3CalibrationParagraph,
     section3ErrorBudgetParagraph,
     section3BudgetRows,
     section4KinematicsParagraph,
     section4SummaryRows,
+    section4DropTestRows,
     section4SixDofParagraph,
     section4SixDofRows,
+    section4ClearanceEnvelopeRows,
+    section4MultiTrackRows,
     section4PlotInterpretation,
   };
 }

@@ -17,12 +17,20 @@ import {
 } from './pdfLayoutEngine';
 import {
   DefenseReportConfig,
+  ReportCustomSection,
+  ReportGraphPresetId,
   ReportMediaSummary,
   ReportNarrativePackage,
   ReportSnapshotItem,
+  ReportSnapshotLayout,
+  Spatial3DViewPreset,
   buildReportNarrativePackage,
+  computeSixDofAngularRates,
   createDefaultDefenseReportConfig,
   getSnapshotKindLabel,
+  isValidKinematicsStep,
+  resolveStepEventTimeSec,
+  resolveVirtualPointClearanceM,
   selectTelemetryTableRows,
 } from './reportNarrativeBuilder';
 import { DEFAULT_GRAPH_CONFIG, deriveSixChannelSeries } from './sixChannelGraphing';
@@ -77,26 +85,39 @@ export interface ReportCustomOptions {
 
 export interface ReportKinematicsSummary {
   stepCount: number;
+  validStepCount?: number;
+  rejectedStepCount?: number;
+  monocularStepCount?: number;
   initialPos: { x: number; y: number; z?: number };
   finalPos: { x: number; y: number; z?: number };
   displacementX: number;
   displacementY: number;
   displacementZ?: number;
   totalDisplacement: number; // 2D hypot(dx,dy) or 3D hypot(dx,dy,dz)
+  pathLength?: number; // Cumulative arc length along trajectory
+  dropHeight?: number; // Vertical excursion magnitude
   deltaTime: number;
   meanVx: number;
   meanVy: number;
   meanVz?: number;
   meanVelocity: number;
   maxVelocity: number;
+  releaseVelocity?: number;
+  terminalVelocity?: number;
   meanAx: number;
   meanAy: number;
   meanAz?: number;
   meanAcceleration: number;
   maxAcceleration: number;
+  effectiveVerticalAccelMps2?: number;
   maxGForce: number;
   kineticEnergy: number;
+  peakKineticEnergy?: number;
+  terminalKineticEnergy?: number;
+  potentialEnergyChange?: number;
+  peakMomentum?: number;
   initialAngleDeg: number;
+  impactAngleDeg?: number;
   machNumber?: number;
   maxAltitudeZ?: number;
   slantRange?: number;
@@ -156,6 +177,8 @@ function createSafeCanvas2D(
 
 /**
  * Computes kinematics summary metrics for a given track (2D, 3D & 6-DOF).
+ * Guards strictly against rejected DLT (NaN), 6-DOF occlusions (valid: false),
+ * and monocular-only depth gaps (isMonocularOnly: true), and uses canonical eventTimeSec.
  */
 export function computeTrackSummary(
   track: Track,
@@ -164,21 +187,60 @@ export function computeTrackSummary(
 ): ReportKinematicsSummary | null {
   if (!track.steps || track.steps.length === 0) return null;
 
-  const steps = track.steps;
+  const allSteps = track.steps;
+  const steps = allSteps.filter(isValidKinematicsStep);
+  if (steps.length === 0) return null;
+
+  const rejectedStepCount = allSteps.length - steps.length;
+  const monocularStepCount = steps.filter((s) => s.isMonocularOnly === true).length;
+
   const initial = steps[0];
   const final = steps[steps.length - 1];
+
+  const valid3DSteps = is3D
+    ? steps.filter((s) => !s.isMonocularOnly && s.z !== undefined && Number.isFinite(s.z))
+    : [];
+  const first3D = valid3DSteps[0];
+  const last3D = valid3DSteps[valid3DSteps.length - 1];
 
   const dx = final.x - initial.x;
   const dy = final.y - initial.y;
   const dz =
-    is3D && final.z !== undefined && initial.z !== undefined ? final.z - initial.z : 0;
+    is3D && first3D && last3D && first3D.z !== undefined && last3D.z !== undefined
+      ? last3D.z - first3D.z
+      : 0;
 
-  const totalDisplacement = is3D ? Math.hypot(dx, dy, dz) : Math.hypot(dx, dy);
-  const deltaTime = Math.max(0.000001, final.time - initial.time);
+  const totalDisplacement = is3D && valid3DSteps.length >= 2 ? Math.hypot(dx, dy, dz) : Math.hypot(dx, dy);
+  const deltaTime = Math.max(0.000001, resolveStepEventTimeSec(final) - resolveStepEventTimeSec(initial));
+
+  // Cumulative 2D/3D trajectory path length
+  let pathLength = 0;
+  for (let i = 1; i < steps.length; i++) {
+    const prev = steps[i - 1];
+    const curr = steps[i];
+    const segDx = curr.x - prev.x;
+    const segDy = curr.y - prev.y;
+    const useSegZ =
+      is3D &&
+      !prev.isMonocularOnly &&
+      !curr.isMonocularOnly &&
+      prev.z !== undefined &&
+      curr.z !== undefined &&
+      Number.isFinite(prev.z) &&
+      Number.isFinite(curr.z);
+    const segDz = useSegZ ? (curr.z as number) - (prev.z as number) : 0;
+    pathLength += Math.hypot(segDx, segDy, segDz);
+  }
 
   const validV = steps.filter(
-    (s) => s.v !== undefined && s.v !== null && !Number.isNaN(s.v)
+    (s) => s.v !== undefined && s.v !== null && Number.isFinite(s.v)
   );
+  const validVzSteps = is3D
+    ? steps.filter(
+        (s) => !s.isMonocularOnly && s.vz !== undefined && s.vz !== null && Number.isFinite(s.vz)
+      )
+    : [];
+
   let meanVx = 0;
   let meanVy = 0;
   let meanVz = 0;
@@ -186,13 +248,13 @@ export function computeTrackSummary(
   let maxV = 0;
 
   if (validV.length > 0) {
-    meanVx = validV.reduce((acc, s) => acc + (s.vx || 0), 0) / validV.length;
-    meanVy = validV.reduce((acc, s) => acc + (s.vy || 0), 0) / validV.length;
-    if (is3D) {
-      meanVz = validV.reduce((acc, s) => acc + (s.vz || 0), 0) / validV.length;
+    meanVx = validV.reduce((acc, s) => acc + (Number.isFinite(s.vx) ? (s.vx as number) : 0), 0) / validV.length;
+    meanVy = validV.reduce((acc, s) => acc + (Number.isFinite(s.vy) ? (s.vy as number) : 0), 0) / validV.length;
+    if (is3D && validVzSteps.length > 0) {
+      meanVz = validVzSteps.reduce((acc, s) => acc + (s.vz as number), 0) / validVzSteps.length;
     }
-    meanV = validV.reduce((acc, s) => acc + (s.v || 0), 0) / validV.length;
-    maxV = Math.max(...validV.map((s) => s.v || 0));
+    meanV = validV.reduce((acc, s) => acc + (s.v as number), 0) / validV.length;
+    maxV = Math.max(...validV.map((s) => Math.abs(s.v as number)));
   } else if (deltaTime > 0) {
     meanVx = dx / deltaTime;
     meanVy = dy / deltaTime;
@@ -201,9 +263,20 @@ export function computeTrackSummary(
     maxV = meanV;
   }
 
+  const releaseVelocity =
+    validV.length > 0 ? Math.abs(validV[0].v as number) : Math.hypot(meanVx, meanVy, is3D ? meanVz : 0);
+  const terminalVelocity =
+    validV.length > 0 ? Math.abs(validV[validV.length - 1].v as number) : meanV;
+
   const validA = steps.filter(
-    (s) => s.a !== undefined && s.a !== null && !Number.isNaN(s.a)
+    (s) => s.a !== undefined && s.a !== null && Number.isFinite(s.a)
   );
+  const validAzSteps = is3D
+    ? steps.filter(
+        (s) => !s.isMonocularOnly && s.az !== undefined && s.az !== null && Number.isFinite(s.az)
+      )
+    : [];
+
   let meanAx = 0;
   let meanAy = 0;
   let meanAz = 0;
@@ -211,58 +284,91 @@ export function computeTrackSummary(
   let maxA = 0;
 
   if (validA.length > 0) {
-    meanAx = validA.reduce((acc, s) => acc + (s.ax || 0), 0) / validA.length;
-    meanAy = validA.reduce((acc, s) => acc + (s.ay || 0), 0) / validA.length;
-    if (is3D) {
-      meanAz = validA.reduce((acc, s) => acc + (s.az || 0), 0) / validA.length;
+    meanAx = validA.reduce((acc, s) => acc + (Number.isFinite(s.ax) ? (s.ax as number) : 0), 0) / validA.length;
+    meanAy = validA.reduce((acc, s) => acc + (Number.isFinite(s.ay) ? (s.ay as number) : 0), 0) / validA.length;
+    if (is3D && validAzSteps.length > 0) {
+      meanAz = validAzSteps.reduce((acc, s) => acc + (s.az as number), 0) / validAzSteps.length;
     }
-    meanA = validA.reduce((acc, s) => acc + (s.a || 0), 0) / validA.length;
-    maxA = Math.max(...validA.map((s) => Math.abs(s.a || 0)));
+    meanA = validA.reduce((acc, s) => acc + Math.abs(s.a as number), 0) / validA.length;
+    maxA = Math.max(...validA.map((s) => Math.abs(s.a as number)));
   }
 
+  const massKg = Number.isFinite(track.mass) && track.mass > 0 ? track.mass : 1.0;
   const maxGForce = maxA / 9.80665;
-  const kineticEnergy = 0.5 * (track.mass ?? 1.0) * Math.pow(meanV, 2);
+  const kineticEnergy = 0.5 * massKg * Math.pow(meanV, 2);
+  const peakKineticEnergy = 0.5 * massKg * Math.pow(maxV, 2);
+  const terminalKineticEnergy = 0.5 * massKg * Math.pow(terminalVelocity, 2);
+  const peakMomentum = massKg * maxV;
+
+  // Vertical drop height: pick dominant vertical axis (|dz| when 3D Z dominates vertical motion, else |dy|)
+  const dropHeight =
+    is3D && valid3DSteps.length >= 2 && Math.abs(dz) > Math.abs(dy)
+      ? Math.abs(dz)
+      : Math.abs(dy);
+  const effectiveVerticalAccelMps2 =
+    is3D && validAzSteps.length > 0 && Math.abs(meanAz) > Math.abs(meanAy)
+      ? meanAz
+      : meanAy;
+  const potentialEnergyChange = massKg * 9.80665 * dropHeight;
 
   let initialAngleDeg = 0;
+  let impactAngleDeg = 0;
   if (steps.length >= 2) {
     const s0 = steps[0];
     const s1 = steps[1];
     initialAngleDeg = (Math.atan2(s1.y - s0.y, s1.x - s0.x) * 180) / Math.PI;
+    const sPrev = steps[steps.length - 2];
+    const sLast = steps[steps.length - 1];
+    impactAngleDeg = (Math.atan2(sLast.y - sPrev.y, sLast.x - sPrev.x) * 180) / Math.PI;
   }
 
   const speedOfSound = 343;
-  const machNumber = maxV > 0 ? Number((maxV / speedOfSound).toFixed(2)) : undefined;
+  const machNumber = maxV > 0 ? Number((maxV / speedOfSound).toFixed(3)) : undefined;
 
   let maxAltitudeZ: number | undefined;
   let slantRange: number | undefined;
-  if (is3D) {
-    const zs = steps.map((s) => s.z ?? 0);
-    maxAltitudeZ = zs.length > 0 ? Math.max(...zs) : undefined;
-    slantRange = Math.hypot(final.x, final.y, final.z ?? 0);
+  if (is3D && valid3DSteps.length > 0) {
+    const zs = valid3DSteps.map((s) => s.z as number);
+    maxAltitudeZ = Math.max(...zs);
+    const refZ = last3D?.z ?? 0;
+    slantRange = Math.hypot(final.x, final.y, refZ);
   }
 
   return {
-    stepCount: steps.length,
-    initialPos: { x: initial.x, y: initial.y, z: initial.z },
-    finalPos: { x: final.x, y: final.y, z: final.z },
+    stepCount: allSteps.length,
+    validStepCount: steps.length,
+    rejectedStepCount,
+    monocularStepCount,
+    initialPos: { x: initial.x, y: initial.y, z: first3D?.z },
+    finalPos: { x: final.x, y: final.y, z: last3D?.z },
     displacementX: dx,
     displacementY: dy,
-    displacementZ: is3D ? dz : undefined,
+    displacementZ: is3D && valid3DSteps.length >= 2 ? dz : undefined,
     totalDisplacement,
+    pathLength,
+    dropHeight,
     deltaTime,
     meanVx,
     meanVy,
-    meanVz: is3D ? meanVz : undefined,
+    meanVz: is3D && validVzSteps.length > 0 ? meanVz : undefined,
     meanVelocity: meanV,
     maxVelocity: maxV,
+    releaseVelocity,
+    terminalVelocity,
     meanAx,
     meanAy,
-    meanAz: is3D ? meanAz : undefined,
+    meanAz: is3D && validAzSteps.length > 0 ? meanAz : undefined,
     meanAcceleration: meanA,
     maxAcceleration: maxA,
+    effectiveVerticalAccelMps2,
     maxGForce,
     kineticEnergy,
+    peakKineticEnergy,
+    terminalKineticEnergy,
+    potentialEnergyChange,
+    peakMomentum,
     initialAngleDeg,
+    impactAngleDeg,
     machNumber,
     maxAltitudeZ,
     slantRange,
@@ -273,9 +379,18 @@ export function computeTrackSummary(
 // PUBLICATION-LIGHT CRISP WHITE-PAPER GRAPH RENDERERS
 // ============================================================================
 
+export interface PublicationChartExtraTrace {
+  yValues: Array<number | null | undefined>;
+  label: string;
+  color: string;
+  dashed?: boolean;
+}
+
 export interface PublicationChartSeries {
-  xValues: number[];
-  yValues: number[];
+  xValues: Array<number | null | undefined>;
+  yValues: Array<number | null | undefined>;
+  /** Optional additional overlaid curves sharing xValues (e.g. Vx, Vy, Vz or Roll, Pitch, Yaw) */
+  extraSeries?: PublicationChartExtraTrace[];
   /** Optional +/- 2-Sigma error half-width per sample (same units as yValues) */
   errorBandY?: number[];
   xLabel: string;
@@ -289,7 +404,7 @@ export interface PublicationChartSeries {
 
 /**
  * Renders a publication-grade white-background, crisp black-axis technical plot
- * suitable for embedding directly inside official Word-style engineering PDFs.
+ * supporting single or multi-trace overlaid series and strict null/NaN gap breaking.
  * Returns null cleanly in headless Node environments without Canvas2D.
  */
 export function renderPublicationLightChartSnapshot(
@@ -304,6 +419,7 @@ export function renderPublicationLightChartSnapshot(
   const {
     xValues,
     yValues,
+    extraSeries = [],
     errorBandY,
     xLabel,
     yLabel,
@@ -341,29 +457,52 @@ export function renderPublicationLightChartSnapshot(
   ctx.lineWidth = 1.4;
   ctx.strokeRect(margin.left, margin.top, plotW, plotH);
 
-  const n = Math.min(xValues.length, yValues.length);
-  const validPts: Array<{ x: number; y: number; err: number }> = [];
-  for (let i = 0; i < n; i++) {
-    const xv = xValues[i];
-    const yv = yValues[i];
-    if (Number.isFinite(xv) && Number.isFinite(yv)) {
-      const ev = errorBandY && Number.isFinite(errorBandY[i]) ? Math.abs(errorBandY[i]) : 0;
-      validPts.push({ x: xv, y: yv, err: ev });
+  const allTraces: Array<{
+    label: string;
+    color: string;
+    dashed?: boolean;
+    yValues: Array<number | null | undefined>;
+    isPrimary: boolean;
+  }> = [
+    { label: traceLabel, color: strokeColor, yValues, isPrimary: true },
+    ...extraSeries.map((ex) => ({ ...ex, isPrimary: false })),
+  ];
+
+  // Collect global finite bounds across all traces
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let anyValid = false;
+  let hasErrorBand = false;
+
+  for (const tr of allTraces) {
+    const len = Math.min(xValues.length, tr.yValues.length);
+    for (let i = 0; i < len; i++) {
+      const xv = xValues[i];
+      const yv = tr.yValues[i];
+      if (typeof xv === 'number' && Number.isFinite(xv) && typeof yv === 'number' && Number.isFinite(yv)) {
+        anyValid = true;
+        const ev =
+          tr.isPrimary && errorBandY && Number.isFinite(errorBandY[i])
+            ? Math.abs(errorBandY[i])
+            : 0;
+        if (ev > 0) hasErrorBand = true;
+        if (xv < minX) minX = xv;
+        if (xv > maxX) maxX = xv;
+        if (yv - ev < minY) minY = yv - ev;
+        if (yv + ev > maxY) maxY = yv + ev;
+      }
     }
   }
 
-  if (validPts.length === 0) {
+  if (!anyValid) {
     ctx.fillStyle = '#555555';
     ctx.font = 'italic 14px Helvetica, Arial, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText('No finite telemetry samples available for this channel.', margin.left + plotW / 2, margin.top + plotH / 2);
     return canvas.toDataURL('image/png');
   }
-
-  let minX = Math.min(...validPts.map((p) => p.x));
-  let maxX = Math.max(...validPts.map((p) => p.x));
-  let minY = Math.min(...validPts.map((p) => p.y - p.err));
-  let maxY = Math.max(...validPts.map((p) => p.y + p.err));
 
   if (forceZeroOrigin) {
     minX = Math.min(0, minX);
@@ -408,7 +547,6 @@ export function renderPublicationLightChartSnapshot(
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Tick mark
     ctx.strokeStyle = '#000000';
     ctx.lineWidth = 1.2;
     ctx.beginPath();
@@ -434,7 +572,6 @@ export function renderPublicationLightChartSnapshot(
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Tick mark
     ctx.strokeStyle = '#000000';
     ctx.lineWidth = 1.2;
     ctx.beginPath();
@@ -448,7 +585,7 @@ export function renderPublicationLightChartSnapshot(
     ctx.fillText(yFmt, margin.left - 9, sy + 4);
   }
 
-  // Zero reference lines (thin solid dark gray)
+  // Zero reference lines
   if (minY < 0 && maxY > 0) {
     const zy = toY(0);
     ctx.strokeStyle = '#555555';
@@ -468,54 +605,89 @@ export function renderPublicationLightChartSnapshot(
     ctx.stroke();
   }
 
-  // Optional +/- 2-Sigma translucent gray uncertainty envelope
-  const hasErrorBand = validPts.some((p) => p.err > 0);
-  if (hasErrorBand && validPts.length >= 2) {
-    ctx.fillStyle = 'rgba(100, 116, 139, 0.18)';
-    ctx.beginPath();
-    validPts.forEach((p, idx) => {
-      const sx = toX(p.x);
-      const sy = toY(p.y + p.err);
-      if (idx === 0) ctx.moveTo(sx, sy);
-      else ctx.lineTo(sx, sy);
-    });
-    for (let idx = validPts.length - 1; idx >= 0; idx--) {
-      const p = validPts[idx];
-      ctx.lineTo(toX(p.x), toY(p.y - p.err));
+  // Optional +/- 2-Sigma translucent gray uncertainty envelope on primary trace (broken on null gaps)
+  if (hasErrorBand) {
+    const primaryLen = Math.min(xValues.length, yValues.length);
+    let seg: Array<{ x: number; y: number; err: number }> = [];
+    const flushBand = () => {
+      if (seg.length >= 2) {
+        ctx.fillStyle = 'rgba(100, 116, 139, 0.18)';
+        ctx.beginPath();
+        seg.forEach((p, idx) => {
+          const sx = toX(p.x);
+          const sy = toY(p.y + p.err);
+          if (idx === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        });
+        for (let idx = seg.length - 1; idx >= 0; idx--) {
+          const p = seg[idx];
+          ctx.lineTo(toX(p.x), toY(p.y - p.err));
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+      seg = [];
+    };
+    for (let i = 0; i < primaryLen; i++) {
+      const xv = xValues[i];
+      const yv = yValues[i];
+      if (typeof xv === 'number' && Number.isFinite(xv) && typeof yv === 'number' && Number.isFinite(yv)) {
+        const ev = errorBandY && Number.isFinite(errorBandY[i]) ? Math.abs(errorBandY[i]) : 0;
+        seg.push({ x: xv, y: yv, err: ev });
+      } else {
+        flushBand();
+      }
     }
-    ctx.closePath();
-    ctx.fill();
+    flushBand();
   }
 
-  // Primary data curve
-  ctx.strokeStyle = strokeColor;
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  validPts.forEach((p, idx) => {
-    const sx = toX(p.x);
-    const sy = toY(p.y);
-    if (idx === 0) ctx.moveTo(sx, sy);
-    else ctx.lineTo(sx, sy);
-  });
-  ctx.stroke();
-
-  // Crisp markers (subsampled if very dense so publication graph stays legible)
-  const markerStride = Math.max(1, Math.floor(validPts.length / 45));
-  validPts.forEach((p, idx) => {
-    const isEnd = idx === 0 || idx === validPts.length - 1;
-    if (!isEnd && idx % markerStride !== 0) return;
-    const sx = toX(p.x);
-    const sy = toY(p.y);
-    ctx.fillStyle = isEnd ? '#000000' : strokeColor;
+  // Render all traces cleanly, breaking path across null/NaN occlusion gaps
+  for (const tr of allTraces) {
+    const len = Math.min(xValues.length, tr.yValues.length);
+    ctx.strokeStyle = tr.color;
+    ctx.lineWidth = tr.isPrimary ? 2.4 : 2.0;
+    ctx.setLineDash(tr.dashed ? [6, 4] : []);
     ctx.beginPath();
-    ctx.arc(sx, sy, isEnd ? 4.5 : 2.8, 0, Math.PI * 2);
-    ctx.fill();
-    if (isEnd) {
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
+    let inSegment = false;
+    const validForMarkers: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i < len; i++) {
+      const xv = xValues[i];
+      const yv = tr.yValues[i];
+      if (typeof xv === 'number' && Number.isFinite(xv) && typeof yv === 'number' && Number.isFinite(yv)) {
+        const sx = toX(xv);
+        const sy = toY(yv);
+        if (!inSegment) {
+          ctx.moveTo(sx, sy);
+          inSegment = true;
+        } else {
+          ctx.lineTo(sx, sy);
+        }
+        validForMarkers.push({ x: xv, y: yv });
+      } else {
+        inSegment = false;
+      }
     }
-  });
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Crisp markers (subsampled for dense curves)
+    const markerStride = Math.max(1, Math.floor(validForMarkers.length / 40));
+    validForMarkers.forEach((p, idx) => {
+      const isEnd = idx === 0 || idx === validForMarkers.length - 1;
+      if (!isEnd && idx % markerStride !== 0) return;
+      const sx = toX(p.x);
+      const sy = toY(p.y);
+      ctx.fillStyle = isEnd && allTraces.length === 1 ? '#000000' : tr.color;
+      ctx.beginPath();
+      ctx.arc(sx, sy, isEnd ? 4.0 : 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      if (isEnd) {
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+      }
+    });
+  }
 
   // Crisp axis labels
   ctx.fillStyle = '#000000';
@@ -529,37 +701,877 @@ export function renderPublicationLightChartSnapshot(
   ctx.fillText(sanitizeWinAnsiAscii(yLabel), 0, 0);
   ctx.restore();
 
-  // Minimal publication legend box (top-right inside plot frame)
-  const legW = hasErrorBand ? 215 : 175;
-  const legH = hasErrorBand ? 44 : 26;
+  // Publication legend box (top-right inside plot frame)
+  const legendEntries = allTraces.map((tr) => ({
+    label: sanitizeWinAnsiAscii(tr.label),
+    color: tr.color,
+    dashed: tr.dashed,
+    isBand: false,
+  }));
+  if (hasErrorBand) {
+    legendEntries.push({
+      label: '+/- 2-Sigma Bound',
+      color: 'rgba(100, 116, 139, 0.30)',
+      dashed: false,
+      isBand: true,
+    });
+  }
+  ctx.font = '11px Helvetica, Arial, sans-serif';
+  const maxLabelW = Math.max(...legendEntries.map((e) => ctx.measureText(e.label).width), 95);
+  const legW = Math.min(plotW * 0.48, maxLabelW + 56);
+  const legH = 10 + legendEntries.length * 18;
   const legX = margin.left + plotW - legW - 10;
   const legY = margin.top + 10;
+
   ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
   ctx.fillRect(legX, legY, legW, legH);
   ctx.strokeStyle = '#888888';
   ctx.lineWidth = 0.8;
   ctx.strokeRect(legX, legY, legW, legH);
 
-  ctx.strokeStyle = strokeColor;
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  ctx.moveTo(legX + 10, legY + 13);
-  ctx.lineTo(legX + 34, legY + 13);
-  ctx.stroke();
-
-  ctx.fillStyle = '#000000';
-  ctx.font = '11px Helvetica, Arial, sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText(sanitizeWinAnsiAscii(traceLabel), legX + 42, legY + 17);
-
-  if (hasErrorBand) {
-    ctx.fillStyle = 'rgba(100, 116, 139, 0.30)';
-    ctx.fillRect(legX + 10, legY + 26, 24, 10);
-    ctx.fillStyle = '#333333';
-    ctx.fillText('+/- 2-Sigma Bound', legX + 42, legY + 35);
-  }
+  legendEntries.forEach((entry, idx) => {
+    const rowY = legY + 15 + idx * 18;
+    if (entry.isBand) {
+      ctx.fillStyle = entry.color;
+      ctx.fillRect(legX + 10, rowY - 7, 24, 10);
+    } else {
+      ctx.strokeStyle = entry.color;
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash(entry.dashed ? [5, 3] : []);
+      ctx.beginPath();
+      ctx.moveTo(legX + 10, rowY - 2);
+      ctx.lineTo(legX + 34, rowY - 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.fillStyle = '#000000';
+    ctx.textAlign = 'left';
+    ctx.fillText(entry.label, legX + 42, rowY + 2);
+  });
 
   return canvas.toDataURL('image/png');
+}
+
+// ============================================================================
+// COMPLETE TEST GRAPH SUITE & 3D MULTI-VIEW CATALOGS
+// ============================================================================
+
+export interface ReportGraphCatalogItem {
+  id: ReportGraphPresetId;
+  label: string;
+  shortLabel: string;
+  description: string;
+  modes: AnalysisMode[];
+  defaultLayout: ReportSnapshotLayout;
+}
+
+export const REPORT_GRAPH_CATALOG: ReportGraphCatalogItem[] = [
+  {
+    id: 'trajectory-yx',
+    label: 'Planar Trajectory Profile (Y vs. X)',
+    shortLabel: 'Trajectory Y vs X',
+    description: 'Calibrated spatial flight path with +/- 2-Sigma metrology band.',
+    modes: ['2D', '3D', '6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+  {
+    id: 'position-xyz-time',
+    label: 'Position Components vs. Time (X, Y, Z)',
+    shortLabel: 'Position X/Y/Z(t)',
+    description: 'Multi-axis displacement history over physical test time.',
+    modes: ['2D', '3D', '6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+  {
+    id: 'speed-time',
+    label: 'Resultant Velocity Magnitude (|v| vs. t)',
+    shortLabel: 'Speed |v|(t)',
+    description: 'Total resultant translational speed over elapsed time.',
+    modes: ['2D', '3D', '6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+  {
+    id: 'velocity-components-time',
+    label: 'Velocity Components vs. Time (Vx, Vy, Vz)',
+    shortLabel: 'Velocity Vx/Vy/Vz(t)',
+    description: 'Axial velocity breakdown (horizontal, vertical drop, depth).',
+    modes: ['2D', '3D', '6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+  {
+    id: 'accel-gforce-time',
+    label: 'Acceleration & Load Factor (|a| & G vs. t)',
+    shortLabel: 'Accel & G-Force(t)',
+    description: 'Resultant acceleration and G-load history for impact/drop evaluation.',
+    modes: ['2D', '3D', '6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+  {
+    id: 'accel-components-time',
+    label: 'Acceleration Components vs. Time (Ax, Ay, Az)',
+    shortLabel: 'Accel Ax/Ay/Az(t)',
+    description: 'Component accelerations highlighting vertical gravity/drag vs lateral.',
+    modes: ['2D', '3D', '6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+  {
+    id: 'energy-mach-time',
+    label: 'Mechanical Energy Profile (KE, PE, TE vs. t)',
+    shortLabel: 'Energy KE/PE/TE(t)',
+    description: 'Kinetic, gravitational potential, and total mechanical energy balance.',
+    modes: ['2D', '3D', '6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+  {
+    id: 'mach-flightpath-time',
+    label: 'Flight-Path & Heading Angles vs. Time (deg)',
+    shortLabel: 'Flight-Path Angle(t)',
+    description: 'Ballistic flight-path pitch angle gamma (and 3D heading angle) vs. time.',
+    modes: ['2D', '3D', '6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+  {
+    id: 'path-slant-time',
+    label: 'Cumulative Path Length & Slant Range vs. Time',
+    shortLabel: 'Path & Slant Range(t)',
+    description: 'Total traversed arc length L(t) and origin slant range R(t).',
+    modes: ['2D', '3D', '6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+  {
+    id: 'attitude-rpy-time',
+    label: '6-DOF Euler Attitude Angles (Roll, Pitch, Yaw vs. t)',
+    shortLabel: '6-DOF Roll/Pitch/Yaw',
+    description: 'Rigid-body store orientation history across separation window.',
+    modes: ['6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+  {
+    id: 'angular-rates-time',
+    label: '6-DOF Angular Rates (Roll, Pitch, Yaw Rates vs. t)',
+    shortLabel: '6-DOF Angular Rates',
+    description: 'Unwrapped angular velocities omega_Roll/Pitch/Yaw (deg/s).',
+    modes: ['6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+  {
+    id: 'angular-accel-time',
+    label: '6-DOF Angular Accelerations (Roll, Pitch, Yaw Accel vs. t)',
+    shortLabel: '6-DOF Angular Accel',
+    description: 'Rigid-body angular accelerations alpha_Roll/Pitch/Yaw (deg/s^2).',
+    modes: ['6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+  {
+    id: 'reproj-uncertainty-time',
+    label: '6-DOF PnP Reprojection RMSE vs. Time (px)',
+    shortLabel: '6-DOF PnP RMSE(t)',
+    description: 'Per-frame monocular PnP fiducial reprojection residual (px).',
+    modes: ['6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+  {
+    id: 'clearance-time',
+    label: '6-DOF Store-to-Pylon Virtual Clearance vs. Time',
+    shortLabel: '6-DOF Clearance(t)',
+    description: 'Minimum & per-critical-point separation distance envelope (mm).',
+    modes: ['6DOF'],
+    defaultLayout: 'pair-2up',
+  },
+];
+
+export interface Spatial3DViewCatalogItem {
+  id: Spatial3DViewPreset;
+  label: string;
+  shortLabel: string;
+  description: string;
+}
+
+export const SPATIAL_3D_VIEW_CATALOG: Spatial3DViewCatalogItem[] = [
+  {
+    id: 'isometric',
+    label: 'Isometric 3D View (Az 45 deg, El 30 deg)',
+    shortLabel: 'Isometric 3D',
+    description: 'Standard front-right 3D perspective with ground shadow and drop stems.',
+  },
+  {
+    id: 'oblique-rear',
+    label: 'Rear Oblique 3D View (Az 135 deg, El 25 deg)',
+    shortLabel: 'Rear Oblique 3D',
+    description: 'Rotated rear-quadrant 3D perspective revealing occluded depth curvature.',
+  },
+  {
+    id: 'oblique-front-left',
+    label: 'Front-Left Oblique 3D (Az 315 deg, El 25 deg)',
+    shortLabel: 'Front-Left 3D',
+    description: 'Opposite front-left 3D viewpoint highlighting lateral drift and crossrange.',
+  },
+  {
+    id: 'high-oblique',
+    label: 'High Elevated Bird-Eye 3D (Az 45 deg, El 60 deg)',
+    shortLabel: 'High Bird-Eye 3D',
+    description: 'Steeply elevated 3D overview combining drop profile with ground track.',
+  },
+  {
+    id: 'front-xy',
+    label: 'Orthographic Front Elevation (X-Y Plane)',
+    shortLabel: 'Front View (X-Y)',
+    description: 'True-scale side-on orthographic projection of horizontal X vs vertical Y.',
+  },
+  {
+    id: 'side-zy',
+    label: 'Orthographic Side Profile (Z-Y Plane)',
+    shortLabel: 'Side View (Z-Y)',
+    description: 'True-scale down-axis orthographic projection of depth Z vs vertical Y.',
+  },
+  {
+    id: 'top-xz',
+    label: 'Orthographic Top-Down Plan View (X-Z Ground Track)',
+    shortLabel: 'Top Plan (X-Z)',
+    description: 'Bird-eye ground track showing downrange X vs crossrange/depth Z.',
+  },
+];
+
+export function getAvailableReportGraphs(
+  analysisMode: AnalysisMode,
+  track?: Track | null
+): ReportGraphCatalogItem[] {
+  const steps = track?.steps || [];
+  const has6DofAttitude = steps.some(
+    (s) => isValidKinematicsStep(s) && ((s.pitch ?? s.elevationDeg) !== undefined || (s.rollDeg ?? s.roll) !== undefined)
+  );
+  const hasReproj = steps.some(
+    (s) => isValidKinematicsStep(s) && typeof s.reprojectionRMSE === 'number' && Number.isFinite(s.reprojectionRMSE)
+  );
+  const hasClearance = steps.some(
+    (s) => isValidKinematicsStep(s) && s.virtualPoints && Object.keys(s.virtualPoints).length > 0
+  );
+
+  return REPORT_GRAPH_CATALOG.filter((item) => {
+    if (item.id === 'attitude-rpy-time' || item.id === 'angular-rates-time' || item.id === 'angular-accel-time') {
+      return analysisMode === '6DOF' || has6DofAttitude;
+    }
+    if (item.id === 'reproj-uncertainty-time') {
+      return hasReproj;
+    }
+    if (item.id === 'clearance-time') {
+      return hasClearance;
+    }
+    return item.modes.includes(analysisMode);
+  });
+}
+
+/**
+ * Generates any selected subset (or all) of Publication-Light technical graphs
+ * for the respective test track across 2D, 3D Stereo, and 6-DOF modes.
+ */
+export function generateSelectedTestGraphs(params: {
+  presetIds: ReportGraphPresetId[];
+  track: Track;
+  clip: ClipSettings;
+  calibration: Calibration;
+  axes: CoordinateAxes;
+  analysisMode: AnalysisMode;
+  triangulation?: TriangulationConfig;
+  graphConfig?: GraphConfig;
+  layout?: ReportSnapshotLayout;
+}): ReportSnapshotItem[] {
+  const {
+    presetIds,
+    track,
+    clip,
+    calibration,
+    analysisMode,
+    triangulation,
+    graphConfig = DEFAULT_GRAPH_CONFIG,
+    layout = 'pair-2up',
+  } = params;
+
+  const rawSteps = track?.steps || [];
+  const validSteps = rawSteps.filter(isValidKinematicsStep);
+  if (validSteps.length < 2) return [];
+
+  const is3D = analysisMode === '3D' || analysisMode === '6DOF';
+  const fps = Math.max(0.001, clip?.fps || 30);
+  const massKg = Number.isFinite(track.mass) && track.mass > 0 ? track.mass : 1.0;
+
+  const primaryVar = graphConfig.varY || (is3D ? 'z' : 'y');
+  const ctxMode = analysisMode === '6DOF' ? '6dof' : analysisMode === '3D' ? '3d_stereo' : '2d';
+  const { panel1ErrorReport } = deriveSixChannelSeries(
+    rawSteps,
+    { ...graphConfig, varY: primaryVar },
+    true,
+    { analysisMode: ctxMode, calibration, triangulation, fps }
+  );
+  const absErrByFrame = new Map(panel1ErrorReport.perFrame.map((f) => [f.frame, f.sigmaAbs]));
+
+  // Map raw steps preserving null breaks on rejected/occluded/monocular-only points
+  const times = rawSteps.map((s) => (isValidKinematicsStep(s) ? resolveStepEventTimeSec(s) : null));
+  const xs = rawSteps.map((s) => (isValidKinematicsStep(s) ? s.x : null));
+  const ys = rawSteps.map((s) => (isValidKinematicsStep(s) ? s.y : null));
+  const zs = rawSteps.map((s) =>
+    isValidKinematicsStep(s) && !s.isMonocularOnly && s.z !== undefined && Number.isFinite(s.z)
+      ? s.z
+      : null
+  );
+  const vxs = rawSteps.map((s) =>
+    isValidKinematicsStep(s) && s.vx !== undefined && Number.isFinite(s.vx) ? s.vx : null
+  );
+  const vys = rawSteps.map((s) =>
+    isValidKinematicsStep(s) && s.vy !== undefined && Number.isFinite(s.vy) ? s.vy : null
+  );
+  const vzs = rawSteps.map((s) =>
+    isValidKinematicsStep(s) && !s.isMonocularOnly && s.vz !== undefined && Number.isFinite(s.vz)
+      ? s.vz
+      : null
+  );
+  const vs = rawSteps.map((s) =>
+    isValidKinematicsStep(s) && s.v !== undefined && Number.isFinite(s.v) ? s.v : null
+  );
+  const axs = rawSteps.map((s) =>
+    isValidKinematicsStep(s) && s.ax !== undefined && Number.isFinite(s.ax) ? s.ax : null
+  );
+  const ays = rawSteps.map((s) =>
+    isValidKinematicsStep(s) && s.ay !== undefined && Number.isFinite(s.ay) ? s.ay : null
+  );
+  const azs = rawSteps.map((s) =>
+    isValidKinematicsStep(s) && !s.isMonocularOnly && s.az !== undefined && Number.isFinite(s.az)
+      ? s.az
+      : null
+  );
+  const as = rawSteps.map((s) =>
+    isValidKinematicsStep(s) && typeof s.a === 'number' && Number.isFinite(s.a) ? Math.abs(s.a) : null
+  );
+  const gForces = as.map((a) => (a !== null ? a / 9.80665 : null));
+
+  const hasValidZ = zs.some((v) => v !== null);
+  const hasValidVz = vzs.some((v) => v !== null);
+  const hasValidAz = azs.some((v) => v !== null);
+
+  const out: ReportSnapshotItem[] = [];
+  const stamp = Date.now();
+
+  for (const presetId of presetIds) {
+    let url: string | null = null;
+    let title = '';
+    let caption = '';
+
+    switch (presetId) {
+      case 'trajectory-yx': {
+        title = 'Planar Trajectory Profile (Y vs. X)';
+        caption = `Calibrated planar trajectory of ${track.name} with +/- 2-Sigma metrology uncertainty band.`;
+        url = renderPublicationLightChartSnapshot({
+          xValues: xs,
+          yValues: ys,
+          errorBandY: rawSteps.map((s) => (absErrByFrame.get(s.frame) ?? 0) * 1.96),
+          xLabel: 'Horizontal Position X (m)',
+          yLabel: 'Vertical Position Y (m)',
+          title: `Planar Trajectory Profile (Y vs. X) - ${track.name}`,
+          subtitle: `Scale: ${(calibration.pixelsPerMeter || calibration.scale || 1).toFixed(2)} px/m | N = ${validSteps.length} valid samples`,
+          traceLabel: `${track.name} Path`,
+          strokeColor: '#1D4ED8',
+          forceZeroOrigin: false,
+        });
+        break;
+      }
+
+      case 'position-xyz-time': {
+        title = is3D && hasValidZ ? 'Position Components vs. Time (X, Y, Z)' : 'Position Components vs. Time (X, Y)';
+        caption = `Multi-axis displacement history for ${track.name} at ${fps.toLocaleString()} fps.`;
+        const extra: PublicationChartExtraTrace[] = [
+          { yValues: ys, label: 'Y Position (m)', color: '#15803D' },
+        ];
+        if (is3D && hasValidZ) {
+          extra.push({ yValues: zs, label: 'Z Depth/Alt (m)', color: '#B91C1C' });
+        }
+        url = renderPublicationLightChartSnapshot({
+          xValues: times,
+          yValues: xs,
+          extraSeries: extra,
+          xLabel: 'Elapsed Physical Time t (s)',
+          yLabel: 'Position Coordinate (m)',
+          title: `${title} - ${track.name}`,
+          subtitle: `Calibrated Spatial Coordinates | Sample Rate: ${fps.toLocaleString()} fps`,
+          traceLabel: 'X Position (m)',
+          strokeColor: '#1D4ED8',
+        });
+        break;
+      }
+
+      case 'speed-time': {
+        title = 'Resultant Velocity Time History (|v| vs. t)';
+        caption = `Resultant translational speed magnitude |v| over elapsed physical time for ${track.name}.`;
+        url = renderPublicationLightChartSnapshot({
+          xValues: times,
+          yValues: vs,
+          xLabel: 'Elapsed Physical Time t (s)',
+          yLabel: 'Resultant Speed |v| (m/s)',
+          title: `Resultant Velocity Time History (|v| vs. t) - ${track.name}`,
+          subtitle: `Sample Rate: ${fps.toLocaleString()} fps | N = ${validSteps.length} valid samples`,
+          traceLabel: 'Resultant Speed |v| (m/s)',
+          strokeColor: '#0F766E',
+          forceZeroOrigin: true,
+        });
+        break;
+      }
+
+      case 'velocity-components-time': {
+        title = is3D && hasValidVz ? 'Velocity Components vs. Time (Vx, Vy, Vz)' : 'Velocity Components vs. Time (Vx, Vy)';
+        caption = `Directional velocity component breakdown (Vx, Vy${is3D && hasValidVz ? ', Vz' : ''}) over test duration.`;
+        const extra: PublicationChartExtraTrace[] = [
+          { yValues: vys, label: 'Vy (m/s)', color: '#15803D' },
+        ];
+        if (is3D && hasValidVz) {
+          extra.push({ yValues: vzs, label: 'Vz (m/s)', color: '#B91C1C' });
+        }
+        url = renderPublicationLightChartSnapshot({
+          xValues: times,
+          yValues: vxs,
+          extraSeries: extra,
+          xLabel: 'Elapsed Physical Time t (s)',
+          yLabel: 'Velocity Component (m/s)',
+          title: `${title} - ${track.name}`,
+          subtitle: `Axial Velocities | Sample Rate: ${fps.toLocaleString()} fps`,
+          traceLabel: 'Vx (m/s)',
+          strokeColor: '#1D4ED8',
+        });
+        break;
+      }
+
+      case 'accel-gforce-time': {
+        title = 'Acceleration & Load Factor Profile (|a| & G vs. t)';
+        caption = `Resultant acceleration magnitude and equivalent G-load history for ${track.name}.`;
+        url = renderPublicationLightChartSnapshot({
+          xValues: times,
+          yValues: as,
+          extraSeries: [{ yValues: gForces, label: 'Load Factor (G)', color: '#0F172A', dashed: true }],
+          xLabel: 'Elapsed Physical Time t (s)',
+          yLabel: 'Acceleration (m/s^2) / Load Factor (G)',
+          title: `Acceleration & Load Factor vs. Time - ${track.name}`,
+          subtitle: `Standard Gravity Ref g = 9.80665 m/s^2 | N = ${validSteps.length} samples`,
+          traceLabel: 'Resultant |a| (m/s^2)',
+          strokeColor: '#B91C1C',
+          forceZeroOrigin: true,
+        });
+        break;
+      }
+
+      case 'accel-components-time': {
+        title = is3D && hasValidAz ? 'Acceleration Components vs. Time (Ax, Ay, Az)' : 'Acceleration Components vs. Time (Ax, Ay)';
+        caption = `Component acceleration traces showing vertical gravity/drag response relative to lateral axes.`;
+        const extra: PublicationChartExtraTrace[] = [
+          { yValues: ays, label: 'Ay (m/s^2)', color: '#15803D' },
+        ];
+        if (is3D && hasValidAz) {
+          extra.push({ yValues: azs, label: 'Az (m/s^2)', color: '#B91C1C' });
+        }
+        url = renderPublicationLightChartSnapshot({
+          xValues: times,
+          yValues: axs,
+          extraSeries: extra,
+          xLabel: 'Elapsed Physical Time t (s)',
+          yLabel: 'Acceleration Component (m/s^2)',
+          title: `${title} - ${track.name}`,
+          subtitle: `Component Second Time Derivatives | Sample Rate: ${fps.toLocaleString()} fps`,
+          traceLabel: 'Ax (m/s^2)',
+          strokeColor: '#1D4ED8',
+        });
+        break;
+      }
+
+      case 'energy-mach-time': {
+        const y0 = validSteps[0].y;
+        const keSeries = vs.map((v) => (v !== null ? 0.5 * massKg * v * v : null));
+        const peSeries = ys.map((y) => (y !== null ? massKg * 9.80665 * (y - y0) : null));
+        const teSeries = keSeries.map((ke, i) =>
+          ke !== null && peSeries[i] !== null ? ke + (peSeries[i] as number) : null
+        );
+        title = 'Mechanical Energy Balance (KE, PE, TE vs. t)';
+        caption = `Translational kinetic energy, relative gravitational potential energy, and total mechanical energy (mass = ${massKg.toFixed(3)} kg).`;
+        url = renderPublicationLightChartSnapshot({
+          xValues: times,
+          yValues: keSeries,
+          extraSeries: [
+            { yValues: peSeries, label: 'Potential Energy dPE (J)', color: '#15803D' },
+            { yValues: teSeries, label: 'Total Energy TE (J)', color: '#0F172A', dashed: true },
+          ],
+          xLabel: 'Elapsed Physical Time t (s)',
+          yLabel: 'Mechanical Energy (J)',
+          title: `Mechanical Energy Profile (m = ${massKg.toFixed(3)} kg) - ${track.name}`,
+          subtitle: `Reference PE = 0 at t0 (y0 = ${y0.toFixed(3)} m) | g = 9.80665 m/s^2`,
+          traceLabel: 'Kinetic Energy KE (J)',
+          strokeColor: '#1D4ED8',
+        });
+        break;
+      }
+
+      case 'mach-flightpath-time': {
+        const gammaVals = rawSteps.map((s) => {
+          if (!isValidKinematicsStep(s)) return null;
+          const vx = typeof s.vx === 'number' && Number.isFinite(s.vx) ? s.vx : null;
+          const vy = typeof s.vy === 'number' && Number.isFinite(s.vy) ? s.vy : null;
+          if (vx === null || vy === null) return null;
+          const vz = is3D && !s.isMonocularOnly && typeof s.vz === 'number' && Number.isFinite(s.vz) ? s.vz : 0;
+          const horiz = Math.hypot(vx, vz);
+          if (horiz < 1e-6 && Math.abs(vy) < 1e-6) return null;
+          return (Math.atan2(vy, Math.max(1e-6, horiz)) * 180) / Math.PI;
+        });
+        const headingVals = is3D
+          ? rawSteps.map((s) => {
+              if (!isValidKinematicsStep(s) || s.isMonocularOnly) return null;
+              const vx = typeof s.vx === 'number' && Number.isFinite(s.vx) ? s.vx : null;
+              const vz = typeof s.vz === 'number' && Number.isFinite(s.vz) ? s.vz : null;
+              if (vx === null || vz === null || Math.hypot(vx, vz) < 1e-4) return null;
+              return (Math.atan2(vz, vx) * 180) / Math.PI;
+            })
+          : [];
+        if (!gammaVals.some((v) => v !== null)) break;
+        const extra: PublicationChartExtraTrace[] = [];
+        if (is3D && headingVals.some((v) => v !== null)) {
+          extra.push({ yValues: headingVals, label: '3D Heading Angle chi (deg)', color: '#0F766E', dashed: true });
+        }
+        title = is3D ? 'Ballistic Flight-Path & Heading Angles vs. Time' : 'Ballistic Flight-Path Angle vs. Time';
+        caption = `Instantaneous velocity-vector flight-path angle gamma = atan2(Vy, V_horiz)${extra.length > 0 ? ' and crossrange heading angle chi' : ''}.`;
+        url = renderPublicationLightChartSnapshot({
+          xValues: times,
+          yValues: gammaVals,
+          extraSeries: extra,
+          xLabel: 'Elapsed Physical Time t (s)',
+          yLabel: 'Trajectory Angle (deg)',
+          title: `${title} - ${track.name}`,
+          subtitle: `Derived from Calibrated Velocity Vector | Sample Rate: ${fps.toLocaleString()} fps`,
+          traceLabel: 'Flight-Path Angle gamma (deg)',
+          strokeColor: '#1D4ED8',
+        });
+        break;
+      }
+
+      case 'path-slant-time': {
+        let cumPath = 0;
+        let prevStep: typeof rawSteps[number] | null = null;
+        const pathVals: Array<number | null> = [];
+        const slantVals: Array<number | null> = [];
+        const x0 = validSteps[0].x;
+        const y0 = validSteps[0].y;
+        const z0 = !validSteps[0].isMonocularOnly && validSteps[0].z !== undefined && Number.isFinite(validSteps[0].z) ? validSteps[0].z : 0;
+
+        for (const s of rawSteps) {
+          if (!isValidKinematicsStep(s)) {
+            pathVals.push(null);
+            slantVals.push(null);
+            continue;
+          }
+          if (prevStep) {
+            const useZ =
+              is3D &&
+              !prevStep.isMonocularOnly &&
+              !s.isMonocularOnly &&
+              prevStep.z !== undefined &&
+              s.z !== undefined &&
+              Number.isFinite(prevStep.z) &&
+              Number.isFinite(s.z);
+            cumPath += Math.hypot(
+              s.x - prevStep.x,
+              s.y - prevStep.y,
+              useZ ? (s.z as number) - (prevStep.z as number) : 0
+            );
+          }
+          prevStep = s;
+          pathVals.push(cumPath);
+          const sz = is3D && !s.isMonocularOnly && s.z !== undefined && Number.isFinite(s.z) ? s.z - z0 : 0;
+          slantVals.push(Math.hypot(s.x - x0, s.y - y0, sz));
+        }
+
+        title = 'Cumulative Path Length & Slant Range vs. Time';
+        caption = `Cumulative traversed arc length L(t) compared to straight-line slant range R(t) from release point.`;
+        url = renderPublicationLightChartSnapshot({
+          xValues: times,
+          yValues: pathVals,
+          extraSeries: [{ yValues: slantVals, label: 'Slant Range R(t) (m)', color: '#B45309', dashed: true }],
+          xLabel: 'Elapsed Physical Time t (s)',
+          yLabel: 'Distance (m)',
+          title: `Cumulative Path Length & Slant Range - ${track.name}`,
+          subtitle: `Measured relative to release origin (Frame ${validSteps[0].frame})`,
+          traceLabel: 'Cumulative Path L(t) (m)',
+          strokeColor: '#1D4ED8',
+          forceZeroOrigin: true,
+        });
+        break;
+      }
+
+      case 'attitude-rpy-time': {
+        const rolls = rawSteps.map((s) => (isValidKinematicsStep(s) ? (s.rollDeg ?? s.roll ?? null) : null));
+        const pitches = rawSteps.map((s) => (isValidKinematicsStep(s) ? (s.pitch ?? s.elevationDeg ?? null) : null));
+        const yaws = rawSteps.map((s) => (isValidKinematicsStep(s) ? (s.yaw ?? s.azimuthDeg ?? null) : null));
+        if (!pitches.some((v) => v !== null) && !rolls.some((v) => v !== null)) break;
+        title = '6-DOF Euler Attitude Time History (Roll, Pitch, Yaw)';
+        caption = `Rigid-body Euler attitude angles over separation sequence at ${fps.toLocaleString()} fps.`;
+        url = renderPublicationLightChartSnapshot({
+          xValues: times,
+          yValues: pitches,
+          extraSeries: [
+            { yValues: rolls, label: 'Roll phi (deg)', color: '#1D4ED8' },
+            { yValues: yaws, label: 'Yaw psi (deg)', color: '#15803D' },
+          ],
+          xLabel: 'Elapsed Physical Time t (s)',
+          yLabel: 'Euler Attitude Angle (deg)',
+          title: `6-DOF Euler Attitude Angles vs. Time - ${track.name}`,
+          subtitle: `Relative SE(3) Frame: ${graphConfig.referenceFrameMode || 'M_wrt_L'} | ${fps.toLocaleString()} fps`,
+          traceLabel: 'Pitch theta (deg)',
+          strokeColor: '#B91C1C',
+        });
+        break;
+      }
+
+      case 'angular-rates-time': {
+        const rates = computeSixDofAngularRates(rawSteps);
+        if (rates.pitchRates.length < 2) break;
+        const validTimes = validSteps.map(resolveStepEventTimeSec);
+        title = '6-DOF Angular Rates Time History (Roll, Pitch, Yaw Rates)';
+        caption = `Unwrapped angular velocities (deg/s) for store separation stability assessment.`;
+        url = renderPublicationLightChartSnapshot({
+          xValues: validTimes,
+          yValues: rates.pitchRates,
+          extraSeries: [
+            { yValues: rates.rollRates, label: 'Roll Rate (deg/s)', color: '#1D4ED8' },
+            { yValues: rates.yawRates, label: 'Yaw Rate (deg/s)', color: '#15803D' },
+          ],
+          xLabel: 'Elapsed Physical Time t (s)',
+          yLabel: 'Angular Rate (deg/s)',
+          title: `6-DOF Angular Rates vs. Time - ${track.name}`,
+          subtitle: `Peak Rates: Roll ${rates.maxRollRate.toFixed(1)}, Pitch ${rates.maxPitchRate.toFixed(1)}, Yaw ${rates.maxYawRate.toFixed(1)} deg/s`,
+          traceLabel: 'Pitch Rate (deg/s)',
+          strokeColor: '#B91C1C',
+        });
+        break;
+      }
+
+      case 'angular-accel-time': {
+        const rates = computeSixDofAngularRates(rawSteps);
+        if (rates.pitchAccels.length < 2) break;
+        const validTimes = validSteps.map(resolveStepEventTimeSec);
+        title = '6-DOF Angular Accelerations Time History (Roll, Pitch, Yaw Accel)';
+        caption = `Rigid-body angular accelerations (deg/s^2) derived across the store release window.`;
+        url = renderPublicationLightChartSnapshot({
+          xValues: validTimes,
+          yValues: rates.pitchAccels,
+          extraSeries: [
+            { yValues: rates.rollAccels, label: 'Roll Accel (deg/s^2)', color: '#1D4ED8' },
+            { yValues: rates.yawAccels, label: 'Yaw Accel (deg/s^2)', color: '#15803D' },
+          ],
+          xLabel: 'Elapsed Physical Time t (s)',
+          yLabel: 'Angular Acceleration (deg/s^2)',
+          title: `6-DOF Angular Accelerations vs. Time - ${track.name}`,
+          subtitle: `Peak Accels: Roll ${rates.maxRollAccel.toFixed(1)}, Pitch ${rates.maxPitchAccel.toFixed(1)}, Yaw ${rates.maxYawAccel.toFixed(1)} deg/s^2`,
+          traceLabel: 'Pitch Accel (deg/s^2)',
+          strokeColor: '#B91C1C',
+        });
+        break;
+      }
+
+      case 'reproj-uncertainty-time': {
+        const rmseVals = rawSteps.map((s) =>
+          isValidKinematicsStep(s) && typeof s.reprojectionRMSE === 'number' && Number.isFinite(s.reprojectionRMSE)
+            ? s.reprojectionRMSE
+            : null
+        );
+        if (!rmseVals.some((v) => v !== null)) break;
+        const cleanRmse = rmseVals.filter((v): v is number => v !== null);
+        const meanRmse = cleanRmse.reduce((a, b) => a + b, 0) / cleanRmse.length;
+        const maxRmse = Math.max(...cleanRmse);
+        title = '6-DOF PnP Fiducial Reprojection RMSE vs. Time';
+        caption = `Per-frame monocular PnP pose residual across surveyed fiducials (mean = ${meanRmse.toFixed(3)} px, peak = ${maxRmse.toFixed(3)} px).`;
+        url = renderPublicationLightChartSnapshot({
+          xValues: times,
+          yValues: rmseVals,
+          xLabel: 'Elapsed Physical Time t (s)',
+          yLabel: 'Reprojection Residual RMSE (px)',
+          title: `6-DOF PnP Reprojection RMSE vs. Time - ${track.name}`,
+          subtitle: `Mean = ${meanRmse.toFixed(3)} px | Max = ${maxRmse.toFixed(3)} px | N = ${cleanRmse.length} frames`,
+          traceLabel: 'PnP Reprojection RMSE (px)',
+          strokeColor: '#7C3AED',
+          forceZeroOrigin: true,
+        });
+        break;
+      }
+
+      case 'clearance-time': {
+        // Discover individual critical points and rank by tightest minimum clearance
+        const vpStats = new Map<string, { label: string; minMm: number }>();
+        const clrVals = rawSteps.map((s) => {
+          if (!isValidKinematicsStep(s) || !s.virtualPoints) return null;
+          let minM = Infinity;
+          for (const [vpKey, vp] of Object.entries(s.virtualPoints)) {
+            const d = resolveVirtualPointClearanceM(
+              vp as { x: number; y: number; z: number; clearanceM?: number; clearanceMeters?: number }
+            );
+            if (d === null) continue;
+            if (d < minM) minM = d;
+            const mm = d * 1000;
+            const existing = vpStats.get(vpKey);
+            if (!existing || mm < existing.minMm) {
+              vpStats.set(vpKey, { label: vp.name || vpKey, minMm: mm });
+            }
+          }
+          return Number.isFinite(minM) ? minM * 1000 : null;
+        });
+        if (!clrVals.some((v) => v !== null)) break;
+
+        const topKeys = Array.from(vpStats.entries())
+          .sort((a, b) => a[1].minMm - b[1].minMm)
+          .slice(0, 3);
+        const vpPalette = ['#B91C1C', '#1D4ED8', '#15803D'];
+        const extra: PublicationChartExtraTrace[] =
+          topKeys.length > 1
+            ? topKeys.map(([vpKey, info], idx) => ({
+                yValues: rawSteps.map((s) => {
+                  if (!isValidKinematicsStep(s) || !s.virtualPoints?.[vpKey]) return null;
+                  const d = resolveVirtualPointClearanceM(
+                    s.virtualPoints[vpKey] as { x: number; y: number; z: number; clearanceM?: number; clearanceMeters?: number }
+                  );
+                  return d !== null ? d * 1000 : null;
+                }),
+                label: `${info.label} (mm)`,
+                color: vpPalette[idx % vpPalette.length],
+                dashed: true,
+              }))
+            : [];
+
+        title = '6-DOF Virtual Store-to-Pylon Clearance vs. Time';
+        caption = `Minimum envelope & critical-point separation distances from surveyed store geometry to aircraft/pylon (mm).`;
+        url = renderPublicationLightChartSnapshot({
+          xValues: times,
+          yValues: clrVals,
+          extraSeries: extra,
+          xLabel: 'Elapsed Physical Time t (s)',
+          yLabel: 'Clearance Distance (mm)',
+          title: `Store-to-Pylon Virtual Clearance Envelope - ${track.name}`,
+          subtitle: `Virtual Critical Point Monitoring (${vpStats.size} point${vpStats.size === 1 ? '' : 's'}) | Units: millimeters (mm)`,
+          traceLabel: 'Overall Min Clearance (mm)',
+          strokeColor: '#0F172A',
+          forceZeroOrigin: true,
+        });
+        break;
+      }
+    }
+
+    if (url) {
+      out.push({
+        id: `graph-${presetId}-${stamp}-${out.length}`,
+        dataUrl: url,
+        mimeType: 'image/png',
+        width: 1100,
+        height: 600,
+        kind: 'trajectory-graph',
+        title,
+        caption,
+        included: true,
+        layout,
+      });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Generates multi-view 3D spatial trajectory snapshots (Isometric, Oblique Rear,
+ * Front X-Y, Side Z-Y, Top-Down X-Z) in crisp Publication-Light white-paper styling.
+ */
+export function generate3DMultiViewSnapshots(params: {
+  track: Track;
+  triangulation?: TriangulationConfig;
+  views: Spatial3DViewPreset[];
+  analysisMode?: AnalysisMode;
+  graphConfig?: GraphConfig;
+  layout?: ReportSnapshotLayout;
+}): ReportSnapshotItem[] {
+  const { track, triangulation, views, analysisMode = '3D', graphConfig, layout = 'pair-2up' } = params;
+  const out: ReportSnapshotItem[] = [];
+  const stamp = Date.now();
+  const modeTag = analysisMode === '6DOF' ? '6-DOF' : '3D Stereo';
+  const useNedZDown = analysisMode === '6DOF' && (graphConfig?.coordConvention ?? 'NED_Z_DOWN') === 'NED_Z_DOWN';
+
+  for (const view of views) {
+    const meta = SPATIAL_3D_VIEW_CATALOG.find((v) => v.id === view);
+    const title = meta ? `${modeTag} ${meta.shortLabel}` : `${modeTag} 3D View (${view})`;
+    const url = generate3DTrajectoryPlotSnapshot(track, triangulation, 1100, 620, {
+      theme: 'publication-light',
+      viewPreset: view,
+      verticalAxis: useNedZDown ? 'z-down' : 'y-up',
+      customTitle: `${title} - ${track.name}`,
+    });
+    if (url) {
+      out.push({
+        id: `spatial3d-${view}-${stamp}-${out.length}`,
+        dataUrl: url,
+        mimeType: 'image/png',
+        width: 1100,
+        height: 620,
+        kind: 'spatial-3d',
+        title,
+        caption: meta
+          ? `${meta.description} (${track.name}).`
+          : `Spatial 3D trajectory projection (${view}) for ${track.name}.`,
+        included: true,
+        layout,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Generates a Publication-Light 3D trajectory snapshot at an arbitrary user-chosen camera Azimuth & Elevation.
+ */
+export function generateCustom3DViewSnapshot(params: {
+  track: Track;
+  triangulation?: TriangulationConfig;
+  azimuthDeg: number;
+  elevationDeg: number;
+  analysisMode?: AnalysisMode;
+  graphConfig?: GraphConfig;
+  layout?: ReportSnapshotLayout;
+  width?: number;
+  height?: number;
+}): ReportSnapshotItem | null {
+  const {
+    track,
+    triangulation,
+    azimuthDeg,
+    elevationDeg,
+    analysisMode = '3D',
+    graphConfig,
+    layout = 'pair-2up',
+    width = 1100,
+    height = 620,
+  } = params;
+  const modeTag = analysisMode === '6DOF' ? '6-DOF' : '3D Stereo';
+  const useNedZDown = analysisMode === '6DOF' && (graphConfig?.coordConvention ?? 'NED_Z_DOWN') === 'NED_Z_DOWN';
+  const az = Math.round(azimuthDeg);
+  const el = Math.round(elevationDeg);
+  const title = `${modeTag} Custom 3D View (Az ${az} deg, El ${el} deg)`;
+  const url = generate3DTrajectoryPlotSnapshot(track, triangulation, width, height, {
+    theme: 'publication-light',
+    viewPreset: 'isometric',
+    azimuthDeg: az,
+    elevationDeg: el,
+    verticalAxis: useNedZDown ? 'z-down' : 'y-up',
+    customTitle: `${title} - ${track.name}`,
+  });
+  if (!url) return null;
+  return {
+    id: `spatial3d-custom-${az}-${el}-${Date.now()}`,
+    dataUrl: url,
+    mimeType: 'image/png',
+    width,
+    height,
+    kind: 'spatial-3d',
+    title,
+    caption: `Custom 3D camera perspective at Azimuth ${az} deg, Elevation ${el} deg (${track.name}).`,
+    included: true,
+    layout,
+  };
 }
 
 /**
@@ -575,133 +1587,51 @@ export function buildDefaultPublicationGraphSnapshots(params: {
   triangulation?: TriangulationConfig;
   graphConfig?: GraphConfig;
 }): ReportSnapshotItem[] {
-  const { track, clip, calibration, analysisMode, triangulation, graphConfig = DEFAULT_GRAPH_CONFIG } = params;
-  const steps = track?.steps || [];
-  if (steps.length < 2) return [];
+  const { track, clip, calibration, axes, analysisMode, triangulation, graphConfig = DEFAULT_GRAPH_CONFIG } = params;
+  const validSteps = (track?.steps || []).filter(isValidKinematicsStep);
+  if (validSteps.length < 2) return [];
 
   const is3D = analysisMode === '3D' || analysisMode === '6DOF';
-  const fps = Math.max(0.001, clip?.fps || 30);
   const snaps: ReportSnapshotItem[] = [];
 
-  // Derive primary error band for +/- 2-Sigma envelope
-  const primaryVar = graphConfig.varY || (is3D ? 'z' : 'y');
-  const ctxMode = analysisMode === '6DOF' ? '6dof' : analysisMode === '3D' ? '3d_stereo' : '2d';
-  const { panel1ErrorReport } = deriveSixChannelSeries(
-    steps,
-    { ...graphConfig, varY: primaryVar },
-    true,
-    { analysisMode: ctxMode, calibration, triangulation, fps }
-  );
-  const absErrByFrame = new Map(panel1ErrorReport.perFrame.map((f) => [f.frame, f.sigmaAbs]));
-
-  // Graph 1: Spatial Trajectory (Y vs X in 2D, Isometric 3D in 3D/6DOF)
   if (is3D) {
-    const url3d = generate3DTrajectoryPlotSnapshot(track, triangulation, 1100, 600, {
-      theme: 'publication-light',
-      forceZeroOrigin: false,
-      customTitle: `${analysisMode === '6DOF' ? '6-DOF' : '3D STEREO'} SPATIAL TRAJECTORY (X, Y, Z) - ${track.name.toUpperCase()}`,
+    const views3D = generate3DMultiViewSnapshots({
+      track,
+      triangulation,
+      views: ['isometric', 'front-xy', 'side-zy', 'top-xz'],
+      analysisMode,
+      graphConfig,
+      layout: 'pair-2up',
     });
-    if (url3d) {
-      snaps.push({
-        id: 'auto-graph-3d-trajectory',
-        dataUrl: url3d,
-        mimeType: 'image/png',
-        width: 1100,
-        height: 600,
-        kind: 'spatial-3d',
-        title: `${analysisMode === '6DOF' ? '6-DOF' : '3D Stereo'} Spatial Trajectory (X, Y, Z)`,
-        caption: `Isometric three-dimensional trajectory projection for ${track.name} across ${steps.length} tracked frames.`,
-        included: true,
-        layout: 'full-1up',
-      });
+    if (views3D[0]) {
+      views3D[0].layout = 'full-1up';
+      snaps.push(views3D[0]);
     }
-  } else {
-    const urlTraj = renderPublicationLightChartSnapshot({
-      xValues: steps.map((s) => s.x),
-      yValues: steps.map((s) => s.y),
-      errorBandY: steps.map((s) => (absErrByFrame.get(s.frame) ?? 0) * 1.96),
-      xLabel: 'Horizontal Position X (m)',
-      yLabel: 'Vertical Position Y (m)',
-      title: `Planar Trajectory Profile (Y vs. X) - ${track.name}`,
-      subtitle: `Scale: ${(calibration.pixelsPerMeter || calibration.scale || 1).toFixed(2)} px/m | N = ${steps.length} samples | +/- 2-Sigma metrology band`,
-      traceLabel: `${track.name} Trajectory`,
-      strokeColor: '#1D4ED8',
-      forceZeroOrigin: true,
-    });
-    if (urlTraj) {
-      snaps.push({
-        id: 'auto-graph-trajectory-yx',
-        dataUrl: urlTraj,
-        mimeType: 'image/png',
-        width: 1100,
-        height: 600,
-        kind: 'trajectory-graph',
-        title: `Planar Trajectory Profile (Y vs. X)`,
-        caption: `Spatial trajectory of ${track.name} in calibrated physical coordinates with +/- 2-Sigma uncertainty envelope.`,
-        included: true,
-        layout: 'pair-2up',
-      });
+    for (let i = 1; i < views3D.length; i++) {
+      snaps.push(views3D[i]);
     }
   }
 
-  // Graph 2: Velocity Magnitude vs. Time (2D/3D) OR Pitch Attitude vs. Time (6-DOF)
-  if (
-    analysisMode === '6DOF' &&
-    steps.some((s) => (s.pitch ?? s.elevationDeg) !== undefined && (s.pitch ?? s.elevationDeg) !== null)
-  ) {
-    const urlPitch = renderPublicationLightChartSnapshot({
-      xValues: steps.map((s) => s.time),
-      yValues: steps.map((s) => s.pitch ?? s.elevationDeg ?? 0),
-      xLabel: 'Elapsed Physical Time t (s)',
-      yLabel: 'Pitch Angle theta (deg)',
-      title: `6-DOF Store Separation Pitch Attitude vs. Time - ${track.name}`,
-      subtitle: `Euler Pitch Time History | Sample Rate: ${fps.toLocaleString()} fps`,
-      traceLabel: 'Pitch Angle (deg)',
-      strokeColor: '#0F172A',
-      forceZeroOrigin: false,
-    });
-    if (urlPitch) {
-      snaps.push({
-        id: 'auto-graph-6dof-pitch',
-        dataUrl: urlPitch,
-        mimeType: 'image/png',
-        width: 1100,
-        height: 600,
-        kind: 'trajectory-graph',
-        title: '6-DOF Pitch Attitude Time History',
-        caption: `Store pitch angular evolution over the separation sequence at ${fps.toLocaleString()} fps.`,
-        included: true,
-        layout: 'pair-2up',
-      });
-    }
-  } else {
-    const urlVel = renderPublicationLightChartSnapshot({
-      xValues: steps.map((s) => s.time),
-      yValues: steps.map((s) => s.v ?? 0),
-      xLabel: 'Elapsed Physical Time t (s)',
-      yLabel: 'Resultant Velocity Magnitude |v| (m/s)',
-      title: `Resultant Velocity Time History (|v| vs. t) - ${track.name}`,
-      subtitle: `Sample Rate: ${fps.toLocaleString()} fps | Centered Finite-Difference Kinematics`,
-      traceLabel: 'Resultant Speed |v|',
-      strokeColor: '#0F766E',
-      forceZeroOrigin: true,
-    });
-    if (urlVel) {
-      snaps.push({
-        id: 'auto-graph-velocity-time',
-        dataUrl: urlVel,
-        mimeType: 'image/png',
-        width: 1100,
-        height: 600,
-        kind: 'trajectory-graph',
-        title: 'Resultant Velocity Time History (|v| vs. t)',
-        caption: `Resultant kinematic speed magnitude over elapsed physical time for ${track.name}.`,
-        included: true,
-        layout: 'pair-2up',
-      });
-    }
-  }
+  const defaultPresets: ReportGraphPresetId[] =
+    analysisMode === '6DOF'
+      ? ['speed-time', 'velocity-components-time', 'attitude-rpy-time', 'angular-rates-time', 'angular-accel-time', 'clearance-time']
+      : is3D
+      ? ['speed-time', 'velocity-components-time', 'accel-gforce-time', 'energy-mach-time']
+      : ['trajectory-yx', 'speed-time', 'velocity-components-time', 'accel-gforce-time'];
 
+  const generated = generateSelectedTestGraphs({
+    presetIds: defaultPresets,
+    track,
+    clip,
+    calibration,
+    axes,
+    analysisMode,
+    triangulation,
+    graphConfig,
+    layout: 'pair-2up',
+  });
+
+  snaps.push(...generated);
   return snaps;
 }
 
@@ -849,19 +1779,112 @@ export function generate3DTrajectoryPlotSnapshot(
     theme?: ReportTheme;
     customTitle?: string;
     customAccentColor?: string;
+    viewPreset?: Spatial3DViewPreset;
+    azimuthDeg?: number;
+    elevationDeg?: number;
+    verticalAxis?: 'y-up' | 'z-down';
   }
 ): string {
+  const viewPreset: Spatial3DViewPreset = options?.viewPreset || 'isometric';
+  const verticalAxis = options?.verticalAxis || 'y-up';
+  const rawSteps = track.steps || [];
+  const valid3DSteps = rawSteps.filter(
+    (s) => isValidKinematicsStep(s) && !s.isMonocularOnly && (s.z === undefined || Number.isFinite(s.z))
+  );
+
+  // Orthographic 2D projections of the 3D volume use the calibrated Publication-Light 2D engine
+  if (viewPreset === 'front-xy' || viewPreset === 'side-zy' || viewPreset === 'top-xz') {
+    const baselineStr = triangulation?.baselineMeters ? ` | Baseline: ${triangulation.baselineMeters.toFixed(2)} m` : '';
+    const dltStr = triangulation?.meanResidualMeters
+      ? ` | DLT Residual: ${(triangulation.meanResidualMeters * 1000).toFixed(2)} mm`
+      : '';
+    if (viewPreset === 'front-xy') {
+      return (
+        renderPublicationLightChartSnapshot(
+          {
+            xValues: rawSteps.map((s) => (isValidKinematicsStep(s) ? s.x : null)),
+            yValues: rawSteps.map((s) => (isValidKinematicsStep(s) ? s.y : null)),
+            xLabel: 'Horizontal Position X (m)',
+            yLabel: 'Vertical Position Y (m)',
+            title: options?.customTitle || `Orthographic Front Elevation (X-Y) - ${track.name}`,
+            subtitle: `Front Elevation Projection | N = ${valid3DSteps.length} frames${baselineStr}${dltStr}`,
+            traceLabel: 'Front Projection (X-Y)',
+            strokeColor: options?.customAccentColor || '#1D4ED8',
+            forceZeroOrigin: options?.forceZeroOrigin === true,
+          },
+          width,
+          height
+        ) || ''
+      );
+    }
+    if (viewPreset === 'side-zy') {
+      return (
+        renderPublicationLightChartSnapshot(
+          {
+            xValues: rawSteps.map((s) =>
+              isValidKinematicsStep(s) && !s.isMonocularOnly && Number.isFinite(s.z ?? 0) ? (s.z ?? 0) : null
+            ),
+            yValues: rawSteps.map((s) =>
+              isValidKinematicsStep(s) && !s.isMonocularOnly ? s.y : null
+            ),
+            xLabel: 'Depth / Crossrange Z (m)',
+            yLabel: 'Vertical Position Y (m)',
+            title: options?.customTitle || `Orthographic Side Profile (Z-Y) - ${track.name}`,
+            subtitle: `Side Profile Projection | N = ${valid3DSteps.length} frames${baselineStr}${dltStr}`,
+            traceLabel: 'Side Profile (Z-Y)',
+            strokeColor: options?.customAccentColor || '#0F766E',
+            forceZeroOrigin: options?.forceZeroOrigin === true,
+          },
+          width,
+          height
+        ) || ''
+      );
+    }
+    // top-xz
+    return (
+      renderPublicationLightChartSnapshot(
+        {
+          xValues: rawSteps.map((s) =>
+            isValidKinematicsStep(s) && !s.isMonocularOnly ? s.x : null
+          ),
+          yValues: rawSteps.map((s) =>
+            isValidKinematicsStep(s) && !s.isMonocularOnly && Number.isFinite(s.z ?? 0) ? (s.z ?? 0) : null
+          ),
+          xLabel: 'Downrange Position X (m)',
+          yLabel: 'Crossrange / Depth Z (m)',
+          title: options?.customTitle || `Orthographic Top-Down Plan View (X-Z) - ${track.name}`,
+          subtitle: `Top-Down Ground Track | N = ${valid3DSteps.length} frames${baselineStr}${dltStr}`,
+          traceLabel: 'Ground Track (X-Z)',
+          strokeColor: options?.customAccentColor || '#B45309',
+          forceZeroOrigin: options?.forceZeroOrigin === true,
+        },
+        width,
+        height
+      ) || ''
+    );
+  }
+
   const created = createSafeCanvas2D(width, height);
   if (!created) return '';
   const { canvas, ctx } = created;
 
-  const steps = track.steps || [];
+  // Resolve preset or custom camera Azimuth & Elevation
+  const presetAngles: Record<string, { az: number; el: number; color: string; tag: string }> = {
+    isometric: { az: 45, el: 30, color: '#1D4ED8', tag: 'Isometric 3D' },
+    'oblique-rear': { az: 135, el: 25, color: '#0F766E', tag: 'Rear Oblique 3D' },
+    'oblique-front-left': { az: 315, el: 25, color: '#7C3AED', tag: 'Front-Left Oblique 3D' },
+    'high-oblique': { az: 45, el: 60, color: '#B45309', tag: 'High Bird-Eye 3D' },
+  };
+  const presetCfg = presetAngles[viewPreset] || presetAngles.isometric;
+  const azDeg = options?.azimuthDeg !== undefined && Number.isFinite(options.azimuthDeg) ? options.azimuthDeg : presetCfg.az;
+  const elDeg = options?.elevationDeg !== undefined && Number.isFinite(options.elevationDeg) ? options.elevationDeg : presetCfg.el;
+
   // Always render crisp Publication Light white-paper 3D plot for official Word PDFs
   const bgColor = '#FFFFFF';
   const textColor = '#000000';
   const subtextColor = '#444444';
   const gridColor = '#D4D4D4';
-  const trackColor = options?.customAccentColor || '#1D4ED8';
+  const trackColor = options?.customAccentColor || presetCfg.color;
 
   ctx.fillStyle = bgColor;
   ctx.fillRect(0, 0, width, height);
@@ -875,11 +1898,8 @@ export function generate3DTrajectoryPlotSnapshot(
   ctx.fillStyle = textColor;
   ctx.font = 'bold 16px Helvetica, Arial, sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText(
-    sanitizeWinAnsiAscii(options?.customTitle || `3D Spatial Trajectory Projection (X, Y, Z) - ${track.name}`),
-    36,
-    30
-  );
+  const defaultTitle = `${presetCfg.tag} (Az ${azDeg.toFixed(0)} deg, El ${elDeg.toFixed(0)} deg) - ${track.name}`;
+  ctx.fillText(sanitizeWinAnsiAscii(options?.customTitle || defaultTitle), 36, 30);
 
   ctx.fillStyle = subtextColor;
   ctx.font = '11.5px Helvetica, Arial, sans-serif';
@@ -887,75 +1907,96 @@ export function generate3DTrajectoryPlotSnapshot(
   const dltStr = triangulation?.meanResidualMeters
     ? ` | DLT Residual: ${(triangulation.meanResidualMeters * 1000).toFixed(2)} mm`
     : '';
+  const frameTag = verticalAxis === 'z-down' ? 'NED (+Z Down)' : 'World (+Y Up)';
   ctx.fillText(
-    sanitizeWinAnsiAscii(`Isometric 3D Trajectory | N = ${steps.length} frames${baselineStr}${dltStr}`),
+    sanitizeWinAnsiAscii(`Az ${azDeg.toFixed(0)} deg, El ${elDeg.toFixed(0)} deg | ${frameTag} | N = ${valid3DSteps.length} valid frames${baselineStr}${dltStr}`),
     36,
     49
   );
 
-  if (steps.length === 0) {
+  if (valid3DSteps.length === 0) {
     ctx.fillStyle = subtextColor;
     ctx.font = 'italic 13px Helvetica, Arial, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('No 3D spatial points recorded', width / 2, height / 2);
+    ctx.fillText('No valid 3D spatial points recorded', width / 2, height / 2);
     return canvas.toDataURL('image/png');
   }
 
-  const xs = steps.map((s) => s.x);
-  const ys = steps.map((s) => s.y);
-  const zs = steps.map((s) => s.z ?? 0);
+  // Map physical coordinates (x, y, z) -> display 3D box (u = ground1, v = ground2, h = vertical UP)
+  // Standard 3D stereo matches ThreeDTrajectoryView: ground = (X, Z), vertical UP = +Y
+  // 6-DOF NED_Z_DOWN: ground = (X, Y), vertical UP = -Z (so +Z drop visibly falls downward)
+  const toDisplayBox = (x: number, y: number, z: number) =>
+    verticalAxis === 'z-down'
+      ? { u: x, v: y, h: -z }
+      : { u: x, v: z, h: y };
 
-  let minX = Math.min(...xs);
-  let maxX = Math.max(...xs);
-  let minY = Math.min(...ys);
-  let maxY = Math.max(...ys);
-  let minZ = Math.min(...zs);
-  let maxZ = Math.max(...zs);
+  const mappedPts = valid3DSteps.map((s) => toDisplayBox(s.x, s.y, s.z ?? 0));
+  const us = mappedPts.map((p) => p.u);
+  const vs = mappedPts.map((p) => p.v);
+  const hs = mappedPts.map((p) => p.h);
+
+  let minU = Math.min(...us);
+  let maxU = Math.max(...us);
+  let minV = Math.min(...vs);
+  let maxV = Math.max(...vs);
+  let minH = Math.min(...hs);
+  let maxH = Math.max(...hs);
 
   if (options?.forceZeroOrigin) {
-    minX = Math.min(0, minX);
-    minY = Math.min(0, minY);
-    minZ = Math.min(0, minZ);
+    minU = Math.min(0, minU);
+    minV = Math.min(0, minV);
+    minH = Math.min(0, minH);
   }
 
-  const rangeX = Math.max(0.1, maxX - minX);
-  const rangeY = Math.max(0.1, maxY - minY);
-  const rangeZ = Math.max(0.1, maxZ - minZ);
+  const rangeU = Math.max(0.1, maxU - minU);
+  const rangeV = Math.max(0.1, maxV - minV);
+  const rangeH = Math.max(0.1, maxH - minH);
+  const midU = (minU + maxU) / 2;
+  const midV = (minV + maxV) / 2;
+  const midH = (minH + maxH) / 2;
+  const maxSpan = Math.max(rangeU, rangeV, rangeH);
 
-  const originScreenX = width * 0.48;
-  const originScreenY = height * 0.66;
-  const scale3D = (Math.min(width, height) * 0.44) / Math.max(rangeX, rangeY, rangeZ);
+  // True 3D camera rotation (azimuth around vertical h-axis, then elevation pitch)
+  const azRad = (azDeg * Math.PI) / 180;
+  const elRad = (elDeg * Math.PI) / 180;
+  const cosAz = Math.cos(azRad);
+  const sinAz = Math.sin(azRad);
+  const cosEl = Math.cos(elRad);
+  const sinEl = Math.sin(elRad);
 
-  const cos30 = Math.cos((30 * Math.PI) / 180);
-  const sin30 = Math.sin((30 * Math.PI) / 180);
+  const centerScreenX = width * 0.50;
+  const centerScreenY = height * 0.56;
+  const scale3D = (Math.min(width, height) * 0.50) / maxSpan;
 
-  const project3D = (x: number, y: number, z: number) => {
-    const normX = x - minX;
-    const normY = y - minY;
-    const normZ = z - minZ;
-    const sx = originScreenX + (normX * cos30 - normY * cos30) * scale3D;
-    const sy = originScreenY + (normX * sin30 + normY * sin30) * scale3D - normZ * scale3D;
+  const projectBox = (u: number, v: number, h: number) => {
+    const cu = u - midU;
+    const cv = v - midV;
+    const ch = h - midH;
+    const rx = cu * cosAz - cv * sinAz;
+    const ry = cu * sinAz + cv * cosAz;
+    const sx = centerScreenX + rx * scale3D;
+    const sy = centerScreenY + (ry * sinEl - ch * cosEl) * scale3D;
     return { sx, sy };
   };
 
-  // Ground plane grid
+  // Ground plane grid at h = minH
   ctx.strokeStyle = gridColor;
   ctx.lineWidth = 0.9;
   ctx.setLineDash([3, 4]);
   const gridSteps = 4;
   for (let i = 0; i <= gridSteps; i++) {
-    const gx = minX + (i / gridSteps) * rangeX;
-    const p1 = project3D(gx, minY, minZ);
-    const p2 = project3D(gx, maxY, minZ);
+    const gu = minU + (i / gridSteps) * rangeU;
+    const p1 = projectBox(gu, minV, minH);
+    const p2 = projectBox(gu, maxV, minH);
     ctx.beginPath();
     ctx.moveTo(p1.sx, p1.sy);
     ctx.lineTo(p2.sx, p2.sy);
     ctx.stroke();
   }
   for (let j = 0; j <= gridSteps; j++) {
-    const gy = minY + (j / gridSteps) * rangeY;
-    const p1 = project3D(minX, gy, minZ);
-    const p2 = project3D(maxX, gy, minZ);
+    const gv = minV + (j / gridSteps) * rangeV;
+    const p1 = projectBox(minU, gv, minH);
+    const p2 = projectBox(maxU, gv, minH);
     ctx.beginPath();
     ctx.moveTo(p1.sx, p1.sy);
     ctx.lineTo(p2.sx, p2.sy);
@@ -964,47 +2005,55 @@ export function generate3DTrajectoryPlotSnapshot(
   ctx.setLineDash([]);
 
   // Axes
-  const o0 = project3D(minX, minY, minZ);
-  const oX = project3D(maxX, minY, minZ);
-  const oY = project3D(minX, maxY, minZ);
-  const oZ = project3D(minX, minY, maxZ);
+  const o0 = projectBox(minU, minV, minH);
+  const oU = projectBox(maxU, minV, minH);
+  const oV = projectBox(minU, maxV, minH);
+  const oH = projectBox(minU, minV, maxH);
 
   ctx.strokeStyle = '#B91C1C';
   ctx.lineWidth = 1.8;
   ctx.beginPath();
   ctx.moveTo(o0.sx, o0.sy);
-  ctx.lineTo(oX.sx, oX.sy);
+  ctx.lineTo(oU.sx, oU.sy);
   ctx.stroke();
 
-  ctx.strokeStyle = '#15803D';
+  ctx.strokeStyle = verticalAxis === 'z-down' ? '#15803D' : '#1D4ED8';
   ctx.lineWidth = 1.8;
   ctx.beginPath();
   ctx.moveTo(o0.sx, o0.sy);
-  ctx.lineTo(oY.sx, oY.sy);
+  ctx.lineTo(oV.sx, oV.sy);
   ctx.stroke();
 
-  ctx.strokeStyle = '#1D4ED8';
+  ctx.strokeStyle = verticalAxis === 'z-down' ? '#1D4ED8' : '#15803D';
   ctx.lineWidth = 2.0;
   ctx.beginPath();
   ctx.moveTo(o0.sx, o0.sy);
-  ctx.lineTo(oZ.sx, oZ.sy);
+  ctx.lineTo(oH.sx, oH.sy);
   ctx.stroke();
 
   ctx.font = 'bold 11px Courier New, monospace';
+  ctx.textAlign = 'left';
   ctx.fillStyle = '#B91C1C';
-  ctx.fillText(`+X (${maxX.toFixed(2)} m)`, oX.sx + 6, oX.sy + 4);
-  ctx.fillStyle = '#15803D';
-  ctx.fillText(`+Y (${maxY.toFixed(2)} m)`, oY.sx - 92, oY.sy + 4);
-  ctx.fillStyle = '#1D4ED8';
-  ctx.fillText(`+Z (${maxZ.toFixed(2)} m)`, oZ.sx - 24, oZ.sy - 10);
+  ctx.fillText(`+X (${maxU.toFixed(2)} m)`, oU.sx + 6, oU.sy + 4);
+  if (verticalAxis === 'z-down') {
+    ctx.fillStyle = '#15803D';
+    ctx.fillText(`+Y (${maxV.toFixed(2)} m)`, oV.sx + 6, oV.sy + 4);
+    ctx.fillStyle = '#1D4ED8';
+    ctx.fillText(`-Z Up (Z=${(-maxH).toFixed(2)} m)`, oH.sx - 36, oH.sy - 10);
+  } else {
+    ctx.fillStyle = '#1D4ED8';
+    ctx.fillText(`+Z (${maxV.toFixed(2)} m)`, oV.sx + 6, oV.sy + 4);
+    ctx.fillStyle = '#15803D';
+    ctx.fillText(`+Y Up (${maxH.toFixed(2)} m)`, oH.sx - 24, oH.sy - 10);
+  }
 
-  // Ground shadow projection
+  // Ground shadow projection on h = minH
   ctx.strokeStyle = 'rgba(100, 116, 139, 0.45)';
   ctx.lineWidth = 1.3;
   ctx.setLineDash([3, 3]);
   ctx.beginPath();
-  steps.forEach((step, idx) => {
-    const sp = project3D(step.x, step.y, minZ);
+  mappedPts.forEach((pt, idx) => {
+    const sp = projectBox(pt.u, pt.v, minH);
     if (idx === 0) ctx.moveTo(sp.sx, sp.sy);
     else ctx.lineTo(sp.sx, sp.sy);
   });
@@ -1012,11 +2061,11 @@ export function generate3DTrajectoryPlotSnapshot(
   ctx.setLineDash([]);
 
   // Vertical drop stems
-  const dropStep = Math.max(1, Math.floor(steps.length / 8));
-  steps.forEach((step, idx) => {
-    if (idx % dropStep === 0 || idx === steps.length - 1) {
-      const topP = project3D(step.x, step.y, step.z ?? 0);
-      const botP = project3D(step.x, step.y, minZ);
+  const dropStep = Math.max(1, Math.floor(mappedPts.length / 8));
+  mappedPts.forEach((pt, idx) => {
+    if (idx % dropStep === 0 || idx === mappedPts.length - 1) {
+      const topP = projectBox(pt.u, pt.v, pt.h);
+      const botP = projectBox(pt.u, pt.v, minH);
       ctx.strokeStyle = 'rgba(100, 116, 139, 0.35)';
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -1030,20 +2079,21 @@ export function generate3DTrajectoryPlotSnapshot(
   ctx.strokeStyle = trackColor;
   ctx.lineWidth = 2.8;
   ctx.beginPath();
-  steps.forEach((step, idx) => {
-    const p = project3D(step.x, step.y, step.z ?? 0);
+  mappedPts.forEach((pt, idx) => {
+    const p = projectBox(pt.u, pt.v, pt.h);
     if (idx === 0) ctx.moveTo(p.sx, p.sy);
     else ctx.lineTo(p.sx, p.sy);
   });
   ctx.stroke();
 
   // Markers
-  const markerStride = Math.max(1, Math.floor(steps.length / 35));
-  steps.forEach((step, idx) => {
-    const isEnd = idx === 0 || idx === steps.length - 1;
+  const markerStride = Math.max(1, Math.floor(valid3DSteps.length / 35));
+  valid3DSteps.forEach((step, idx) => {
+    const isEnd = idx === 0 || idx === valid3DSteps.length - 1;
     if (!isEnd && idx % markerStride !== 0) return;
-    const p = project3D(step.x, step.y, step.z ?? 0);
-    ctx.fillStyle = idx === 0 ? '#15803D' : idx === steps.length - 1 ? '#B91C1C' : trackColor;
+    const pt = mappedPts[idx];
+    const p = projectBox(pt.u, pt.v, pt.h);
+    ctx.fillStyle = idx === 0 ? '#15803D' : idx === valid3DSteps.length - 1 ? '#B91C1C' : trackColor;
     ctx.beginPath();
     ctx.arc(p.sx, p.sy, isEnd ? 5 : 2.8, 0, Math.PI * 2);
     ctx.fill();
@@ -1055,7 +2105,11 @@ export function generate3DTrajectoryPlotSnapshot(
       ctx.fillStyle = textColor;
       ctx.font = 'bold 10.5px Courier New, monospace';
       ctx.textAlign = 'left';
-      ctx.fillText(`F${step.frame} [Z=${(step.z ?? 0).toFixed(2)} m]`, p.sx + 7, p.sy - 4);
+      const label =
+        verticalAxis === 'z-down'
+          ? `F${step.frame} [Z=${(step.z ?? 0).toFixed(2)} m]`
+          : `F${step.frame} [Y=${step.y.toFixed(2)}, Z=${(step.z ?? 0).toFixed(2)} m]`;
+      ctx.fillText(label, p.sx + 7, p.sy - 4);
     }
   });
 
@@ -1137,11 +2191,16 @@ export function buildTelemetryTableSpec(
   const fmt = (val: number | undefined | null, digits: number = 3): string =>
     val !== undefined && val !== null && Number.isFinite(val) ? val.toFixed(digits) : '--';
 
-  const fmtFrameTag = (frame: number, markers: string[]): string => {
-    if (!markers || markers.length === 0) return String(frame);
-    // Keep compact inline tag e.g. "12 [PEAK]"
-    const tag = markers.slice(0, 2).map((m) => `[${m}]`).join(' ');
-    return `${frame} ${tag}`;
+  const fmtFrameTag = (step: ReturnType<typeof selectTelemetryTableRows>[number]['step'], markers: string[]): string => {
+    const allTags = [...(markers || [])];
+    if ((step.rejected || step.valid === false) && !allTags.includes('REJ')) {
+      allTags.push('REJ');
+    } else if (step.isMonocularOnly && !allTags.includes('MONO')) {
+      allTags.push('MONO');
+    }
+    if (allTags.length === 0) return String(step.frame);
+    const tag = allTags.slice(0, 2).map((m) => `[${m}]`).join(' ');
+    return `${step.frame} ${tag}`;
   };
 
   if (analysisMode === '6DOF') {
@@ -1158,18 +2217,21 @@ export function buildTelemetryTableSpec(
       { header: 'Err %', width: 38, align: 'right', mono: true },
       { header: 'Acc %', width: 39.28, align: 'right', mono: true },
     ];
-    const rows = selectedRows.map((r) => [
-      fmtFrameTag(r.step.frame, r.markers),
-      fmt(r.step.time, 4),
-      fmt(r.step.x, 3),
-      fmt(r.step.y, 3),
-      fmt(r.step.z, 3),
-      fmt(r.step.pitch ?? r.step.elevationDeg, 2),
-      fmt(r.step.yaw ?? r.step.azimuthDeg, 2),
-      fmt(r.step.rollDeg ?? r.step.roll, 2),
-      r.errorPct !== null ? `${r.errorPct.toFixed(2)}%` : '--',
-      r.accuracyPct !== null ? `${r.accuracyPct.toFixed(1)}%` : '--',
-    ]);
+    const rows = selectedRows.map((r) => {
+      const ok = isValidKinematicsStep(r.step);
+      return [
+        fmtFrameTag(r.step, r.markers),
+        fmt(resolveStepEventTimeSec(r.step), 4),
+        ok ? fmt(r.step.x, 3) : '--',
+        ok ? fmt(r.step.y, 3) : '--',
+        ok && !r.step.isMonocularOnly ? fmt(r.step.z, 3) : '--',
+        ok ? fmt(r.step.pitch ?? r.step.elevationDeg, 2) : '--',
+        ok ? fmt(r.step.yaw ?? r.step.azimuthDeg, 2) : '--',
+        ok ? fmt(r.step.rollDeg ?? r.step.roll, 2) : '--',
+        r.errorPct !== null && Number.isFinite(r.errorPct) ? `${r.errorPct.toFixed(2)}%` : '--',
+        r.accuracyPct !== null && Number.isFinite(r.accuracyPct) ? `${r.accuracyPct.toFixed(1)}%` : '--',
+      ];
+    });
     return { columns, rows };
   }
 
@@ -1183,24 +2245,28 @@ export function buildTelemetryTableSpec(
       { header: 'Z (m)', width: 42, align: 'right', mono: true },
       { header: '|v| (m/s)', width: 46, align: 'right', mono: true },
       { header: '|a| (m/s^2)', width: 48, align: 'right', mono: true },
-      { header: 'Res (mm)', width: 41, align: 'right', mono: true },
+      { header: 'Res (px)', width: 41, align: 'right', mono: true },
       { header: 'Err %', width: 38, align: 'right', mono: true },
       { header: 'Acc %', width: 38.28, align: 'right', mono: true },
     ];
-    const rows = selectedRows.map((r) => [
-      fmtFrameTag(r.step.frame, r.markers),
-      fmt(r.step.time, 4),
-      fmt(r.step.x, 3),
-      fmt(r.step.y, 3),
-      fmt(r.step.z, 3),
-      fmt(r.step.v, 2),
-      fmt(r.step.a, 1),
-      r.step.triangulationResidual !== undefined && r.step.triangulationResidual !== null
-        ? (r.step.triangulationResidual * 1000).toFixed(2)
-        : '--',
-      r.errorPct !== null ? `${r.errorPct.toFixed(2)}%` : '--',
-      r.accuracyPct !== null ? `${r.accuracyPct.toFixed(1)}%` : '--',
-    ]);
+    const rows = selectedRows.map((r) => {
+      const ok = isValidKinematicsStep(r.step);
+      const has3D = ok && !r.step.isMonocularOnly;
+      return [
+        fmtFrameTag(r.step, r.markers),
+        fmt(resolveStepEventTimeSec(r.step), 4),
+        ok ? fmt(r.step.x, 3) : '--',
+        ok ? fmt(r.step.y, 3) : '--',
+        has3D ? fmt(r.step.z, 3) : '--',
+        ok ? fmt(r.step.v, 2) : '--',
+        ok ? fmt(r.step.a, 1) : '--',
+        has3D && r.step.triangulationResidual !== undefined && r.step.triangulationResidual !== null && Number.isFinite(r.step.triangulationResidual)
+          ? r.step.triangulationResidual.toFixed(2)
+          : '--',
+        r.errorPct !== null && Number.isFinite(r.errorPct) ? `${r.errorPct.toFixed(2)}%` : '--',
+        r.accuracyPct !== null && Number.isFinite(r.accuracyPct) ? `${r.accuracyPct.toFixed(1)}%` : '--',
+      ];
+    });
     return { columns, rows };
   }
 
@@ -1217,18 +2283,182 @@ export function buildTelemetryTableSpec(
     { header: 'Err %', width: 32, align: 'right', mono: true },
     { header: 'Acc %', width: 32.28, align: 'right', mono: true },
   ];
-  const rows = selectedRows.map((r) => [
-    fmtFrameTag(r.step.frame, r.markers),
-    fmt(r.step.time, 4),
-    fmt(r.step.x, 3),
-    fmt(r.step.y, 3),
-    fmt(r.step.vx, 2),
-    fmt(r.step.vy, 2),
-    fmt(r.step.v, 2),
-    fmt(r.step.a, 1),
-    r.errorPct !== null ? `${r.errorPct.toFixed(1)}%` : '--',
-    r.accuracyPct !== null ? `${r.accuracyPct.toFixed(1)}%` : '--',
-  ]);
+  const rows = selectedRows.map((r) => {
+    const ok = isValidKinematicsStep(r.step);
+    return [
+      fmtFrameTag(r.step, r.markers),
+      fmt(resolveStepEventTimeSec(r.step), 4),
+      ok ? fmt(r.step.x, 3) : '--',
+      ok ? fmt(r.step.y, 3) : '--',
+      ok ? fmt(r.step.vx, 2) : '--',
+      ok ? fmt(r.step.vy, 2) : '--',
+      ok ? fmt(r.step.v, 2) : '--',
+      ok ? fmt(r.step.a, 1) : '--',
+      r.errorPct !== null && Number.isFinite(r.errorPct) ? `${r.errorPct.toFixed(1)}%` : '--',
+      r.accuracyPct !== null && Number.isFinite(r.accuracyPct) ? `${r.accuracyPct.toFixed(1)}%` : '--',
+    ];
+  });
+  return { columns, rows };
+}
+
+/**
+ * Complementary Table 6.2: Extended Velocity, Acceleration, Load Factor (G), Mach & Kinetic Energy.
+ * Column widths sum strictly to CONTENT_WIDTH_PT (451.28 pt) across all analysis modes.
+ */
+export function buildExtendedKinematicsTableSpec(
+  analysisMode: AnalysisMode,
+  selectedRows: ReturnType<typeof selectTelemetryTableRows>,
+  massKg: number = 1.0
+): { columns: WordTableColumn[]; rows: string[][] } {
+  const safeMass = Number.isFinite(massKg) && massKg > 0 ? massKg : 1.0;
+  const fmt = (val: number | undefined | null, digits: number = 2): string =>
+    val !== undefined && val !== null && Number.isFinite(val) ? val.toFixed(digits) : '--';
+
+  const is3D = analysisMode === '3D' || analysisMode === '6DOF';
+
+  if (is3D) {
+    // Columns sum strictly to 451.28 pt
+    const columns: WordTableColumn[] = [
+      { header: 'Frame', width: 40, align: 'left', mono: true },
+      { header: 'Time (s)', width: 45, align: 'right', mono: true },
+      { header: 'Vx', width: 39, align: 'right', mono: true },
+      { header: 'Vy', width: 39, align: 'right', mono: true },
+      { header: 'Vz', width: 39, align: 'right', mono: true },
+      { header: '|v|', width: 41, align: 'right', mono: true },
+      { header: 'Ax', width: 38, align: 'right', mono: true },
+      { header: 'Ay', width: 38, align: 'right', mono: true },
+      { header: 'Az', width: 38, align: 'right', mono: true },
+      { header: 'G-Load', width: 36, align: 'right', mono: true },
+      { header: 'Mach', width: 30, align: 'right', mono: true },
+      { header: 'KE (J)', width: 28.28, align: 'right', mono: true },
+    ];
+    const rows = selectedRows.map((r) => {
+      const ok = isValidKinematicsStep(r.step);
+      const has3D = ok && !r.step.isMonocularOnly;
+      const v = ok && typeof r.step.v === 'number' && Number.isFinite(r.step.v) ? r.step.v : null;
+      const a = ok && typeof r.step.a === 'number' && Number.isFinite(r.step.a) ? Math.abs(r.step.a) : null;
+      return [
+        String(r.step.frame),
+        fmt(resolveStepEventTimeSec(r.step), 4),
+        ok ? fmt(r.step.vx, 2) : '--',
+        ok ? fmt(r.step.vy, 2) : '--',
+        has3D ? fmt(r.step.vz, 2) : '--',
+        fmt(v, 2),
+        ok ? fmt(r.step.ax, 1) : '--',
+        ok ? fmt(r.step.ay, 1) : '--',
+        has3D ? fmt(r.step.az, 1) : '--',
+        a !== null ? (a / 9.80665).toFixed(2) : '--',
+        v !== null ? (Math.abs(v) / 343.0).toFixed(2) : '--',
+        v !== null ? (0.5 * safeMass * v * v).toFixed(1) : '--',
+      ];
+    });
+    return { columns, rows };
+  }
+
+  // 2D Extended Kinematics Table — sums strictly to 451.28 pt
+  const columns: WordTableColumn[] = [
+    { header: 'Frame', width: 44, align: 'left', mono: true },
+    { header: 'Time (s)', width: 48, align: 'right', mono: true },
+    { header: 'Vx (m/s)', width: 48, align: 'right', mono: true },
+    { header: 'Vy (m/s)', width: 48, align: 'right', mono: true },
+    { header: '|v| (m/s)', width: 48, align: 'right', mono: true },
+    { header: 'Ax (m/s^2)', width: 48, align: 'right', mono: true },
+    { header: 'Ay (m/s^2)', width: 48, align: 'right', mono: true },
+    { header: 'G-Load', width: 40, align: 'right', mono: true },
+    { header: 'Mach', width: 36, align: 'right', mono: true },
+    { header: 'KE (J)', width: 43.28, align: 'right', mono: true },
+  ];
+  const rows = selectedRows.map((r) => {
+    const ok = isValidKinematicsStep(r.step);
+    const v = ok && typeof r.step.v === 'number' && Number.isFinite(r.step.v) ? r.step.v : null;
+    const a = ok && typeof r.step.a === 'number' && Number.isFinite(r.step.a) ? Math.abs(r.step.a) : null;
+    return [
+      String(r.step.frame),
+      fmt(resolveStepEventTimeSec(r.step), 4),
+      ok ? fmt(r.step.vx, 2) : '--',
+      ok ? fmt(r.step.vy, 2) : '--',
+      fmt(v, 2),
+      ok ? fmt(r.step.ax, 2) : '--',
+      ok ? fmt(r.step.ay, 2) : '--',
+      a !== null ? (a / 9.80665).toFixed(2) : '--',
+      v !== null ? (Math.abs(v) / 343.0).toFixed(3) : '--',
+      v !== null ? (0.5 * safeMass * v * v).toFixed(1) : '--',
+    ];
+  });
+  return { columns, rows };
+}
+
+/**
+ * Complementary Table 6.3: Per-Frame 6-DOF Angular Rates (deg/s), Angular Accelerations (deg/s^2),
+ * PnP Reprojection RMSE (px) & Minimum Virtual Clearance (mm).
+ * Column widths sum strictly to CONTENT_WIDTH_PT (451.28 pt).
+ */
+export function buildSixDofExtendedTableSpec(
+  allSteps: Track['steps'],
+  selectedRows: ReturnType<typeof selectTelemetryTableRows>
+): { columns: WordTableColumn[]; rows: string[][] } {
+  const validSteps = (allSteps || []).filter(isValidKinematicsStep);
+  const rates = computeSixDofAngularRates(allSteps || []);
+  const rateByStepRef = new Map<
+    Track['steps'][number],
+    { wr: number; wp: number; wy: number; ar: number; ap: number; ay: number }
+  >();
+  validSteps.forEach((s, idx) => {
+    rateByStepRef.set(s, {
+      wr: rates.rollRates[idx] ?? 0,
+      wp: rates.pitchRates[idx] ?? 0,
+      wy: rates.yawRates[idx] ?? 0,
+      ar: rates.rollAccels[idx] ?? 0,
+      ap: rates.pitchAccels[idx] ?? 0,
+      ay: rates.yawAccels[idx] ?? 0,
+    });
+  });
+
+  // Columns sum strictly to 451.28 pt
+  const columns: WordTableColumn[] = [
+    { header: 'Frame', width: 38, align: 'left', mono: true },
+    { header: 'Time (s)', width: 45, align: 'right', mono: true },
+    { header: 'wRoll', width: 45, align: 'right', mono: true },
+    { header: 'wPitch', width: 45, align: 'right', mono: true },
+    { header: 'wYaw', width: 45, align: 'right', mono: true },
+    { header: 'aRoll', width: 46, align: 'right', mono: true },
+    { header: 'aPitch', width: 46, align: 'right', mono: true },
+    { header: 'aYaw', width: 46, align: 'right', mono: true },
+    { header: 'RMSE(px)', width: 45, align: 'right', mono: true },
+    { header: 'MinClr(mm)', width: 50.28, align: 'right', mono: true },
+  ];
+
+  const fmt = (val: number | undefined | null, digits: number = 1): string =>
+    typeof val === 'number' && Number.isFinite(val) ? val.toFixed(digits) : '--';
+
+  const rows = selectedRows.map((r) => {
+    const ok = isValidKinematicsStep(r.step);
+    const derived = ok ? rateByStepRef.get(r.step) : undefined;
+    let minClrMm: number | null = null;
+    if (ok && r.step.virtualPoints) {
+      for (const vp of Object.values(r.step.virtualPoints)) {
+        const d = resolveVirtualPointClearanceM(
+          vp as { x: number; y: number; z: number; clearanceM?: number; clearanceMeters?: number }
+        );
+        if (d !== null && (minClrMm === null || d * 1000 < minClrMm)) {
+          minClrMm = d * 1000;
+        }
+      }
+    }
+    return [
+      String(r.step.frame),
+      fmt(resolveStepEventTimeSec(r.step), 4),
+      derived ? fmt(derived.wr, 1) : '--',
+      derived ? fmt(derived.wp, 1) : '--',
+      derived ? fmt(derived.wy, 1) : '--',
+      derived ? fmt(derived.ar, 0) : '--',
+      derived ? fmt(derived.ap, 0) : '--',
+      derived ? fmt(derived.ay, 0) : '--',
+      ok ? fmt(r.step.reprojectionRMSE, 2) : '--',
+      minClrMm !== null ? minClrMm.toFixed(1) : '--',
+    ];
+  });
+
   return { columns, rows };
 }
 
@@ -1244,6 +2474,7 @@ export async function buildDefenseTechnicalPdfBytes(
   const {
     config,
     track,
+    allTracks,
     clip,
     calibration,
     axes,
@@ -1259,6 +2490,7 @@ export async function buildDefenseTechnicalPdfBytes(
 
   const narrative = buildReportNarrativePackage({
     track,
+    allTracks,
     clip,
     calibration,
     axes,
@@ -1266,6 +2498,7 @@ export async function buildDefenseTechnicalPdfBytes(
     triangulation,
     graphConfig,
     media,
+    testArticle: config.testArticle,
     frameMetaCam1,
     frameMetaCam2,
   });
@@ -1275,7 +2508,30 @@ export async function buildDefenseTechnicalPdfBytes(
   const testDate = config.testDate || new Date().toISOString().slice(0, 10);
 
   const documentTitle = config.documentTitle?.trim() || `${track.name} - Optical Trajectory Analysis Report`;
-  const subtitle = `${narrative.analysisModeLabel} | Track: ${track.name} | Metrology Grade ${narrative.errorReport.metrologyGrade}`;
+  const subtitle =
+    config.documentSubtitle?.trim() ||
+    `${narrative.analysisModeLabel} | Track: ${track.name} | Metrology Grade ${narrative.errorReport.metrologyGrade}`;
+  const logoImage = await engine.addEmbeddedLogo(config.organizationLogoDataUrl);
+
+  const renderCustomSectionsFor = (placement: ReportCustomSection['placement'], prefixNum: string) => {
+    const matching = (config.customSections || []).filter(
+      (cs) => cs.placement === placement && (cs.title.trim().length > 0 || cs.body.trim().length > 0)
+    );
+    matching.forEach((cs, idx) => {
+      engine.addSubheading(`${prefixNum}.${idx + 1}`, cs.title.trim() || 'Additional Technical Notes');
+      const paragraphs = cs.body
+        .split(/\r?\n\s*\r?\n/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (paragraphs.length === 0 && cs.body.trim()) {
+        engine.addParagraph(cs.body.trim());
+      } else {
+        for (const p of paragraphs) {
+          engine.addParagraph(p);
+        }
+      }
+    });
+  };
 
   // =========================================================================
   // COVER PAGE OR COMPACT PAGE 1 TITLE BLOCK (OPTION 1 DEFAULT)
@@ -1286,32 +2542,46 @@ export async function buildDefenseTechnicalPdfBytes(
       documentTitle,
       subtitle,
       testId: config.testId || 'TRK-RUN-01',
+      programOrContract: config.programOrContract,
+      distributionStatement: config.distributionStatement,
       facility: config.facility || 'Optical Test Range Facility',
       author: config.author || 'Optical Metrology Analyst',
       reviewer: config.reviewerName || 'Range Safety Officer',
       testDate,
       analysisModeLabel: narrative.analysisModeLabel,
       verdictSummary: narrative.section1VerdictBanner,
+      logoImage,
     });
   } else {
     const irigOrigin =
       media?.irigOriginIso ||
       triangulation?.syncConfig?.irigOriginIso ||
       'Relative Frame Clock';
+    const metaRows: Array<[string, string, string, string]> = [
+      ['Document ID', config.testId || 'TRK-RUN-01', 'Revision / Date', `${config.revision || 'Rev 1.0'} | ${testDate}`],
+      ['Facility', config.facility || 'Optical Test Range', 'Prepared By', config.author || 'Optical Metrology Analyst'],
+      ['Analysis Mode', narrative.analysisModeLabel, 'Target Track', `${track.name} (m = ${(track.mass ?? 1).toFixed(3)} kg)`],
+      ['Sample Rate', `${(clip.fps || 30).toLocaleString()} fps (${track.steps.length} pts)`, 'Time Reference', irigOrigin],
+    ];
+    if (config.programOrContract && config.programOrContract.trim().length > 0) {
+      metaRows.push([
+        'Program / Ref.',
+        config.programOrContract.trim(),
+        'Reviewed By',
+        config.reviewerName || 'Range Safety Officer',
+      ]);
+    }
     engine.addCompactTitleBlock({
       classification: config.classification || 'UNCLASSIFIED // TECHNICAL REPORT',
       documentTitle,
       subtitle,
-      metaRows: [
-        ['Document ID', config.testId || 'TRK-RUN-01', 'Revision / Date', `${config.revision || 'Rev 1.0'} | ${testDate}`],
-        ['Facility', config.facility || 'Optical Test Range', 'Prepared By', config.author || 'Optical Metrology Analyst'],
-        ['Analysis Mode', narrative.analysisModeLabel, 'Target Track', `${track.name} (m = ${(track.mass ?? 1).toFixed(3)} kg)`],
-        ['Sample Rate', `${(clip.fps || 30).toLocaleString()} fps (${track.steps.length} pts)`, 'Time Reference', irigOrigin],
-      ],
+      metaRows,
+      logoImage,
+      distributionStatement: config.distributionStatement,
     });
   }
 
-  // Separate included snapshots cleanly into Section 4.3 plots vs Section 5.0 visual evidence
+  // Separate included snapshots cleanly into Section 4 plots vs Section 5 visual evidence
   const includedSnapshots = snapshots.filter((s) => s.included && Boolean(s.dataUrl));
   const curatedGraphSnaps = includedSnapshots.filter(
     (s) => s.kind === 'trajectory-graph' || s.kind === 'spatial-3d'
@@ -1325,14 +2595,35 @@ export async function buildDefenseTechnicalPdfBytes(
   // =========================================================================
   if (config.sections.section1ExecutiveSummary) {
     engine.addSectionHeading('1.0', 'Executive Summary & Metrology Verdict');
-    for (const para of narrative.section1Paragraphs) {
-      engine.addParagraph(para);
+    const customExec = config.executiveSummaryOverride?.trim();
+    if (customExec) {
+      const execParas = customExec
+        .split(/\r?\n\s*\r?\n/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      for (const para of execParas) {
+        engine.addParagraph(para);
+      }
+    } else {
+      for (const para of narrative.section1Paragraphs) {
+        engine.addParagraph(para);
+      }
     }
     engine.addSummaryNoticeBox('CERTIFICATION VERDICT', narrative.section1VerdictBanner);
-    if (config.analystNotes && config.analystNotes.trim().length > 0) {
-      engine.addSubheading('1.1', 'Range Engineer & Analyst Observations');
-      engine.addParagraph(config.analystNotes.trim());
+    let sub1 = 1;
+    if (config.testObjective && config.testObjective.trim().length > 0) {
+      engine.addSubheading(`1.${sub1++}`, 'Test Objective & Scope');
+      for (const p of config.testObjective.split(/\r?\n\s*\r?\n/).filter((x) => x.trim())) {
+        engine.addParagraph(p.trim());
+      }
     }
+    if (config.analystNotes && config.analystNotes.trim().length > 0) {
+      engine.addSubheading(`1.${sub1++}`, 'Range Engineer & Analyst Observations');
+      for (const p of config.analystNotes.split(/\r?\n\s*\r?\n/).filter((x) => x.trim())) {
+        engine.addParagraph(p.trim());
+      }
+    }
+    renderCustomSectionsFor('after-exec', `1.${sub1}`);
   }
 
   // =========================================================================
@@ -1352,6 +2643,23 @@ export async function buildDefenseTechnicalPdfBytes(
       headerFontSize: 8.5,
       rowPaddingY: 4,
     });
+
+    let sub2 = 1;
+    if (narrative.section2TestArticleRows && narrative.section2TestArticleRows.length > 0) {
+      engine.addSubheading(`2.${sub2++}`, 'Test Article, Release Conditions & Range Environment');
+      engine.addTable({
+        caption: 'Table 2.2: Defense Drop-Test Article & Release Configuration',
+        columns: [
+          { header: 'Trial / Test Article Parameter', width: 175, align: 'left' },
+          { header: 'Recorded Specification', width: CONTENT_WIDTH_PT - 175, align: 'left' },
+        ],
+        rows: narrative.section2TestArticleRows,
+        fontSize: 8.5,
+        headerFontSize: 8.5,
+        rowPaddingY: 4,
+      });
+    }
+    renderCustomSectionsFor('after-config', `2.${sub2}`);
   }
 
   // =========================================================================
@@ -1381,6 +2689,7 @@ export async function buildDefenseTechnicalPdfBytes(
         rowPaddingY: 4,
       });
     }
+    renderCustomSectionsFor('after-calibration', '3.3');
   }
 
   // =========================================================================
@@ -1389,64 +2698,128 @@ export async function buildDefenseTechnicalPdfBytes(
   let section4FigureCount = 0;
   if (config.sections.section4KinematicAnalysis) {
     engine.addSectionHeading('4.0', 'Kinematic & Dynamic Trajectory Analysis');
-    engine.addSubheading('4.1', 'Translational Kinematics Summary');
+    let sec4Sub = 1;
+    let sec4Tbl = 1;
+
+    engine.addSubheading(`4.${sec4Sub++}`, 'Translational Kinematics & Component Summary');
     engine.addParagraph(narrative.section4KinematicsParagraph);
 
     if (narrative.section4SummaryRows.length > 0) {
       engine.addTable({
-        caption: `Table 4.1: Translational Kinematics Summary Statistics (${track.name})`,
+        caption: `Table 4.${sec4Tbl++}: Complete Component Kinematics Summary (${track.name})`,
         columns: [
-          { header: 'Kinematic Parameter', width: 163.28, align: 'left' },
-          { header: 'Minimum', width: 72, align: 'right', mono: true },
-          { header: 'Maximum', width: 72, align: 'right', mono: true },
-          { header: 'Mean', width: 72, align: 'right', mono: true },
-          { header: 'Final', width: 72, align: 'right', mono: true },
+          { header: 'Kinematic Parameter', width: 171.28, align: 'left' },
+          { header: 'Minimum', width: 70, align: 'right', mono: true },
+          { header: 'Maximum', width: 70, align: 'right', mono: true },
+          { header: 'Mean', width: 70, align: 'right', mono: true },
+          { header: 'Final', width: 70, align: 'right', mono: true },
         ],
         rows: narrative.section4SummaryRows,
-        fontSize: 8.3,
-        headerFontSize: 8.3,
-        rowPaddingY: 4,
+        fontSize: 8.2,
+        headerFontSize: 8.2,
+        rowPaddingY: 3.6,
+      });
+    }
+
+    if (config.includeDropTestSummary !== false && narrative.section4DropTestRows.length > 0) {
+      engine.addSubheading(`4.${sec4Sub++}`, 'Defense Drop-Test & Ballistic Performance Metrics');
+      engine.addTable({
+        caption: `Table 4.${sec4Tbl++}: Defense Drop-Test, Release, Impact & Energy Performance Summary (${track.name})`,
+        columns: [
+          { header: 'Drop-Test / Ballistic Metric', width: 178, align: 'left' },
+          { header: 'Measured / Derived Engineering Value', width: CONTENT_WIDTH_PT - 178, align: 'left', mono: true },
+        ],
+        rows: narrative.section4DropTestRows,
+        fontSize: 8.2,
+        headerFontSize: 8.2,
+        rowPaddingY: 3.6,
       });
     }
 
     if (narrative.section4SixDofParagraph && narrative.section4SixDofRows) {
-      engine.addSubheading('4.2', 'Angular Attitude & Store Separation Clearance');
+      engine.addSubheading(`4.${sec4Sub++}`, '6-DOF Angular Attitude, Rates, Accelerations & Store Separation Clearance');
       engine.addParagraph(narrative.section4SixDofParagraph);
       engine.addTable({
-        caption: 'Table 4.2: Monocular 6-DOF Attitude Extrema & Minimum Separation Clearance',
+        caption: `Table 4.${sec4Tbl++}: Monocular 6-DOF Attitude, Angular Rate, Angular Acceleration & Pose Quality Extrema`,
         columns: [
-          { header: '6-DOF Parameter', width: 163.28, align: 'left' },
-          { header: 'Minimum', width: 72, align: 'right', mono: true },
-          { header: 'Maximum', width: 72, align: 'right', mono: true },
-          { header: 'Mean', width: 72, align: 'right', mono: true },
-          { header: 'Final', width: 72, align: 'right', mono: true },
+          { header: '6-DOF Parameter', width: 171.28, align: 'left' },
+          { header: 'Minimum', width: 70, align: 'right', mono: true },
+          { header: 'Maximum', width: 70, align: 'right', mono: true },
+          { header: 'Mean', width: 70, align: 'right', mono: true },
+          { header: 'Final', width: 70, align: 'right', mono: true },
         ],
         rows: narrative.section4SixDofRows,
-        fontSize: 8.3,
-        headerFontSize: 8.3,
-        rowPaddingY: 4,
+        fontSize: 8.2,
+        headerFontSize: 8.2,
+        rowPaddingY: 3.6,
+      });
+
+      if (narrative.section4ClearanceEnvelopeRows && narrative.section4ClearanceEnvelopeRows.length > 0) {
+        engine.addTable({
+          caption: `Table 4.${sec4Tbl++}: Store-to-Pylon Virtual Critical Point Clearance Envelope`,
+          columns: [
+            { header: 'Critical Store Point', width: 120, align: 'left' },
+            { header: 'Min Clr (mm)', width: 64, align: 'right', mono: true },
+            { header: 'Min Clr (m)', width: 62, align: 'right', mono: true },
+            { header: 'Closest Frame / Time', width: 88, align: 'right', mono: true },
+            { header: 'Relative Coords (X, Y, Z)', width: CONTENT_WIDTH_PT - 334, align: 'right', mono: true },
+          ],
+          rows: narrative.section4ClearanceEnvelopeRows,
+          fontSize: 7.9,
+          headerFontSize: 8.0,
+          rowPaddingY: 3.5,
+        });
+      }
+    }
+
+    if (
+      config.includeMultiTrackComparison !== false &&
+      narrative.section4MultiTrackRows &&
+      narrative.section4MultiTrackRows.length > 1
+    ) {
+      engine.addSubheading(`4.${sec4Sub++}`, 'Multi-Track Comparative Summary');
+      engine.addTable({
+        caption: `Table 4.${sec4Tbl++}: Multi-Track Trajectory Comparison Across Recorded Bodies`,
+        columns: [
+          { header: 'Track / Body', width: 115.28, align: 'left' },
+          { header: 'Pts', width: 34, align: 'right', mono: true },
+          { header: 'Duration', width: 58, align: 'right', mono: true },
+          { header: 'Net Disp.', width: 64, align: 'right', mono: true },
+          { header: 'Peak |v|', width: 64, align: 'right', mono: true },
+          { header: 'Term. |v|', width: 64, align: 'right', mono: true },
+          { header: 'Peak G', width: 52, align: 'right', mono: true },
+        ],
+        rows: narrative.section4MultiTrackRows,
+        fontSize: 8.0,
+        headerFontSize: 8.0,
+        rowPaddingY: 3.6,
       });
     }
 
-    // Strict routing: trajectory-graph & spatial-3d go exclusively to Section 4.3 (Figure 4.x).
-    // Auto-generated graphs are skipped whenever the user already curated graph/3D snapshots.
-    const plotSnapsToRender =
-      curatedGraphSnaps.length > 0
-        ? curatedGraphSnaps
-        : autoGraphSnapshots.filter(
-            (s) =>
-              s.included &&
-              Boolean(s.dataUrl) &&
-              (s.kind === 'trajectory-graph' || s.kind === 'spatial-3d')
-          );
+    // Strict routing: trajectory-graph & spatial-3d go exclusively to Section 4 plots (Figure 4.x).
+    // Merge curated graph/3D snapshots with any auto-generated graph/3D snapshots cleanly by kind
+    // so manually adding 3D views does not suppress auto-included 2D graphs (and vice versa).
+    const curated2DGraphs = curatedGraphSnaps.filter((s) => s.kind === 'trajectory-graph');
+    const curated3DPlots = curatedGraphSnaps.filter((s) => s.kind === 'spatial-3d');
+    const auto2DGraphs = autoGraphSnapshots.filter(
+      (s) => s.included && Boolean(s.dataUrl) && s.kind === 'trajectory-graph'
+    );
+    const auto3DPlots = autoGraphSnapshots.filter(
+      (s) => s.included && Boolean(s.dataUrl) && s.kind === 'spatial-3d'
+    );
+    const plotSnapsToRender = [
+      ...(curated3DPlots.length > 0 ? curated3DPlots : auto3DPlots),
+      ...(curated2DGraphs.length > 0 ? curated2DGraphs : auto2DGraphs),
+    ];
 
     if (plotSnapsToRender.length > 0) {
       section4FigureCount = plotSnapsToRender.length;
-      const plotSubNum = narrative.section4SixDofParagraph ? '4.3' : '4.2';
-      engine.addSubheading(plotSubNum, 'Parametric & Time-Series Plots');
+      engine.addSubheading(`4.${sec4Sub++}`, 'Parametric, Multi-View 3D & Time-Series Plots');
       engine.addParagraph(narrative.section4PlotInterpretation);
       await renderSnapshotSequence(engine, plotSnapsToRender, '4');
     }
+
+    renderCustomSectionsFor('after-kinematics', `4.${sec4Sub}`);
   }
 
   // =========================================================================
@@ -1456,7 +2829,7 @@ export async function buildDefenseTechnicalPdfBytes(
   if (config.sections.section5VisualSnapshots) {
     engine.addSectionHeading('5.0', 'Visual Evidence & Annotated Frame Snapshots');
     // Strict routing: video-keyframe, stereo-pair, fiducial-zoom, external-reference go
-    // exclusively to Section 5.0 (Figure 5.x) — zero duplicate figures across 4.3 and 5.0.
+    // exclusively to Section 5.0 (Figure 5.x) — zero duplicate figures across Section 4 and Section 5.
     const section5Snaps = curatedVisualSnaps;
     section5FigureCount = section5Snaps.length;
 
@@ -1504,21 +2877,111 @@ export async function buildDefenseTechnicalPdfBytes(
       const tableSpec = buildTelemetryTableSpec(analysisMode, selectedRows);
       const tableFontSize = analysisMode === '6DOF' || analysisMode === '3D' ? 7.5 : 7.8;
       engine.addTable({
-        caption: `Table 6.1: Certified Frame-by-Frame Telemetry (${narrative.analysisModeLabel})`,
+        caption: `Table 6.1: Certified Frame-by-Frame Spatial & Metrology Telemetry (${narrative.analysisModeLabel})`,
         columns: tableSpec.columns,
         rows: tableSpec.rows,
         fontSize: tableFontSize,
         headerFontSize: 7.5,
         rowPaddingY: 3.2,
       });
+
+      if (config.includeExtendedVelocityTable !== false) {
+        const extSpec = buildExtendedKinematicsTableSpec(analysisMode, selectedRows, track.mass ?? 1.0);
+        engine.addTable({
+          caption: `Table 6.2: Frame-by-Frame Velocity, Acceleration, Load Factor (G), Mach & Kinetic Energy (m = ${(track.mass ?? 1.0).toFixed(3)} kg)`,
+          columns: extSpec.columns,
+          rows: extSpec.rows,
+          fontSize: 7.2,
+          headerFontSize: 7.2,
+          rowPaddingY: 3.0,
+        });
+      }
+
+      const hasSixDofTableData =
+        analysisMode === '6DOF' ||
+        (track.steps || []).some(
+          (s) =>
+            isValidKinematicsStep(s) &&
+            ((typeof s.rollDeg === 'number' && Number.isFinite(s.rollDeg)) ||
+              (typeof s.pitch === 'number' && Number.isFinite(s.pitch)))
+        );
+      if (hasSixDofTableData && config.includeSixDofExtendedTable !== false) {
+        const sixDofSpec = buildSixDofExtendedTableSpec(track.steps || [], selectedRows);
+        engine.addTable({
+          caption: 'Table 6.3: Frame-by-Frame 6-DOF Angular Rates (deg/s), Angular Accelerations (deg/s^2), PnP RMSE (px) & Min Clearance (mm)',
+          columns: sixDofSpec.columns,
+          rows: sixDofSpec.rows,
+          fontSize: 7.2,
+          headerFontSize: 7.2,
+          rowPaddingY: 3.0,
+        });
+      }
     }
   }
 
   // =========================================================================
-  // SECTION 7.0 APPROVAL & RANGE SIGN-OFF BLOCK
+  // CONCLUSIONS, RECOMMENDATIONS, REFERENCES, REVISION HISTORY & SIGN-OFF
+  // =========================================================================
+  let nextMajorSec = 7;
+  const hasConclusions = Boolean(config.conclusionsAndRecommendations && config.conclusionsAndRecommendations.trim().length > 0);
+  const preSignOffCustom = (config.customSections || []).filter(
+    (cs) => cs.placement === 'before-signoff' && (cs.title.trim().length > 0 || cs.body.trim().length > 0)
+  );
+  if (hasConclusions || preSignOffCustom.length > 0) {
+    const secNum = nextMajorSec++;
+    engine.addSectionHeading(`${secNum}.0`, 'Conclusions, Engineering Recommendations & Remarks');
+    if (hasConclusions) {
+      for (const p of config.conclusionsAndRecommendations!.split(/\r?\n\s*\r?\n/).filter((x) => x.trim())) {
+        engine.addParagraph(p.trim());
+      }
+    }
+    renderCustomSectionsFor('before-signoff', String(secNum));
+  }
+
+  const refLines = (config.referencesAndStandards || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const revEntries = (config.revisionHistory || []).filter(
+    (r) => (r?.revision || '').trim() || (r?.description || '').trim()
+  );
+  if (refLines.length > 0 || revEntries.length > 0) {
+    const secNum = nextMajorSec++;
+    engine.addSectionHeading(`${secNum}.0`, 'Governing Standards, References & Document Control');
+    let subRef = 1;
+    if (refLines.length > 0) {
+      engine.addSubheading(`${secNum}.${subRef++}`, 'Applicable Standards & Technical References');
+      engine.addBulletList(refLines);
+    }
+    if (revEntries.length > 0) {
+      engine.addSubheading(`${secNum}.${subRef++}`, 'Document Revision History');
+      engine.addTable({
+        caption: `Table ${secNum}.1: Formal Document Revision Control Log`,
+        columns: [
+          { header: 'Rev', width: 52, align: 'left', mono: true },
+          { header: 'Date', width: 70, align: 'center', mono: true },
+          { header: 'Author / Editor', width: 112, align: 'left' },
+          { header: 'Description of Change', width: CONTENT_WIDTH_PT - 234, align: 'left' },
+        ],
+        rows: revEntries.map((r) => [
+          r.revision || config.revision || 'Rev 1.0',
+          r.date || testDate,
+          r.author || config.author || '',
+          r.description || '',
+        ]),
+        fontSize: 8.2,
+        headerFontSize: 8.2,
+        rowPaddingY: 3.6,
+      });
+    }
+  }
+
+  // =========================================================================
+  // APPROVAL & RANGE SIGN-OFF BLOCK
   // =========================================================================
   if (config.sections.section7SignOffBlock) {
-    engine.addSectionHeading('7.0', 'Approval & Range Sign-Off Block');
+    const signOffNum = `${nextMajorSec}.0`;
+    engine.addSectionHeading(signOffNum, 'Approval & Range Sign-Off Block');
     engine.addParagraph(
       'I certify that the optical calibration geometry, coordinate transformations, uncertainty propagation metrics, and tabulated kinematic telemetry reported herein were derived strictly from local workstation measurement records.'
     );
@@ -1527,6 +2990,7 @@ export async function buildDefenseTechnicalPdfBytes(
       reviewer: config.reviewerName || 'Range Safety Officer',
       facility: config.facility || 'Optical Test Range Facility',
       dateStr: testDate,
+      customRoles: config.signOffRoles,
     });
   }
 
