@@ -439,7 +439,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               type="button"
               onClick={onOpenMetrologyAudit}
               className="flex items-center gap-1 px-2 h-[26px] rounded-[3px] font-semibold bg-white hover:bg-[#EFF6FF] text-[#1E293B] hover:text-[#1D4ED8] border border-[#CBD5E1] transition-colors whitespace-nowrap"
-              title="Open Range-Safety Metrological Error Percentage & Accuracy Certification Audit (Alt+M)"
+              title="Open NABL-141 / JCGM 100 Metrological Uncertainty & Conformity Audit (Alt+M)"
             >
               <ShieldCheck className="w-3.5 h-3.5 text-[#2563EB]" />
               <span>Metrology Audit</span>

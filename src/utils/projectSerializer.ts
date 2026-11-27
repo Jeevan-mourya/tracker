@@ -1,4 +1,12 @@
 /**
+ * @module projectSerializer
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room TypeScript Implementation
+ * @standard RFC 8259 JSON; FIPS 180-4 Canonical State Serialization Readiness
+ * @req REQ-PRV-001
+ * @determinism 100% Deterministic (Cycle-Safe Recursive Sanitizer; TypedArray Normalization; Zero Math.random())
+ * @units SI Telemetry Units & Bytes
+ *
  * Schema v2 Bulletproof Project Serializer & Magic-Byte Multi-Format Deserializer
  *
  * Guarantees zero-failure `.TRK` and `.ZIP` persistence:
@@ -33,6 +41,14 @@ import {
   TriangulationConfig,
 } from '../types';
 import { buildCameraMetricFromLegacy } from './stereoTemporalFusion';
+import { resolveMetrologyStandardsProfile } from '../config/metrologyStandardsProfile';
+import {
+  sanitizeAmbientEnvironment,
+  sanitizeTraceabilityRecord,
+} from './metrologicalTraceability';
+import { sanitizeProvenanceHashes } from './provenanceHash';
+import { sanitizeAuditTrail } from './auditTrail';
+import { recordSwallowedException } from './diagnosticLog';
 
 export const PROJECT_FORMAT_ID = 'TRACKER_6DOF_PROJECT' as const;
 export const PROJECT_SCHEMA_VERSION = 2 as const;
@@ -81,25 +97,23 @@ export function deepSanitizeForJson<T = unknown>(
   value: T,
   seen: WeakSet<object> = new WeakSet<object>(),
   parentKey?: string
-): any {
+): unknown {
   if (value === null || value === undefined) return value;
 
-  const t = typeof value;
-  if (t === 'boolean') return value;
-  if (t === 'number') {
-    return Number.isFinite(value as number) ? value : null;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
   }
-  if (t === 'string') {
-    const str = value as unknown as string;
-    if (/^blob:/i.test(str.trim())) {
+  if (typeof value === 'string') {
+    if (/^blob:/i.test(value.trim())) {
       return undefined;
     }
-    return str;
+    return value;
   }
-  if (t === 'bigint') {
+  if (typeof value === 'bigint') {
     return Number(value);
   }
-  if (t === 'function' || t === 'symbol') {
+  if (typeof value === 'function' || typeof value === 'symbol') {
     return undefined;
   }
 
@@ -110,8 +124,25 @@ export function deepSanitizeForJson<T = unknown>(
   // Convert TypedArrays (Float64Array, Float32Array, Uint8Array, etc.) to plain number[]
   if (ArrayBuffer.isView(value)) {
     if (value instanceof DataView) return undefined;
-    const arr = Array.from(value as unknown as ArrayLike<number>);
-    return arr.map((v) => (typeof v === 'number' && Number.isFinite(v) ? v : null));
+    let numericValues: number[];
+    if (value instanceof BigInt64Array || value instanceof BigUint64Array) {
+      numericValues = Array.from(value, (v) => Number(v));
+    } else if (
+      value instanceof Int8Array ||
+      value instanceof Uint8Array ||
+      value instanceof Uint8ClampedArray ||
+      value instanceof Int16Array ||
+      value instanceof Uint16Array ||
+      value instanceof Int32Array ||
+      value instanceof Uint32Array ||
+      value instanceof Float32Array ||
+      value instanceof Float64Array
+    ) {
+      numericValues = Array.from(value);
+    } else {
+      return undefined;
+    }
+    return numericValues.map((v) => (Number.isFinite(v) ? v : null));
   }
   if (value instanceof ArrayBuffer) {
     return undefined;
@@ -121,7 +152,10 @@ export function deepSanitizeForJson<T = unknown>(
     return undefined;
   }
 
-  const obj = value as unknown as object;
+  if (typeof value !== 'object') {
+    return undefined;
+  }
+  const obj: object = value;
   if (seen.has(obj)) {
     return undefined; // Circular reference broken safely
   }
@@ -129,7 +163,7 @@ export function deepSanitizeForJson<T = unknown>(
 
   try {
     if (Array.isArray(value)) {
-      const out: any[] = [];
+      const out: unknown[] = [];
       for (let i = 0; i < value.length; i++) {
         const cleaned = deepSanitizeForJson(value[i], seen, String(i));
         // Inside arrays, preserve positional length by mapping undefined/non-finite to null
@@ -138,7 +172,7 @@ export function deepSanitizeForJson<T = unknown>(
       return out;
     }
 
-    const outObj: Record<string, any> = {};
+    const outObj: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (v === undefined) continue;
       // Drop any explicitly runtime-only keys (e.g. aviLoader, videoRef, bitmap)
@@ -283,7 +317,7 @@ export function sanitizeObservationSteps(raw: unknown): CameraObservationStep[] 
  * Sanitizes a `CameraMetricCalibration` object cleanly with finite fallbacks.
  */
 export function sanitizeCameraMetric(
-  raw: any,
+  raw: unknown,
   fallback?: CameraMetricCalibration
 ): CameraMetricCalibration {
   const base: CameraMetricCalibration = fallback || {
@@ -298,6 +332,9 @@ export function sanitizeCameraMetric(
     unit: 'm',
   };
   if (!raw || typeof raw !== 'object') return { ...base };
+  const rec = raw as Record<string, unknown>;
+  const asRec = (v: unknown): Record<string, unknown> | undefined =>
+    v && typeof v === 'object' ? (v as Record<string, unknown>) : undefined;
 
   const num = (v: unknown, fb: number): number => {
     if (v === null || v === undefined || v === '') return fb;
@@ -305,36 +342,40 @@ export function sanitizeCameraMetric(
     return Number.isFinite(n) ? n : fb;
   };
 
-  const stickLengthM = Math.max(1e-6, num(raw.stickLengthM, base.stickLengthM));
+  const stickP1Rec = asRec(rec.stickP1);
+  const stickP2Rec = asRec(rec.stickP2);
+  const originPxRec = asRec(rec.originPx);
+
+  const stickLengthM = Math.max(1e-6, num(rec.stickLengthM, base.stickLengthM));
   const stickP1 = {
-    x: num(raw.stickP1?.x, base.stickP1.x),
-    y: num(raw.stickP1?.y, base.stickP1.y),
+    x: num(stickP1Rec?.x, base.stickP1.x),
+    y: num(stickP1Rec?.y, base.stickP1.y),
   };
   const stickP2 = {
-    x: num(raw.stickP2?.x, base.stickP2.x),
-    y: num(raw.stickP2?.y, base.stickP2.y),
+    x: num(stickP2Rec?.x, base.stickP2.x),
+    y: num(stickP2Rec?.y, base.stickP2.y),
   };
   const distPx = Math.hypot(stickP2.x - stickP1.x, stickP2.y - stickP1.y);
   const pxPerMeter = Math.max(
     1e-3,
-    num(raw.pxPerMeter, distPx > 0 ? distPx / stickLengthM : base.pxPerMeter)
+    num(rec.pxPerMeter, distPx > 0 ? distPx / stickLengthM : base.pxPerMeter)
   );
 
   return {
     originPx: {
-      x: num(raw.originPx?.x, base.originPx.x),
-      y: num(raw.originPx?.y, base.originPx.y),
+      x: num(originPxRec?.x, base.originPx.x),
+      y: num(originPxRec?.y, base.originPx.y),
     },
-    axisAngleRad: num(raw.axisAngleRad, base.axisAngleRad),
+    axisAngleRad: num(rec.axisAngleRad, base.axisAngleRad),
     stickP1,
     stickP2,
     stickLengthM,
     pxPerMeter,
-    visible: raw.visible !== undefined ? Boolean(raw.visible) : base.visible,
-    locked: raw.locked !== undefined ? Boolean(raw.locked) : base.locked,
+    visible: rec.visible !== undefined ? Boolean(rec.visible) : base.visible,
+    locked: rec.locked !== undefined ? Boolean(rec.locked) : base.locked,
     unit:
-      raw.unit === 'm' || raw.unit === 'cm' || raw.unit === 'mm' || raw.unit === 'ft'
-        ? raw.unit
+      rec.unit === 'm' || rec.unit === 'cm' || rec.unit === 'mm' || rec.unit === 'ft'
+        ? rec.unit
         : base.unit,
   };
 }
@@ -437,6 +478,13 @@ export function upgradeProjectDataToSchemaV2(data: SavedProjectData): SavedProje
     sixDofState: mergedSixDof,
     monocular6DoFConfig: mergedSixDof,
     virtualPoints,
+    metrologyProfile: data.metrologyProfile
+      ? resolveMetrologyStandardsProfile(data.metrologyProfile)
+      : undefined,
+    traceability: sanitizeTraceabilityRecord(data.traceability),
+    ambientEnvironment: sanitizeAmbientEnvironment(data.ambientEnvironment),
+    provenanceHashes: sanitizeProvenanceHashes(data.provenanceHashes),
+    auditTrail: sanitizeAuditTrail(data.auditTrail),
     layoutSplitRatios: data.layoutSplitRatios ? { ...data.layoutSplitRatios } : undefined,
     camera1: {
       ...data.camera1,
@@ -528,8 +576,8 @@ export async function findBestProjectEntryInZip(
       ) {
         return { path: candidate.path, entry: candidate.entry };
       }
-    } catch {
-      // ignore non-project JSON files
+    } catch (err: unknown) {
+      recordSwallowedException('projectSerializer.findProjectJsonEntryInZip', err, candidate.path);
     }
   }
 

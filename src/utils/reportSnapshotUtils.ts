@@ -12,6 +12,8 @@
  *   are never disturbed.
  */
 
+import { recordSwallowedException } from './diagnosticLog';
+
 export const REPORT_DEFAULTS_STORAGE_KEY = 'tracker_defense_report_defaults_v1';
 
 export interface PersistedReportTextDefaults {
@@ -65,8 +67,8 @@ export function saveReportConfigDefaults(defaults: PersistedReportTextDefaults):
       footerLabel: defaults.footerLabel?.slice(0, 160),
     };
     localStorage.setItem(REPORT_DEFAULTS_STORAGE_KEY, JSON.stringify(payload));
-  } catch {
-    // Ignore quota / privacy mode errors
+  } catch (err: unknown) {
+    recordSwallowedException('reportSnapshotUtils.saveReportConfigDefaults', err);
   }
 }
 
@@ -159,13 +161,13 @@ export async function normalizeExternalImageFile(
         : canvas.toDataURL('image/jpeg', quality);
       if (!dataUrl.startsWith('data:image/')) return null;
       return { dataUrl, mimeType, width: outW, height: outH };
-    } catch {
-      // Fall through to HTMLImageElement fallback
+    } catch (err: unknown) {
+      recordSwallowedException('reportSnapshotUtils.normalizeExternalImageFile.bitmap', err, file.name);
     } finally {
       try {
         bitmap?.close();
-      } catch {
-        // ignore
+      } catch (closeErr: unknown) {
+        recordSwallowedException('reportSnapshotUtils.normalizeExternalImageFile.bitmapClose', closeErr);
       }
     }
   }
@@ -289,8 +291,8 @@ export async function drawDetachedVideoFrameToContext(params: {
       tempVideo.onerror = null;
       tempVideo.removeAttribute('src');
       tempVideo.load();
-    } catch {
-      // ignore cleanup errors
+    } catch (err: unknown) {
+      recordSwallowedException('reportSnapshotUtils.drawDetachedVideoFrameToContext.cleanup', err);
     }
   }
 }

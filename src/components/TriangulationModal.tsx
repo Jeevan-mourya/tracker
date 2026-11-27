@@ -301,6 +301,13 @@ export const TriangulationModal: React.FC<TriangulationModalProps> = ({
       fpsCam1,
       fpsCam2,
       timeOffsetCam2Sec: timeOffsetMs / 1000,
+      syncConfig: triangulation.syncConfig
+        ? {
+            ...triangulation.syncConfig,
+            fpsCam1,
+            fpsCam2,
+          }
+        : undefined,
       temporalInterpolation: temporalInterp,
       allowAsymmetricFrameRates: true,
       empiricalCam1: requiresEmpiricalDLT ? empiricalCam1Result || triangulation.empiricalCam1 : undefined,

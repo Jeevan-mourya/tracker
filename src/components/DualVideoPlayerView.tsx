@@ -56,6 +56,7 @@ import {
   cameraFrameToEventTime,
   DualFrameDecodeBarrier,
   SeekController,
+  type EventTimeAnchorPair,
 } from '../utils/stereoSync';
 import { ACCEPTED_VIDEO_ACCEPT_STRING, normalizeVideoUrl } from '../utils/videoFormats';
 import { formatHighSpeedTime } from '../utils/highSpeedCameras';
@@ -325,6 +326,11 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   const [cam1Error, setCam1Error] = useState<string | null>(null);
   const [cam2Error, setCam2Error] = useState<string | null>(null);
   const [showSyncPopover, setShowSyncPopover] = useState<boolean>(false);
+  const [anchorLockNotice, setAnchorLockNotice] = useState<{
+    anchorCam1: number;
+    anchorCam2: number;
+    fusedCount: number;
+  } | null>(null);
 
   // Memoize Cam 2 clip strictly on primitive fields so unrelated renders never invalidate effects (Fix C1)
   const rawCam2 = triangulation.clipCam2;
@@ -380,26 +386,28 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   const endFrameCam2 = clipCam2.endFrame;
   const totalFramesCam2 = clipCam2.totalFrames;
 
-  // Unify explicit user anchor pairs with default start-frame anchoring on the single canonical tau clock
-  const hasExplicitAnchor = anchorCam1 > 0 || anchorCam2 > 0;
-  const anchorOffsetSec =
-    syncMode === 'exact-fps' && hasExplicitAnchor
-      ? (anchorCam2 - startFrameCam2) / Math.max(0.001, fpsCam2) -
-        (anchorCam1 - clip.startFrame) / Math.max(0.001, fpsCam1)
-      : 0;
+  // Unify explicit user anchor pairs with default start-frame anchoring on the single canonical signed tau clock
+  const syncAnchors: EventTimeAnchorPair = useMemo(
+    () => ({
+      anchorFrameCam1: anchorCam1,
+      anchorFrameCam2: anchorCam2,
+      irigSyncActive: canonicalSync.irigSyncActive,
+    }),
+    [anchorCam1, anchorCam2, canonicalSync.irigSyncActive]
+  );
   const effectiveSubFrameResidualSec =
-    syncMode === 'span-lock' ? 0 : (canonicalSync.subFrameResidualSec || 0) + anchorOffsetSec;
+    syncMode === 'span-lock' ? 0 : canonicalSync.subFrameResidualSec || 0;
 
   const stereoWindow = computeStereoTimeWindow(clip, clipCam2, canonicalSync);
-  const eventSpanInfo = computeEventTimeSpanInfo(clip, clipCam2, syncMode);
-  const spanMismatchInfo = detectStereoSpanMismatch(clip, clipCam2, syncMode);
+  const eventSpanInfo = computeEventTimeSpanInfo(clip, clipCam2, syncMode, syncAnchors);
+  const spanMismatchInfo = detectStereoSpanMismatch(clip, clipCam2, syncMode, syncAnchors);
   const isSingleFrameMaster = eventSpanInfo.masterDurationSec <= 1e-9;
 
   const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isMultiRate = Math.abs(fpsCam1 - fpsCam2) > 0.01;
   const ratioInfo = calculateMultiRateFrameRatio(fpsCam1, fpsCam2);
 
-  // Authoritative Master Event-Time Clock (tau in [0, eventSpanInfo.masterDurationSec])
+  // Authoritative Master Event-Time Clock (signed tau in [eventSpanInfo.minTauSec, eventSpanInfo.maxTauSec])
   const [masterTestTimeSec, setMasterTestTimeSec] = useState<number>(() =>
     cameraFrameToEventTime(
       'cam1',
@@ -407,7 +415,8 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
       clip,
       clipCam2,
       syncMode,
-      effectiveSubFrameResidualSec
+      effectiveSubFrameResidualSec,
+      syncAnchors
     )
   );
   const masterTestTimeRef = useRef<number>(masterTestTimeSec);
@@ -421,12 +430,14 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
       clip,
       clipCam2,
       syncMode,
-      effectiveSubFrameResidualSec
+      effectiveSubFrameResidualSec,
+      syncAnchors
     ),
     clip,
     clipCam2,
     syncMode,
-    effectiveSubFrameResidualSec
+    effectiveSubFrameResidualSec,
+    syncAnchors
   );
   const [currentFrameCam2, setCurrentFrameCam2] = useState<number>(
     restoredFrameCam2?.frame ?? initialClockMap.frameCam2
@@ -462,7 +473,8 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
         clip,
         clipCam2,
         syncMode,
-        effectiveSubFrameResidualSec
+        effectiveSubFrameResidualSec,
+        syncAnchors
       );
       masterTestTimeRef.current = tauFromCam1;
       setMasterTestTimeSec(tauFromCam1);
@@ -472,7 +484,8 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           clip,
           clipCam2,
           syncMode,
-          effectiveSubFrameResidualSec
+          effectiveSubFrameResidualSec,
+          syncAnchors
         );
         currentFrameCam2Ref.current = mapped.frameCam2;
         setCurrentFrameCam2(mapped.frameCam2);
@@ -485,6 +498,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     clipCam2,
     syncMode,
     effectiveSubFrameResidualSec,
+    syncAnchors,
     isPlayingCam2,
   ]);
 
@@ -493,8 +507,8 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     if (isPlayingBoth) return;
     if (!isPlayingCam2) {
       const clampedTau = Math.max(
-        0,
-        Math.min(eventSpanInfo.masterDurationSec, masterTestTimeRef.current)
+        eventSpanInfo.minTauSec,
+        Math.min(eventSpanInfo.maxTauSec, masterTestTimeRef.current)
       );
       if (Math.abs(clampedTau - masterTestTimeRef.current) > 1e-9) {
         masterTestTimeRef.current = clampedTau;
@@ -505,7 +519,8 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
         clip,
         clipCam2,
         syncMode,
-        effectiveSubFrameResidualSec
+        effectiveSubFrameResidualSec,
+        syncAnchors
       );
       if (mapped.frameCam2 !== currentFrameCam2Ref.current) {
         currentFrameCam2Ref.current = mapped.frameCam2;
@@ -518,7 +533,9 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     clipCam2,
     syncMode,
     effectiveSubFrameResidualSec,
-    eventSpanInfo.masterDurationSec,
+    syncAnchors,
+    eventSpanInfo.minTauSec,
+    eventSpanInfo.maxTauSec,
     isPlayingCam2,
   ]);
 
@@ -528,7 +545,8 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     clip,
     clipCam2,
     syncMode,
-    effectiveSubFrameResidualSec
+    effectiveSubFrameResidualSec,
+    syncAnchors
   );
   const cam1InWindow = isPlayingCam1 ? true : currentClockMapping.inClipWindowCam1;
   const cam2InWindow = isPlayingCam2 ? true : currentClockMapping.inClipWindowCam2;
@@ -541,7 +559,8 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
         clip,
         clipCam2,
         syncMode,
-        effectiveSubFrameResidualSec
+        effectiveSubFrameResidualSec,
+        syncAnchors
       );
       masterTestTimeRef.current = mapped.tauSec;
       setMasterTestTimeSec(mapped.tauSec);
@@ -555,7 +574,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
         setCurrentFrameCam2(mapped.frameCam2);
       }
     },
-    [clip, clipCam2, syncMode, effectiveSubFrameResidualSec, onFrameChange]
+    [clip, clipCam2, syncMode, effectiveSubFrameResidualSec, syncAnchors, onFrameChange]
   );
 
   // Register Revision #4 playback abort callback with App.tsx so Project Open cleanly aborts any active decode barrier
@@ -592,7 +611,8 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
       clip,
       clipCam2,
       syncMode,
-      effectiveSubFrameResidualSec
+      effectiveSubFrameResidualSec,
+      syncAnchors
     );
     const targetF1 =
       stereoSeekRequest.cam1Frame !== undefined
@@ -620,6 +640,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     clipCam2,
     syncMode,
     effectiveSubFrameResidualSec,
+    syncAnchors,
     startFrameCam2,
     endFrameCam2,
     onFrameChange,
@@ -829,6 +850,41 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   const steps = activeTrack.steps || [];
   const currentStep = steps.find((s) => s.frame === currentFrame);
 
+  // Keep inline anchor confirmation badge synced with post-refusion point count immediately after commit
+  useEffect(() => {
+    setAnchorLockNotice((prev) => {
+      if (!prev) return prev;
+      if (prev.anchorCam1 === anchorCam1 && prev.anchorCam2 === anchorCam2) {
+        if (prev.fusedCount === steps.length) return prev;
+        return { ...prev, fusedCount: steps.length };
+      }
+      return prev;
+    });
+  }, [anchorCam1, anchorCam2, steps.length]);
+
+  // Inline DLT Rejection Summary for active track steps (Workstream 1B diagnostic strip)
+  const dltRejectionSummary = useMemo(() => {
+    const counts: Record<string, number> = {};
+    let total = 0;
+    let firstReason: string | null = null;
+    for (const s of steps) {
+      if (s.rejected) {
+        total++;
+        const code = s.rejectionCode || 'DLT_REJECTED';
+        counts[code] = (counts[code] || 0) + 1;
+        if (!firstReason && s.rejectionReason) {
+          firstReason = s.rejectionReason;
+        }
+      }
+    }
+    if (total === 0) return null;
+    const breakdown = Object.entries(counts)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([code, n]) => `${n} ${code}`)
+      .join(', ');
+    return { total, breakdown, firstReason };
+  }, [steps]);
+
   // Sync calibration sticks with independent camera calibration state without cross-over
   useEffect(() => {
     if (triangulation.calibrationCam1) {
@@ -962,28 +1018,28 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
 
       const syncCfg = normalizeStereoSyncConfig(triangulation.syncConfig, clip.fps, clipCam2.fps);
       const snapSyncMode: StereoSyncMode = syncCfg.syncMode || 'exact-fps';
-      const snapHasAnchor = syncCfg.anchorFrameCam1 > 0 || syncCfg.anchorFrameCam2 > 0;
-      const snapAnchorOffset =
-        snapSyncMode === 'exact-fps' && snapHasAnchor
-          ? (syncCfg.anchorFrameCam2 - clipCam2.startFrame) / Math.max(0.001, syncCfg.fpsCam2) -
-            (syncCfg.anchorFrameCam1 - clip.startFrame) / Math.max(0.001, syncCfg.fpsCam1)
-          : 0;
-      const snapResidual =
-        snapSyncMode === 'span-lock' ? 0 : (syncCfg.subFrameResidualSec || 0) + snapAnchorOffset;
+      const snapAnchors: EventTimeAnchorPair = {
+        anchorFrameCam1: syncCfg.anchorFrameCam1,
+        anchorFrameCam2: syncCfg.anchorFrameCam2,
+        irigSyncActive: syncCfg.irigSyncActive,
+      };
+      const snapResidual = snapSyncMode === 'span-lock' ? 0 : syncCfg.subFrameResidualSec || 0;
       const snapTau = cameraFrameToEventTime(
         'cam1',
         currentFrame,
         clip,
         clipCam2,
         snapSyncMode,
-        snapResidual
+        snapResidual,
+        snapAnchors
       );
       const mappedF2 = mapEventTimeToCameraFrames(
         snapTau,
         clip,
         clipCam2,
         snapSyncMode,
-        snapResidual
+        snapResidual,
+        snapAnchors
       ).frameCam2;
       const lbl2 = `CAM 2 | F#${mappedF2}`;
       ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
@@ -1008,21 +1064,20 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
       }
       const syncCfg = normalizeStereoSyncConfig(triangulation.syncConfig, clip.fps, clipCam2.fps);
       const batchSyncMode: StereoSyncMode = syncCfg.syncMode || 'exact-fps';
-      const batchHasAnchor = syncCfg.anchorFrameCam1 > 0 || syncCfg.anchorFrameCam2 > 0;
-      const batchAnchorOffset =
-        batchSyncMode === 'exact-fps' && batchHasAnchor
-          ? (syncCfg.anchorFrameCam2 - clipCam2.startFrame) / Math.max(0.001, syncCfg.fpsCam2) -
-            (syncCfg.anchorFrameCam1 - clip.startFrame) / Math.max(0.001, syncCfg.fpsCam1)
-          : 0;
-      const batchResidual =
-        batchSyncMode === 'span-lock' ? 0 : (syncCfg.subFrameResidualSec || 0) + batchAnchorOffset;
+      const batchAnchors: EventTimeAnchorPair = {
+        anchorFrameCam1: syncCfg.anchorFrameCam1,
+        anchorFrameCam2: syncCfg.anchorFrameCam2,
+        irigSyncActive: syncCfg.irigSyncActive,
+      };
+      const batchResidual = batchSyncMode === 'span-lock' ? 0 : syncCfg.subFrameResidualSec || 0;
       const targetTau = cameraFrameToEventTime(
         'cam1',
         targetFrameCam1,
         clip,
         clipCam2,
         batchSyncMode,
-        batchResidual
+        batchResidual,
+        batchAnchors
       );
       const targetFrameCam2 = Math.max(
         0,
@@ -1031,7 +1086,8 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           clip,
           clipCam2,
           batchSyncMode,
-          batchResidual
+          batchResidual,
+          batchAnchors
         ).frameCam2
       );
 
@@ -1331,13 +1387,14 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
       onFrameChange(clip.startFrame);
       currentFrameCam2Ref.current = startFrameCam2;
       setCurrentFrameCam2(startFrameCam2);
-      masterTestTimeRef.current = 0;
-      setMasterTestTimeSec(0);
+      masterTestTimeRef.current = eventSpanInfo.minTauSec;
+      setMasterTestTimeSec(eventSpanInfo.minTauSec);
     }
     setIsPlayingBoth(true);
   }, [
     isPlayingBoth,
     eventSpanInfo.masterDurationSec,
+    eventSpanInfo.minTauSec,
     clip.startFrame,
     clip.endFrame,
     startFrameCam2,
@@ -1397,6 +1454,9 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     fpsCam2,
     syncMode,
     effectiveSubFrameResidualSec,
+    syncAnchors,
+    minTauSec: eventSpanInfo.minTauSec,
+    maxTauSec: eventSpanInfo.maxTauSec,
     masterDurationSec: eventSpanInfo.masterDurationSec,
     playbackSpeed,
     isLooping,
@@ -1411,6 +1471,9 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     fpsCam2,
     syncMode,
     effectiveSubFrameResidualSec,
+    syncAnchors,
+    minTauSec: eventSpanInfo.minTauSec,
+    maxTauSec: eventSpanInfo.maxTauSec,
     masterDurationSec: eventSpanInfo.masterDurationSec,
     playbackSpeed,
     isLooping,
@@ -1433,22 +1496,23 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     }
 
     const startCfg = playbackConfigRef.current;
-    // Initialize tauSec ONLY on the false -> true playback start edge
+    // Initialize tauSec ONLY on the false -> true playback start edge (preserving negative pre-trigger tau < 0)
     if (!wasPlayingBothRef.current) {
       wasPlayingBothRef.current = true;
       let initialTau = masterTestTimeRef.current;
-      if (!Number.isFinite(initialTau) || initialTau < 0) {
+      if (!Number.isFinite(initialTau) || initialTau < startCfg.minTauSec - 1e-6) {
         initialTau = cameraFrameToEventTime(
           'cam1',
           currentFrameRef.current,
           startCfg.clip,
           startCfg.clipCam2,
           startCfg.syncMode,
-          startCfg.effectiveSubFrameResidualSec
+          startCfg.effectiveSubFrameResidualSec,
+          startCfg.syncAnchors
         );
       }
-      if (initialTau >= startCfg.masterDurationSec - 1e-6) {
-        initialTau = 0;
+      if (initialTau >= startCfg.maxTauSec - 1e-6) {
+        initialTau = startCfg.minTauSec;
       }
       activePlaybackTauRef.current = initialTau;
     }
@@ -1545,7 +1609,8 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           cfg.clip,
           cfg.clipCam2,
           cfg.syncMode,
-          cfg.effectiveSubFrameResidualSec
+          cfg.effectiveSubFrameResidualSec,
+          cfg.syncAnchors
         );
 
         const barrierRes = await barrier.acquireAndDecode(
@@ -1590,11 +1655,11 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
         );
         tauSec += stepSec;
 
-        if (tauSec > latestCfg.masterDurationSec + 1e-6) {
+        if (tauSec > latestCfg.maxTauSec + 1e-6) {
           if (latestCfg.isLooping) {
-            tauSec = 0;
+            tauSec = latestCfg.minTauSec;
           } else {
-            activePlaybackTauRef.current = latestCfg.masterDurationSec;
+            activePlaybackTauRef.current = latestCfg.maxTauSec;
             setIsPlayingBoth(false);
             break;
           }
@@ -1750,6 +1815,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
         v1.removeEventListener('loadeddata', handleReady);
       };
     }
+    return undefined;
   }, [videoUrlCam1]);
 
   // Safe video reload ONLY when videoUrlCam2 changes (fixes Audit 2 Cam 2 freeze bug)
@@ -1784,6 +1850,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
         v2.removeEventListener('loadeddata', handleReady);
       };
     }
+    return undefined;
   }, [videoUrlCam2]);
 
   // Cleanup on unmount
@@ -2956,6 +3023,22 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
             </div>
           )}
 
+          {/* Inline DLT Triangulation Rejection Diagnostic Strip */}
+          {dltRejectionSummary && (
+            <div
+              className="flex items-center gap-1 bg-red-50 border border-red-300 rounded-[3px] px-1.5 py-0.5 text-[9.5px] font-mono text-red-800 font-semibold"
+              title={
+                dltRejectionSummary.firstReason
+                  ? `DLT Rejection Gate: ${dltRejectionSummary.firstReason}`
+                  : `DLT Rejection Gate: ${dltRejectionSummary.total} frame(s) rejected (${dltRejectionSummary.breakdown})`
+              }
+            >
+              <span>
+                DLT Gate: {dltRejectionSummary.total} rejected ({dltRejectionSummary.breakdown})
+              </span>
+            </div>
+          )}
+
           {/* Cadence Diagnostic Badge (4+1 irregular cadence detection + optional local step-ratio recovery toggle) */}
           {(triangulation.cadenceCam1?.irregularCadenceDetected ||
             triangulation.cadenceCam2?.irregularCadenceDetected) && (
@@ -4013,6 +4096,13 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
                       toleranceSec: syncToleranceSec,
                     },
                   });
+                  masterTestTimeRef.current = 0;
+                  setMasterTestTimeSec(0);
+                  setAnchorLockNotice({
+                    anchorCam1: n,
+                    anchorCam2,
+                    fusedCount: steps.length,
+                  });
                 }}
                 className="w-12 px-1 py-0.5 bg-white border border-[#CBD5E1] rounded-[2px] text-center font-bold"
                 title="Camera 1 anchor frame n"
@@ -4034,12 +4124,19 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
                       toleranceSec: syncToleranceSec,
                     },
                   });
+                  masterTestTimeRef.current = 0;
+                  setMasterTestTimeSec(0);
+                  setAnchorLockNotice({
+                    anchorCam1,
+                    anchorCam2: m,
+                    fusedCount: steps.length,
+                  });
                 }}
                 className="w-12 px-1 py-0.5 bg-white border border-[#CBD5E1] rounded-[2px] text-center font-bold"
                 title="Camera 2 anchor frame m"
               />
               <span className="text-[#64748B] ml-1">
-                (&Delta;t = {syncStatus.deltaTimeSyncMs.toFixed(2)} ms)
+                (&tau;=0: F#{eventSpanInfo.anchorFrameCam1}&harr;F#{eventSpanInfo.anchorFrameCam2} | [{eventSpanInfo.minTauSec.toFixed(3)}s..{eventSpanInfo.maxTauSec.toFixed(3)}s] | &Delta;t = {syncStatus.deltaTimeSyncMs.toFixed(2)} ms)
               </span>
             </div>
 
@@ -4057,14 +4154,41 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
                     toleranceSec: syncToleranceSec,
                   },
                 });
+                // Immediately snap Master Event-Time Clock to tau = 0 at the newly anchored frame pair
+                masterTestTimeRef.current = 0;
+                setMasterTestTimeSec(0);
                 setIrigSyncNotice(null);
+                setAnchorLockNotice({
+                  anchorCam1: currentFrame,
+                  anchorCam2: currentFrameCam2,
+                  fusedCount: steps.length,
+                });
               }}
               className="px-2 py-1 bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[3px] text-[10px] font-semibold transition-colors cursor-pointer"
-              title="Lock current Cam 1 and Cam 2 frames as synchronized anchor pair"
+              title="Lock current Cam 1 and Cam 2 frames as synchronized tau = 0 anchor pair and immediately re-fuse 3D tracks"
             >
               Set Anchor to Current ({currentFrame} &harr; {currentFrameCam2})
             </button>
           </div>
+
+          {anchorLockNotice && (
+            <div
+              id="stereo-anchor-lock-status-popover"
+              className="flex items-center justify-between gap-2 bg-emerald-50 border border-emerald-400 rounded-[2px] px-2 py-1 font-mono text-[10px] text-emerald-900 font-semibold tabular-nums"
+            >
+              <span>
+                Anchor locked: F#{anchorLockNotice.anchorCam1} &harr; F#{anchorLockNotice.anchorCam2} (&tau; = 0.000 s) &middot; Re-fused {anchorLockNotice.fusedCount} pts
+              </span>
+              <button
+                type="button"
+                onClick={() => setAnchorLockNotice(null)}
+                className="text-emerald-700 hover:text-emerald-950 font-bold cursor-pointer px-1"
+                title="Dismiss anchor confirmation"
+              >
+                &times;
+              </button>
+            </div>
+          )}
 
           {/* Phase 4: 1-Click IRIG-B Automatic 3D Stereo Sync Row */}
           <div className="bg-[#181B20] border border-[#334155] rounded-[2px] p-2 text-[#E2E8F0] space-y-1.5">
@@ -4115,7 +4239,14 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
                       irigSyncActive: true,
                     },
                   });
+                  masterTestTimeRef.current = 0;
+                  setMasterTestTimeSec(0);
                   onFrameChange(res.anchorFrameCam1);
+                  setAnchorLockNotice({
+                    anchorCam1: res.anchorFrameCam1,
+                    anchorCam2: res.anchorFrameCam2,
+                    fusedCount: steps.length,
+                  });
                   setIrigSyncNotice({
                     kind: 'ok',
                     text: `Synced F#${res.anchorFrameCam1} <-> F#${res.anchorFrameCam2} | t=0: ${res.irigOriginIso} | dt=${(res.residualSec * 1000).toFixed(4)} ms`,
@@ -4259,12 +4390,12 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           <input
             id="dual-master-scrubber"
             type="range"
-            min={0}
-            max={isSingleFrameMaster ? 1 : eventSpanInfo.masterDurationSec}
+            min={isSingleFrameMaster ? 0 : eventSpanInfo.minTauSec}
+            max={isSingleFrameMaster ? 1 : eventSpanInfo.maxTauSec}
             step={Math.max(1e-5, 1 / Math.max(fpsCam1, fpsCam2))}
             value={Math.min(
-              isSingleFrameMaster ? 0 : eventSpanInfo.masterDurationSec,
-              Math.max(0, masterTestTimeSec)
+              isSingleFrameMaster ? 0 : eventSpanInfo.maxTauSec,
+              Math.max(isSingleFrameMaster ? 0 : eventSpanInfo.minTauSec, masterTestTimeSec)
             )}
             disabled={isSingleFrameMaster}
             onChange={(e) => {
@@ -4274,7 +4405,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
               }
             }}
             className="flex-1 h-1.5 bg-[#CBD5E1] rounded-[2px] appearance-none cursor-pointer disabled:opacity-45 disabled:cursor-default"
-            title={`Master Event-Time Clock Scrubber (0.0000s to ${eventSpanInfo.masterDurationSec.toFixed(4)}s)`}
+            title={`Master Event-Time Clock Scrubber (${eventSpanInfo.minTauSec.toFixed(4)}s to ${eventSpanInfo.maxTauSec.toFixed(4)}s; τ=0 at F#${eventSpanInfo.anchorFrameCam1} ↔ F#${eventSpanInfo.anchorFrameCam2})`}
           />
 
           <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px] tabular-nums">
@@ -4286,8 +4417,11 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
               Cam 2: Fr {currentFrameCam2} / {fpsCam2} fps
               {!cam2InWindow && <span className="text-[#D97706] ml-1">[OUT]</span>}
             </span>
-            <span className="bg-[#181B20] text-[#E2E8F0] px-1.5 py-0.5 rounded-[2px] border border-[#334155] font-bold">
-              Master t = {masterTestTimeSec.toFixed(4)} s
+            <span
+              className="bg-[#181B20] text-[#E2E8F0] px-1.5 py-0.5 rounded-[2px] border border-[#334155] font-bold"
+              title={`Active τ=0 Anchor: Cam 1 F#${eventSpanInfo.anchorFrameCam1} ↔ Cam 2 F#${eventSpanInfo.anchorFrameCam2} | Signed Span [${eventSpanInfo.minTauSec.toFixed(3)}s .. ${eventSpanInfo.maxTauSec.toFixed(3)}s]`}
+            >
+              Master &tau; = {masterTestTimeSec.toFixed(4)} s
             </span>
             {!stereoWindow.hasOverlap && (
               <span
@@ -4305,7 +4439,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => setMasterClockToTime(0)}
+              onClick={() => setMasterClockToTime(eventSpanInfo.minTauSec)}
               className="p-1 rounded-[3px] bg-white hover:bg-[#E2E8F0] border border-[#CBD5E1] text-[#1E293B] cursor-pointer"
               title="Jump to Start of Event Window"
             >
@@ -4348,7 +4482,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
 
             <button
               type="button"
-              onClick={() => setMasterClockToTime(eventSpanInfo.masterDurationSec)}
+              onClick={() => setMasterClockToTime(eventSpanInfo.maxTauSec)}
               className="p-1 rounded-[3px] bg-white hover:bg-[#E2E8F0] border border-[#CBD5E1] text-[#1E293B] cursor-pointer"
               title="Jump to End of Event Window"
             >
@@ -4369,7 +4503,16 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
             </button>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 min-w-0">
+            {anchorLockNotice && (
+              <span
+                id="stereo-anchor-lock-status-bar"
+                className="hidden md:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[2px] bg-emerald-50 border border-emerald-400 text-emerald-900 font-mono text-[10px] font-semibold tabular-nums truncate max-w-[340px]"
+                title={`Anchor locked: F#${anchorLockNotice.anchorCam1} ↔ F#${anchorLockNotice.anchorCam2} (τ = 0.000 s) · Re-fused ${anchorLockNotice.fusedCount} pts`}
+              >
+                Anchor locked: F#{anchorLockNotice.anchorCam1}&harr;F#{anchorLockNotice.anchorCam2} (&tau; = 0.000 s) &middot; Re-fused {anchorLockNotice.fusedCount} pts
+              </span>
+            )}
             {/* Sync / Offset Config Popover Button */}
             <button
               id="btn-stereo-sync-popover"

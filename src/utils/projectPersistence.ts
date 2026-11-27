@@ -1,4 +1,12 @@
 /**
+ * @module projectPersistence
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room TypeScript Implementation
+ * @standard ProjectSchemaV2 Persistence; FIPS 180-4 Provenance & Audit Chain Round-Trip
+ * @req REQ-PRV-002
+ * @determinism 100% Deterministic (Typed Sanitization; Zero Explicit any; Structured Diagnostic Logging)
+ * @units Bytes | Frame Index | SI Telemetry Units Preserved Losslessly
+ *
  * Tracker / Open Source Physics – Project Serialization, Multi-Format .TRK/.ZIP/.TRZ Parser,
  * Universal Magic-Byte Router & Bulletproof Session Persistence Engine
  *
@@ -42,6 +50,42 @@ import {
   sanitizeObservationSteps,
   upgradeProjectDataToSchemaV2,
 } from './projectSerializer';
+import { recordSwallowedException } from './diagnosticLog';
+
+interface FileSystemWritableLike {
+  write: (data: string | Blob | File) => Promise<void>;
+  close: () => Promise<void>;
+  getWriter?: () => WritableStreamDefaultWriter<Uint8Array>;
+}
+
+interface FileSystemFileHandleLike {
+  createWritable: () => Promise<FileSystemWritableLike>;
+}
+
+interface FileSystemDirectoryHandleLike {
+  name?: string;
+  getFileHandle: (name: string, opts?: { create?: boolean }) => Promise<FileSystemFileHandleLike>;
+}
+
+declare global {
+  interface Window {
+    showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandleLike>;
+  }
+}
+
+function getUnknownErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === 'string' && err.trim()) return err;
+  return fallback;
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function asNonEmptyString(val: unknown): string | undefined {
+  return typeof val === 'string' && val.length > 0 ? val : undefined;
+}
 
 export const CURRENT_PROJECT_VERSION = '2.2.0';
 export const AUTOSAVE_STORAGE_KEY_V2 = 'tracker_autosave_session_v2';
@@ -201,6 +245,11 @@ export interface SerializeProjectOptions {
   sixDofState?: SavedProjectData['sixDofState'];
   monocular6DoFConfig?: SavedProjectData['sixDofState'];
   virtualPoints?: SavedProjectData['virtualPoints'];
+  metrologyProfile?: SavedProjectData['metrologyProfile'];
+  traceability?: SavedProjectData['traceability'];
+  ambientEnvironment?: SavedProjectData['ambientEnvironment'];
+  provenanceHashes?: SavedProjectData['provenanceHashes'];
+  auditTrail?: SavedProjectData['auditTrail'];
   layoutSplitRatios?: SavedProjectData['layoutSplitRatios'];
   cam1Metric?: SavedProjectData['cam1Metric'];
   cam2Metric?: SavedProjectData['cam2Metric'];
@@ -305,7 +354,7 @@ const OPTIONAL_NUMERIC_STEP_KEYS: Array<keyof PointStep> = [
  * without auto-activating or auto-overwriting `scale` before the user finalizes calibration.
  */
 function normalizeCalibrationForPersistence(
-  rawCal: any,
+  rawCal: unknown,
   fallback?: Calibration
 ): Calibration {
   const base: Calibration = fallback || {
@@ -319,7 +368,7 @@ function normalizeCalibrationForPersistence(
     scale: 240,
   };
 
-  if (!rawCal || typeof rawCal !== 'object') {
+  if (!isPlainRecord(rawCal)) {
     return {
       ...base,
       x1: base.pointA.x,
@@ -339,10 +388,15 @@ function normalizeCalibrationForPersistence(
     return undefined;
   };
 
-  const x1 = pickNum(rawCal.pointA?.x, rawCal.p1?.x, rawCal.x1, base.pointA.x) ?? 100;
-  const y1 = pickNum(rawCal.pointA?.y, rawCal.p1?.y, rawCal.y1, base.pointA.y) ?? 100;
-  const x2 = pickNum(rawCal.pointB?.x, rawCal.p2?.x, rawCal.x2, base.pointB.x) ?? 340;
-  const y2 = pickNum(rawCal.pointB?.y, rawCal.p2?.y, rawCal.y2, base.pointB.y) ?? 100;
+  const pointA = isPlainRecord(rawCal.pointA) ? rawCal.pointA : undefined;
+  const pointB = isPlainRecord(rawCal.pointB) ? rawCal.pointB : undefined;
+  const p1 = isPlainRecord(rawCal.p1) ? rawCal.p1 : undefined;
+  const p2 = isPlainRecord(rawCal.p2) ? rawCal.p2 : undefined;
+
+  const x1 = pickNum(pointA?.x, p1?.x, rawCal.x1, base.pointA.x) ?? 100;
+  const y1 = pickNum(pointA?.y, p1?.y, rawCal.y1, base.pointA.y) ?? 100;
+  const x2 = pickNum(pointB?.x, p2?.x, rawCal.x2, base.pointB.x) ?? 340;
+  const y2 = pickNum(pointB?.y, p2?.y, rawCal.y2, base.pointB.y) ?? 100;
   const realLength =
     pickNum(rawCal.realLength, rawCal.worldLength, rawCal.length, base.realLength) ?? 1.0;
 
@@ -362,7 +416,7 @@ function normalizeCalibrationForPersistence(
       : base.unit;
 
   return {
-    ...rawCal,
+    ...(rawCal as Partial<Calibration>),
     active,
     visible: rawCal.visible !== undefined ? Boolean(rawCal.visible) : base.visible,
     locked: rawCal.locked !== undefined ? Boolean(rawCal.locked) : base.locked,
@@ -390,13 +444,13 @@ function normalizeCalibrationForPersistence(
  *   so no downstream component ever crashes calling `.toFixed()` on `null`.
  */
 export function sanitizePointStep(
-  rawStep: any,
+  rawStep: unknown,
   fallbackDt = 1 / 30,
   startFrame = 0,
   axes?: CoordinateAxes,
   calibration?: Calibration
 ): PointStep {
-  if (!rawStep || typeof rawStep !== 'object') {
+  if (!isPlainRecord(rawStep)) {
     return {
       frame: 0,
       time: 0,
@@ -407,7 +461,7 @@ export function sanitizePointStep(
     };
   }
 
-  const clone: Record<string, any> = { ...rawStep };
+  const clone: Record<string, unknown> = { ...rawStep };
 
   const toFiniteOrUndefined = (val: unknown): number | undefined => {
     if (val === null || val === undefined || val === '') return undefined;
@@ -415,18 +469,19 @@ export function sanitizePointStep(
     return Number.isFinite(num) ? num : undefined;
   };
 
+  const cam1Obj = isPlainRecord(clone.cam1) ? clone.cam1 : undefined;
   const frame = toFiniteOrUndefined(clone.frame) ?? 0;
   const safeDt = Number.isFinite(fallbackDt) && fallbackDt > 0 ? fallbackDt : 1 / 30;
   const time = toFiniteOrUndefined(clone.time) ?? (frame - startFrame) * safeDt;
   const px =
     toFiniteOrUndefined(clone.px) ??
     toFiniteOrUndefined(clone.cam1Px) ??
-    toFiniteOrUndefined(clone.cam1?.px) ??
+    toFiniteOrUndefined(cam1Obj?.px) ??
     0;
   const py =
     toFiniteOrUndefined(clone.py) ??
     toFiniteOrUndefined(clone.cam1Py) ??
-    toFiniteOrUndefined(clone.cam1?.py) ??
+    toFiniteOrUndefined(cam1Obj?.py) ??
     0;
 
   const isRejectedOrOccluded = clone.rejected === true || clone.valid === false;
@@ -474,7 +529,7 @@ export function sanitizePointStep(
   }
 
   // Also sanitize nested cam1 / cam2 pixel coordinates if present
-  if (clone.cam1 && typeof clone.cam1 === 'object') {
+  if (isPlainRecord(clone.cam1)) {
     const c1x = toFiniteOrUndefined(clone.cam1.px);
     const c1y = toFiniteOrUndefined(clone.cam1.py);
     if (c1x !== undefined && c1y !== undefined) {
@@ -483,7 +538,7 @@ export function sanitizePointStep(
       delete clone.cam1;
     }
   }
-  if (clone.cam2 && typeof clone.cam2 === 'object') {
+  if (isPlainRecord(clone.cam2)) {
     const c2x = toFiniteOrUndefined(clone.cam2.px);
     const c2y = toFiniteOrUndefined(clone.cam2.py);
     if (c2x !== undefined && c2y !== undefined) {
@@ -493,46 +548,56 @@ export function sanitizePointStep(
     }
   }
 
-  return clone as PointStep;
+  const result: PointStep = {
+    ...(clone as Partial<PointStep>),
+    frame,
+    time,
+    px,
+    py,
+    x: clone.x as number,
+    y: clone.y as number,
+  };
+  return result;
 }
 
 /**
  * Recursive sanitizer that cleans `null` / `NaN` / `Infinity` values on both save and load,
  * ensuring every Track has a valid `id`, `name`, `color`, and sanitized `steps: PointStep[]`.
  */
-export function sanitizeProjectPayload(raw: any): any {
-  if (!raw || typeof raw !== 'object') return raw;
+export function sanitizeProjectPayload<T = unknown>(raw: T): T {
+  if (!isPlainRecord(raw)) return raw;
 
-  const payload = { ...raw };
+  const payload: Record<string, unknown> = { ...raw };
   // Unwrap if nested under `.data` or `.project`
   if (!Array.isArray(payload.tracks)) {
-    if (payload.data && Array.isArray(payload.data.tracks)) {
-      return sanitizeProjectPayload(payload.data);
+    if (isPlainRecord(payload.data) && Array.isArray(payload.data.tracks)) {
+      return sanitizeProjectPayload(payload.data) as T;
     }
-    if (payload.project && Array.isArray(payload.project.tracks)) {
-      return sanitizeProjectPayload(payload.project);
+    if (isPlainRecord(payload.project) && Array.isArray(payload.project.tracks)) {
+      return sanitizeProjectPayload(payload.project) as T;
     }
   }
 
-  const clipObj: ClipSettings | undefined = payload.camera1?.clip || payload.clip;
+  const camera1Rec = isPlainRecord(payload.camera1) ? payload.camera1 : undefined;
+  const clipObj = (camera1Rec?.clip || payload.clip) as ClipSettings | undefined;
   const fps = Number.isFinite(Number(clipObj?.fps)) && Number(clipObj?.fps) > 0 ? Number(clipObj!.fps) : 30;
   const startFrame = Number.isFinite(Number(clipObj?.startFrame)) ? Number(clipObj!.startFrame) : 0;
   const dt = 1 / fps;
 
   if (Array.isArray(payload.tracks)) {
     payload.tracks = payload.tracks
-      .filter((t: any) => t && typeof t === 'object')
-      .map((trk: any, idx: number) => {
+      .filter((t: unknown): t is Record<string, unknown> => isPlainRecord(t))
+      .map((trk, idx: number) => {
         const rawSteps = Array.isArray(trk.steps) ? trk.steps : [];
         const sanitizedSteps = rawSteps
-          .filter((s: any) => s && typeof s === 'object')
-          .map((s: any) =>
+          .filter((s: unknown): s is Record<string, unknown> => isPlainRecord(s))
+          .map((s) =>
             sanitizePointStep(
               s,
               dt,
               startFrame,
-              payload.axes,
-              payload.camera1?.calibration || payload.calibration
+              payload.axes as CoordinateAxes | undefined,
+              (camera1Rec?.calibration || payload.calibration) as Calibration | undefined
             )
           );
 
@@ -564,7 +629,7 @@ export function sanitizeProjectPayload(raw: any): any {
       });
   }
 
-  return deepSanitizeForJson(payload);
+  return deepSanitizeForJson(payload) as T;
 }
 
 /**
@@ -749,6 +814,11 @@ export function serializeProject(params: SerializeProjectOptions): SavedProjectD
     sixDofState: params.monocular6DoFConfig || sixDofState,
     monocular6DoFConfig: params.monocular6DoFConfig || sixDofState,
     virtualPoints: params.virtualPoints,
+    metrologyProfile: params.metrologyProfile,
+    traceability: params.traceability,
+    ambientEnvironment: params.ambientEnvironment,
+    provenanceHashes: params.provenanceHashes,
+    auditTrail: params.auditTrail,
     layoutSplitRatios: params.layoutSplitRatios ? { ...params.layoutSplitRatios } : undefined,
     cam1Clip: { ...cam1Clip },
     cam2Clip: cam2Clip ? { ...cam2Clip } : undefined,
@@ -798,7 +868,7 @@ export function serializeProject(params: SerializeProjectOptions): SavedProjectD
     graphConfig: params.graphConfig ? { ...params.graphConfig } : undefined,
   };
 
-  return deepSanitizeForJson(upgradeProjectDataToSchemaV2(baseSerialized));
+  return deepSanitizeForJson(upgradeProjectDataToSchemaV2(baseSerialized)) as SavedProjectData;
 }
 
 /**
@@ -835,7 +905,7 @@ export function serializeAndValidateTrk(
     };
   }
 
-  const candidate = projectOrOptions as Record<string, any>;
+  const candidate: Record<string, unknown> = isPlainRecord(projectOrOptions) ? projectOrOptions : {};
   if (candidate.tracks !== undefined && !Array.isArray(candidate.tracks)) {
     return {
       valid: false,
@@ -843,18 +913,18 @@ export function serializeAndValidateTrk(
       error: formatProjectStageError('Schema Validation', 'Project "tracks" field must be an array.'),
     };
   }
+  const candidateClip = isPlainRecord(candidate.clip) ? candidate.clip : undefined;
   if (
-    candidate.clip &&
-    typeof candidate.clip === 'object' &&
-    candidate.clip.fps !== undefined &&
-    (typeof candidate.clip.fps !== 'number' || !Number.isFinite(candidate.clip.fps) || candidate.clip.fps <= 0)
+    candidateClip &&
+    candidateClip.fps !== undefined &&
+    (typeof candidateClip.fps !== 'number' || !Number.isFinite(candidateClip.fps) || candidateClip.fps <= 0)
   ) {
     return {
       valid: false,
       stage: 'Schema Validation',
       error: formatProjectStageError(
         'Schema Validation',
-        `Invalid clip.fps value (${String(candidate.clip.fps)}): must be a positive finite number.`
+        `Invalid clip.fps value (${String(candidateClip.fps)}): must be a positive finite number.`
       ),
     };
   }
@@ -862,13 +932,13 @@ export function serializeAndValidateTrk(
   let trkString: string;
   try {
     trkString = serializeProjectToTrk(projectOrOptions);
-  } catch (err: any) {
+  } catch (err: unknown) {
     return {
       valid: false,
       stage: 'JSON/ZIP Parse',
       error: formatProjectStageError(
         'JSON/ZIP Parse',
-        `Failed to serialize project payload: ${err?.message || 'Unserializable data'}`
+        `Failed to serialize project payload: ${getUnknownErrorMessage(err, 'Unserializable data')}`
       ),
     };
   }
@@ -1050,10 +1120,10 @@ function parseClassicOspTrackerXml(
       data: projectData,
       warnings: ['Imported Classic Open Source Physics (OSP) XML .trk project.'],
     };
-  } catch (err: any) {
+  } catch (err: unknown) {
     const msg = formatProjectStageError(
       'JSON/ZIP Parse',
-      `Failed to parse OSP XML .trk file: ${err?.message || 'Malformed XML'}`
+      `Failed to parse OSP XML .trk file: ${getUnknownErrorMessage(err, 'Malformed XML')}`
     );
     return { valid: false, stage: 'JSON/ZIP Parse', error: msg, errors: [msg] };
   }
@@ -1063,8 +1133,8 @@ function parseClassicOspTrackerXml(
  * Validates, sanitizes, and deserializes incoming project JSON (or OSP XML string).
  * Protects open project by returning error result rather than throwing or partially overwriting state.
  */
-export function validateAndParseProject(jsonStringOrObj: string | any): ParseProjectResult {
-  let parsed: any;
+export function validateAndParseProject(jsonStringOrObj: unknown): ParseProjectResult {
+  let rawParsed: unknown;
   if (typeof jsonStringOrObj === 'string') {
     const cleaned = jsonStringOrObj.replace(/^\uFEFF/, '').trim();
     if (!cleaned) {
@@ -1081,11 +1151,11 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
     }
 
     try {
-      parsed = JSON.parse(cleaned);
-    } catch (err: any) {
+      rawParsed = JSON.parse(cleaned);
+    } catch (err: unknown) {
       const msg = formatProjectStageError(
         'JSON/ZIP Parse',
-        `JSON syntax error: ${err?.message || 'Corrupted file content'}`
+        `JSON syntax error: ${getUnknownErrorMessage(err, 'Corrupted file content')}`
       );
       return {
         valid: false,
@@ -1095,23 +1165,24 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
       };
     }
   } else {
-    parsed = jsonStringOrObj;
+    rawParsed = jsonStringOrObj;
   }
 
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  if (!isPlainRecord(rawParsed)) {
     const msg = formatProjectStageError(
       'Schema Validation',
       'Project data must be a valid JSON object.'
     );
     return { valid: false, stage: 'Schema Validation', error: msg, errors: [msg] };
   }
+  let parsed: Partial<SavedProjectData> & Record<string, unknown> = rawParsed;
 
   // Unwrap if wrapped in `{ data: SavedProjectData }` or `{ project: SavedProjectData }`
   if (!Array.isArray(parsed.tracks)) {
-    if (parsed.data && Array.isArray(parsed.data.tracks)) {
-      parsed = parsed.data;
-    } else if (parsed.project && Array.isArray(parsed.project.tracks)) {
-      parsed = parsed.project;
+    if (isPlainRecord(parsed.data) && Array.isArray(parsed.data.tracks)) {
+      parsed = parsed.data as Partial<SavedProjectData> & Record<string, unknown>;
+    } else if (isPlainRecord(parsed.project) && Array.isArray(parsed.project.tracks)) {
+      parsed = parsed.project as Partial<SavedProjectData> & Record<string, unknown>;
     }
   }
 
@@ -1132,8 +1203,9 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
     }
   }
 
-  for (let tIdx = 0; tIdx < parsed.tracks.length; tIdx++) {
-    const trk = parsed.tracks[tIdx];
+  const rawTracks: Track[] = Array.isArray(parsed.tracks) ? parsed.tracks : [];
+  for (let tIdx = 0; tIdx < rawTracks.length; tIdx++) {
+    const trk = rawTracks[tIdx];
     if (!trk || typeof trk !== 'object' || !Array.isArray(trk.steps)) {
       const msg = formatProjectStageError(
         'Schema Validation',
@@ -1165,12 +1237,13 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
 
   const warnings: string[] = [];
 
-  const is6DOF = parsed.analysisMode === '6DOF' || parsed.analysisMode === '6dof';
+  const rawAnalysisMode = String(parsed.analysisMode ?? '');
+  const is6DOF = rawAnalysisMode === '6DOF' || rawAnalysisMode === '6dof';
   const is3D =
     !is6DOF &&
-    (parsed.analysisMode === '3D' ||
-      parsed.analysisMode === '3d_stereo' ||
-      Boolean(parsed.triangulation && parsed.analysisMode !== '2D'));
+    (rawAnalysisMode === '3D' ||
+      rawAnalysisMode === '3d_stereo' ||
+      Boolean(parsed.triangulation && rawAnalysisMode !== '2D'));
 
   const rawCam1Clip: ClipSettings = parsed.camera1?.clip ||
     parsed.clip || {
@@ -1262,7 +1335,8 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
 
   // Compute kinematics ONLY if steps lack velocity (vx/vy), passing true physical mass in kg (NEVER dt!)
   const dt = 1 / Math.max(1, camera1Clip.fps || 30);
-  const normalizedTracks: Track[] = parsed.tracks.map((trk: Track) => {
+  const sanitizedTracksSource: Track[] = Array.isArray(parsed.tracks) ? parsed.tracks : [];
+  const normalizedTracks: Track[] = sanitizedTracksSource.map((trk: Track) => {
     const rawSteps = trk.steps || [];
     const trackMass =
       Number.isFinite(Number(trk.mass)) && Number(trk.mass) > 0 ? Number(trk.mass) : 1.0;
@@ -1292,17 +1366,20 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
     warnings.push('Camera 1 source video is not embedded. User may relink local video file.');
   }
 
-  const resolvedVideoNameCam1 =
-    parsed.camera1?.videoName ||
-    parsed.videoNameCam1 ||
-    parsed.videoMetadata?.fileName ||
-    parsed.experimentTitle;
+  const resolvedVideoNameCam1: string | undefined =
+    asNonEmptyString(parsed.camera1?.videoName) ||
+    asNonEmptyString(parsed.videoNameCam1) ||
+    asNonEmptyString(parsed.videoMetadata?.fileName) ||
+    asNonEmptyString(parsed.experimentTitle);
 
-  const resolvedVideoNameCam2 =
-    parsed.camera2?.videoName ||
-    parsed.videoNameCam2 ||
-    parsed.videoMetadataCam2?.fileName ||
-    parsed.camera2?.videoMetadata?.fileName;
+  const resolvedVideoNameCam2: string | undefined =
+    asNonEmptyString(parsed.camera2?.videoName) ||
+    asNonEmptyString(parsed.videoNameCam2) ||
+    asNonEmptyString(parsed.videoMetadataCam2?.fileName) ||
+    asNonEmptyString(parsed.camera2?.videoMetadata?.fileName);
+
+  const rawCam1VideoUrl = asNonEmptyString(parsed.camera1?.videoUrl) || asNonEmptyString(parsed.videoUrl);
+  const rawCam2VideoUrl = asNonEmptyString(parsed.camera2?.videoUrl) || asNonEmptyString(parsed.videoUrlCam2);
 
   const videoMetadata: VideoTelemetryMetadata = parsed.videoMetadata ||
     parsed.camera1?.videoMetadata || {
@@ -1362,6 +1439,11 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
     sixDofState: parsed.monocular6DoFConfig || parsed.sixDofState,
     monocular6DoFConfig: parsed.monocular6DoFConfig || parsed.sixDofState,
     virtualPoints: parsed.virtualPoints,
+    metrologyProfile: parsed.metrologyProfile,
+    traceability: parsed.traceability,
+    ambientEnvironment: parsed.ambientEnvironment,
+    provenanceHashes: parsed.provenanceHashes,
+    auditTrail: parsed.auditTrail,
     layoutSplitRatios: parsed.layoutSplitRatios,
     cam1Clip: parsed.cam1Clip ? { ...camera1Clip, ...parsed.cam1Clip, userTrimmed: true } : camera1Clip,
     cam2Clip: parsed.cam2Clip
@@ -1372,9 +1454,8 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
     camera1: {
       videoName: resolvedVideoNameCam1,
       videoUrl:
-        typeof (parsed.camera1?.videoUrl || parsed.videoUrl) === 'string' &&
-        !(parsed.camera1?.videoUrl || parsed.videoUrl).startsWith('blob:')
-          ? parsed.camera1?.videoUrl || parsed.videoUrl
+        rawCam1VideoUrl && !rawCam1VideoUrl.startsWith('blob:')
+          ? rawCam1VideoUrl
           : undefined,
       clip: camera1Clip,
       calibration: camera1Cal,
@@ -1387,9 +1468,8 @@ export function validateAndParseProject(jsonStringOrObj: string | any): ParsePro
         ? {
             videoName: resolvedVideoNameCam2,
             videoUrl:
-              typeof (parsed.camera2?.videoUrl || parsed.videoUrlCam2) === 'string' &&
-              !(parsed.camera2?.videoUrl || parsed.videoUrlCam2).startsWith('blob:')
-                ? parsed.camera2?.videoUrl || parsed.videoUrlCam2
+              rawCam2VideoUrl && !rawCam2VideoUrl.startsWith('blob:')
+                ? rawCam2VideoUrl
                 : undefined,
             clip: camera2Clip,
             calibration: camera2Cal || camera1Cal,
@@ -1426,10 +1506,10 @@ export async function loadZipOrTrzBundle(file: File): Promise<ParseProjectResult
   let loadedZip: JSZip;
   try {
     loadedZip = await zip.loadAsync(file);
-  } catch (err: any) {
+  } catch (err: unknown) {
     const msg = formatProjectStageError(
       'JSON/ZIP Parse',
-      `Failed to decompress ZIP/TRZ archive "${fileName}": ${err?.message || 'Corrupted ZIP header'}`
+      `Failed to decompress ZIP/TRZ archive "${fileName}": ${getUnknownErrorMessage(err, 'Corrupted ZIP header')}`
     );
     return { valid: false, stage: 'JSON/ZIP Parse', error: msg, errors: [msg] };
   }
@@ -1505,10 +1585,10 @@ export async function loadZipOrTrzBundle(file: File): Promise<ParseProjectResult
     let trkText: string;
     try {
       trkText = await (trkEntry as JSZip.JSZipObject).async('string');
-    } catch (err: any) {
+    } catch (err: unknown) {
       const msg = formatProjectStageError(
         'File Read',
-        `Could not read project descriptor inside "${fileName}": ${err?.message || 'Read failure'}`
+        `Could not read project descriptor inside "${fileName}": ${getUnknownErrorMessage(err, 'Read failure')}`
       );
       return { valid: false, stage: 'File Read', error: msg, errors: [msg] };
     }
@@ -1685,11 +1765,11 @@ export async function ingestWorkstationFile(file: File): Promise<IngestedWorksta
   try {
     const buf = await file.slice(0, 16).arrayBuffer();
     magicBytes = new Uint8Array(buf);
-  } catch (err: any) {
+  } catch (err: unknown) {
     if (lowerName.endsWith('.trk') || lowerName.endsWith('.json') || lowerName.endsWith('.zip') || lowerName.endsWith('.trz')) {
       const msg = formatProjectStageError(
         'File Read',
-        `Unable to read leading bytes of "${fileName}": ${err?.message || 'File read error'}`
+        `Unable to read leading bytes of "${fileName}": ${getUnknownErrorMessage(err, 'File read error')}`
       );
       const failRes: ParseProjectResult = { valid: false, stage: 'File Read', error: msg, errors: [msg] };
       return {
@@ -1755,11 +1835,11 @@ export async function ingestWorkstationFile(file: File): Promise<IngestedWorksta
         route: 'zip-bundle',
         projectResult,
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       if (isZipMagic || lowerName.endsWith('.zip') || lowerName.endsWith('.trz')) {
         const msg = formatProjectStageError(
           'JSON/ZIP Parse',
-          `Could not read ZIP/TRZ archive "${fileName}": ${err?.message || 'Corrupted archive'}`
+          `Could not read ZIP/TRZ archive "${fileName}": ${getUnknownErrorMessage(err, 'Corrupted archive')}`
         );
         const failRes: ParseProjectResult = {
           valid: false,
@@ -1832,10 +1912,10 @@ export async function ingestWorkstationFile(file: File): Promise<IngestedWorksta
         route: 'osp-xml-trk',
         projectResult,
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       const msg = formatProjectStageError(
         'File Read',
-        `Could not read XML .trk file "${fileName}": ${err?.message || 'Read error'}`
+        `Could not read XML .trk file "${fileName}": ${getUnknownErrorMessage(err, 'Read error')}`
       );
       const failRes: ParseProjectResult = { valid: false, stage: 'File Read', error: msg, errors: [msg] };
       return {
@@ -1856,10 +1936,10 @@ export async function ingestWorkstationFile(file: File): Promise<IngestedWorksta
     let rawText: string;
     try {
       rawText = await readFileAsUtf8Text(file);
-    } catch (err: any) {
+    } catch (err: unknown) {
       const msg = formatProjectStageError(
         'File Read',
-        `Could not read project file "${fileName}": ${err?.message || 'Read error'}`
+        `Could not read project file "${fileName}": ${getUnknownErrorMessage(err, 'Read error')}`
       );
       const failRes: ParseProjectResult = { valid: false, stage: 'File Read', error: msg, errors: [msg] };
       return {
@@ -2007,8 +2087,8 @@ export function loadSynchronousSessionSnapshot(): SavedProjectData | null {
     if (parsed.valid && parsed.data) {
       return parsed.data;
     }
-  } catch {
-    // ignore
+  } catch (err: unknown) {
+    recordSwallowedException('projectPersistence.loadSynchronousSessionSnapshot', err);
   }
   return null;
 }
@@ -2250,8 +2330,8 @@ export async function clearSavedWorkspaceSession(): Promise<void> {
       localStorage.removeItem(AUTOSAVE_STORAGE_KEY_V2);
       localStorage.removeItem(AUTOSAVE_STORAGE_KEY);
     }
-  } catch {
-    // ignore
+  } catch (err: unknown) {
+    recordSwallowedException('projectPersistence.clearSavedWorkspaceSession.localStorage', err);
   }
   const db = await openWorkspaceIndexedDB();
   if (!db) return;
@@ -2407,13 +2487,17 @@ export function generateKinematicsCSV(tracks: Track[]): string {
  * Streams a File directly into a FileSystemDirectoryHandle without loading multi-GB files into RAM.
  */
 async function streamFileToDirectoryHandle(
-  dirHandle: any,
+  dirHandle: FileSystemDirectoryHandleLike,
   fileName: string,
   file: File
 ): Promise<void> {
   const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
   const writable = await fileHandle.createWritable();
-  if (typeof file.stream === 'function' && typeof writable?.getWriter === 'function') {
+  if (
+    typeof file.stream === 'function' &&
+    typeof WritableStream !== 'undefined' &&
+    writable instanceof WritableStream
+  ) {
     await file.stream().pipeTo(writable);
   } else {
     await writable.write(file);
@@ -2523,9 +2607,9 @@ export async function saveProjectToFolderOrBundle(
   const filesWritten = ['project.trk', 'tracking_data.csv', 'README_PROJECT.txt'];
 
   // Attempt File System Access API if supported (streams full-size Cam 1 & Cam 2 videos directly to disk)
-  if (typeof (window as any).showDirectoryPicker === 'function') {
+  if (typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function') {
     try {
-      const dirHandle = await (window as any).showDirectoryPicker({
+      const dirHandle = await window.showDirectoryPicker({
         mode: 'readwrite',
       });
 
@@ -2566,11 +2650,12 @@ export async function saveProjectToFolderOrBundle(
         pathOrName: dirHandle.name || 'Selected Folder',
         filesWritten,
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       // User cancelled directory picker: exit cleanly without falling back to a ZIP download
-      if (err?.name === 'AbortError') {
+      if (err instanceof Error && err.name === 'AbortError') {
         throw err;
       }
+      recordSwallowedException('projectPersistence.saveProjectToFolderOrBundle.dirPicker', err);
       console.warn(
         'Directory Picker encountered issue, falling back to ZIP archive bundle:',
         err
@@ -2637,8 +2722,8 @@ export async function saveProjectToFolderOrBundle(
   setTimeout(() => {
     try {
       URL.revokeObjectURL(url);
-    } catch {
-      // ignore
+    } catch (err: unknown) {
+      recordSwallowedException('projectPersistence.saveProjectToFolderOrBundle.revokeObjectURL', err);
     }
   }, 5000);
 

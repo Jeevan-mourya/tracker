@@ -1,4 +1,12 @@
 /**
+ * @module stereoSync
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room TypeScript Implementation
+ * @standard IRIG-B Timecode Alignment; Deterministic Multi-Rate Stereo Clock Synchronization
+ * @req REQ-SYNC-001, REQ-SYNC-002, REQ-SYNC-003, REQ-SYNC-004
+ * @determinism 100% Deterministic (Preserves Pre-Trigger tau < 0; Piecewise Event Span Lock; Zero Math.random())
+ * @units Time: s/ms | Frame Rate: fps (1/s) | Frame Index
+ *
  * Tracker / Open Source Physics – Stereo Synchronization & Master Physical Clock Engine
  *
  * Implements authoritative physical test clock synchronization (t_test) for dual-camera
@@ -12,6 +20,7 @@
  */
 
 import { ClipSettings, StereoSyncConfig, StereoSyncMode, StereoSyncStatus, TriangulationConfig } from '../types';
+import { recordSwallowedException } from './diagnosticLog';
 
 export const DEFAULT_SYNC_TOLERANCE_SEC = 0.005; // 5 milliseconds default tolerance
 export const DEFAULT_SEEK_WATCHDOG_MS = 450;
@@ -833,8 +842,8 @@ export class SeekController {
           video.removeEventListener('loadeddata', onReady);
           video.removeEventListener('canplay', onReady);
           video.removeEventListener('error', onError);
-        } catch {
-          // ignore
+        } catch (err: unknown) {
+          recordSwallowedException('stereoSync.waitForReady.cleanup', err);
         }
       };
       this.activeResolve = finish;
@@ -914,8 +923,8 @@ export class SeekController {
           if (rvfcHandle !== null && typeof video.cancelVideoFrameCallback === 'function') {
             video.cancelVideoFrameCallback(rvfcHandle);
           }
-        } catch {
-          // ignore
+        } catch (err: unknown) {
+          recordSwallowedException('stereoSync.dispatchSeek.cleanup', err);
         }
         rvfcHandle = null;
       };
@@ -1018,18 +1027,31 @@ export function formatStereoTime(seconds: number, fps?: number): string {
 // Master Event-Time Clock (tau) Mapping & Lockstep DualFrameDecodeBarrier
 // ============================================================================
 
+export interface EventTimeAnchorPair {
+  anchorFrameCam1?: number;
+  anchorFrameCam2?: number;
+  irigSyncActive?: boolean;
+}
+
 export interface EventTimeSpanInfo {
   syncMode: StereoSyncMode;
   durationCam1Sec: number;
   durationCam2Sec: number;
-  /** Effective playback span [0, masterDurationSec] in Event-Time tau */
+  /** Minimum signed event time (<= 0; negative for pre-trigger frames before anchor) */
+  minTauSec: number;
+  /** Maximum signed event time (>= 0; positive post-trigger span after anchor) */
+  maxTauSec: number;
+  /** Total span width (maxTauSec - minTauSec) in Event-Time tau */
   masterDurationSec: number;
-  /** Overlapping active duration min(T1, T2) in Exact FPS Lock mode */
+  /** Overlapping active duration in Exact FPS Lock mode */
   overlapDurationSec: number;
   startFrameCam1: number;
   endFrameCam1: number;
   startFrameCam2: number;
   endFrameCam2: number;
+  anchorFrameCam1: number;
+  anchorFrameCam2: number;
+  hasExplicitAnchor: boolean;
   fpsCam1: number;
   fpsCam2: number;
 }
@@ -1043,43 +1065,129 @@ export interface StereoSpanMismatchInfo {
 }
 
 /**
- * Computes independent clip durations and the Master Event-Time span `[0, masterDurationSec]`
- * anchored at `(cam1Clip.startFrame <-> cam2Clip.startFrame)` at `tau = 0`.
+ * Resolves the authoritative (anchorFrameCam1, anchorFrameCam2) pair that defines tau = 0.
+ * Defaults to `(cam1Clip.startFrame, cam2Clip.startFrame)` when no explicit anchor is supplied
+ * or when syncConfig carries an unedited (0, 0) default on trimmed clips (startFrame > 0).
+ */
+export function resolveEffectiveAnchorPair(
+  cam1Clip: Pick<ClipSettings, 'startFrame' | 'endFrame'>,
+  cam2Clip: Pick<ClipSettings, 'startFrame' | 'endFrame'>,
+  anchorsOrSync?: EventTimeAnchorPair | null
+): { anchorFrameCam1: number; anchorFrameCam2: number; hasExplicitAnchor: boolean } {
+  const s1 = Math.max(0, Math.round(cam1Clip.startFrame ?? 0));
+  const s2 = Math.max(0, Math.round(cam2Clip.startFrame ?? 0));
+  if (!anchorsOrSync) {
+    return { anchorFrameCam1: s1, anchorFrameCam2: s2, hasExplicitAnchor: false };
+  }
+
+  const rawA1 = anchorsOrSync.anchorFrameCam1;
+  const rawA2 = anchorsOrSync.anchorFrameCam2;
+  const hasAny =
+    (rawA1 !== undefined && Number.isFinite(rawA1)) ||
+    (rawA2 !== undefined && Number.isFinite(rawA2));
+  if (!hasAny) {
+    return { anchorFrameCam1: s1, anchorFrameCam2: s2, hasExplicitAnchor: false };
+  }
+
+  const a1 = rawA1 !== undefined && Number.isFinite(rawA1) ? Math.max(0, Math.round(rawA1)) : s1;
+  const a2 = rawA2 !== undefined && Number.isFinite(rawA2) ? Math.max(0, Math.round(rawA2)) : s2;
+
+  const isUneditedZeroWithTrimmedStart =
+    a1 === 0 && a2 === 0 && (s1 > 0 || s2 > 0) && !anchorsOrSync.irigSyncActive;
+  if (isUneditedZeroWithTrimmedStart) {
+    return { anchorFrameCam1: s1, anchorFrameCam2: s2, hasExplicitAnchor: false };
+  }
+
+  return {
+    anchorFrameCam1: a1,
+    anchorFrameCam2: a2,
+    hasExplicitAnchor: a1 !== s1 || a2 !== s2,
+  };
+}
+
+/**
+ * Computes independent clip durations and the Master Event-Time span `[minTauSec, maxTauSec]`
+ * anchored at `(anchorFrameCam1 <-> anchorFrameCam2)` at `tau = 0`.
+ * Frames preceding the anchor preserve full clip bounds with negative pre-trigger times `tau < 0`.
  */
 export function computeEventTimeSpanInfo(
   cam1Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
   cam2Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
-  syncMode: StereoSyncMode = 'exact-fps'
+  syncMode: StereoSyncMode = 'exact-fps',
+  anchors?: EventTimeAnchorPair | null,
+  subFrameResidualSec = 0
 ): EventTimeSpanInfo {
   const fpsCam1 = Math.max(0.001, cam1Clip.fps || 30);
   const fpsCam2 = Math.max(0.001, cam2Clip.fps || 30);
 
   const s1 = Math.max(0, Math.round(cam1Clip.startFrame));
-  const max1 = cam1Clip.totalFrames > 0 ? Math.max(s1, Math.round(cam1Clip.totalFrames) - 1) : Math.max(s1, Math.round(cam1Clip.endFrame));
+  const max1 =
+    cam1Clip.totalFrames > 0
+      ? Math.max(s1, Math.round(cam1Clip.totalFrames) - 1)
+      : Math.max(s1, Math.round(cam1Clip.endFrame));
   const e1 = Math.max(s1, Math.min(max1, Math.round(cam1Clip.endFrame)));
 
   const s2 = Math.max(0, Math.round(cam2Clip.startFrame));
-  const max2 = cam2Clip.totalFrames > 0 ? Math.max(s2, Math.round(cam2Clip.totalFrames) - 1) : Math.max(s2, Math.round(cam2Clip.endFrame));
+  const max2 =
+    cam2Clip.totalFrames > 0
+      ? Math.max(s2, Math.round(cam2Clip.totalFrames) - 1)
+      : Math.max(s2, Math.round(cam2Clip.endFrame));
   const e2 = Math.max(s2, Math.min(max2, Math.round(cam2Clip.endFrame)));
+
+  const resolvedAnchors = resolveEffectiveAnchorPair({ startFrame: s1, endFrame: e1 }, { startFrame: s2, endFrame: e2 }, anchors);
+  const a1 = resolvedAnchors.anchorFrameCam1;
+  const a2 = resolvedAnchors.anchorFrameCam2;
 
   const durationCam1Sec = Math.max(0, (e1 - s1) / fpsCam1);
   const durationCam2Sec = Math.max(0, (e2 - s2) / fpsCam2);
-  const overlapDurationSec = Math.min(durationCam1Sec, durationCam2Sec);
-  const masterDurationSec =
-    syncMode === 'span-lock'
-      ? Math.max(durationCam1Sec, durationCam2Sec)
-      : Math.max(durationCam1Sec, durationCam2Sec);
+
+  let minTauSec: number;
+  let maxTauSec: number;
+  let overlapDurationSec: number;
+
+  if (syncMode === 'span-lock') {
+    const a1In = Math.max(s1, Math.min(e1, a1));
+    const a2In = Math.max(s2, Math.min(e2, a2));
+    const pre1 = (a1In - s1) / fpsCam1;
+    const pre2 = (a2In - s2) / fpsCam2;
+    const post1 = (e1 - a1In) / fpsCam1;
+    const post2 = (e2 - a2In) / fpsCam2;
+    minTauSec = -Math.max(pre1, pre2);
+    maxTauSec = Math.max(post1, post2);
+    overlapDurationSec = Math.min(durationCam1Sec, durationCam2Sec);
+  } else {
+    const residual = Number.isFinite(subFrameResidualSec) ? subFrameResidualSec : 0;
+    const t1Start = (s1 - a1) / fpsCam1;
+    const t1End = (e1 - a1) / fpsCam1;
+    const t2Start = (s2 - a2) / fpsCam2 - residual;
+    const t2End = (e2 - a2) / fpsCam2 - residual;
+    minTauSec = Math.min(t1Start, t2Start);
+    maxTauSec = Math.max(t1End, t2End);
+    const ovStart = Math.max(t1Start, t2Start);
+    const ovEnd = Math.min(t1End, t2End);
+    overlapDurationSec = ovEnd >= ovStart ? ovEnd - ovStart : 0;
+  }
+
+  // Normalize -0 to 0
+  if (Math.abs(minTauSec) < 1e-12) minTauSec = 0;
+  if (Math.abs(maxTauSec) < 1e-12) maxTauSec = 0;
+  const masterDurationSec = Math.max(0, maxTauSec - minTauSec);
 
   return {
     syncMode,
     durationCam1Sec,
     durationCam2Sec,
+    minTauSec,
+    maxTauSec,
     masterDurationSec,
     overlapDurationSec,
     startFrameCam1: s1,
     endFrameCam1: e1,
     startFrameCam2: s2,
     endFrameCam2: e2,
+    anchorFrameCam1: a1,
+    anchorFrameCam2: a2,
+    hasExplicitAnchor: resolvedAnchors.hasExplicitAnchor,
     fpsCam1,
     fpsCam2,
   };
@@ -1093,9 +1201,10 @@ export function computeEventTimeSpanInfo(
 export function detectStereoSpanMismatch(
   cam1Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
   cam2Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
-  syncMode: StereoSyncMode = 'exact-fps'
+  syncMode: StereoSyncMode = 'exact-fps',
+  anchors?: EventTimeAnchorPair | null
 ): StereoSpanMismatchInfo {
-  const info = computeEventTimeSpanInfo(cam1Clip, cam2Clip, syncMode);
+  const info = computeEventTimeSpanInfo(cam1Clip, cam2Clip, syncMode, anchors);
   const diffSec = Math.abs(info.durationCam1Sec - info.durationCam2Sec);
   const minFps = Math.min(info.fpsCam1, info.fpsCam2);
   const thresholdSec = 1 / Math.max(0.001, minFps);
@@ -1127,40 +1236,55 @@ export interface EventTimeFrameMapping {
 }
 
 /**
- * Deterministically maps Master Event-Time `tauSec` (anchored at `startFrameCam1 <-> startFrameCam2`
- * at `tau = 0`) to both Camera 1 and Camera 2 frame indices.
+ * Deterministically maps Master Event-Time `tauSec` (anchored at `anchorFrameCam1 <-> anchorFrameCam2`
+ * at `tau = 0`, preserving full clip bounds with negative pre-trigger times `tau < 0`) to both
+ * Camera 1 and Camera 2 frame indices.
  *
  * - `'exact-fps'` (default):
- *     `f1(tau) = s1 + round(tau * fps1)`
- *     `f2(tau) = s2 + round((tau + subFrameResidualSec) * fps2)`
- * - `'span-lock'`:
- *     `u = clamp(tau / masterDuration, 0, 1)`
- *     `f1(u) = s1 + round(u * (e1 - s1))`
- *     `f2(u) = s2 + round(u * (e2 - s2))`
+ *     `f1(tau) = a1 + round(tau * fps1)`
+ *     `f2(tau) = a2 + round((tau + subFrameResidualSec) * fps2)`
+ * - `'span-lock'` (piecewise linear around active interior anchor):
+ *     `[start..anchor] <-> [minTauSec, 0]` and `[anchor..end] <-> [0, maxTauSec]`
+ *     so interior anchors stay pinned strictly at `tau = 0`.
  */
 export function mapEventTimeToCameraFrames(
   tauSec: number,
   cam1Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
   cam2Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
   syncMode: StereoSyncMode = 'exact-fps',
-  subFrameResidualSec = 0
+  subFrameResidualSec = 0,
+  anchors?: EventTimeAnchorPair | null
 ): EventTimeFrameMapping {
-  const span = computeEventTimeSpanInfo(cam1Clip, cam2Clip, syncMode);
-  const safeTau = Math.max(0, Number.isFinite(tauSec) ? tauSec : 0);
-  const clampedTau = span.masterDurationSec > 0 ? Math.min(span.masterDurationSec, safeTau) : 0;
+  const residual = Number.isFinite(subFrameResidualSec) ? subFrameResidualSec : 0;
+  const span = computeEventTimeSpanInfo(cam1Clip, cam2Clip, syncMode, anchors, residual);
+  const safeTau = Number.isFinite(tauSec) ? tauSec : 0;
+  const clampedTau =
+    span.masterDurationSec > 0
+      ? Math.max(span.minTauSec, Math.min(span.maxTauSec, safeTau))
+      : span.minTauSec;
   const normalizedProgress =
-    span.masterDurationSec > 1e-9 ? Math.max(0, Math.min(1, clampedTau / span.masterDurationSec)) : 0;
+    span.masterDurationSec > 1e-9
+      ? Math.max(0, Math.min(1, (clampedTau - span.minTauSec) / span.masterDurationSec))
+      : 0;
 
   let rawFrameCam1: number;
   let rawFrameCam2: number;
 
   if (syncMode === 'span-lock') {
-    rawFrameCam1 = span.startFrameCam1 + Math.round(normalizedProgress * (span.endFrameCam1 - span.startFrameCam1));
-    rawFrameCam2 = span.startFrameCam2 + Math.round(normalizedProgress * (span.endFrameCam2 - span.startFrameCam2));
+    const a1In = Math.max(span.startFrameCam1, Math.min(span.endFrameCam1, span.anchorFrameCam1));
+    const a2In = Math.max(span.startFrameCam2, Math.min(span.endFrameCam2, span.anchorFrameCam2));
+    if (clampedTau < 0 && span.minTauSec < -1e-9) {
+      const uPre = Math.max(0, Math.min(1, clampedTau / span.minTauSec));
+      rawFrameCam1 = a1In - Math.round(uPre * (a1In - span.startFrameCam1));
+      rawFrameCam2 = a2In - Math.round(uPre * (a2In - span.startFrameCam2));
+    } else {
+      const uPost = span.maxTauSec > 1e-9 ? Math.max(0, Math.min(1, clampedTau / span.maxTauSec)) : 0;
+      rawFrameCam1 = a1In + Math.round(uPost * (span.endFrameCam1 - a1In));
+      rawFrameCam2 = a2In + Math.round(uPost * (span.endFrameCam2 - a2In));
+    }
   } else {
-    const residual = Number.isFinite(subFrameResidualSec) ? subFrameResidualSec : 0;
-    rawFrameCam1 = span.startFrameCam1 + Math.round(clampedTau * span.fpsCam1);
-    rawFrameCam2 = span.startFrameCam2 + Math.round((clampedTau + residual) * span.fpsCam2);
+    rawFrameCam1 = span.anchorFrameCam1 + Math.round(clampedTau * span.fpsCam1);
+    rawFrameCam2 = span.anchorFrameCam2 + Math.round((clampedTau + residual) * span.fpsCam2);
   }
 
   const inClipWindowCam1 = rawFrameCam1 >= span.startFrameCam1 && rawFrameCam1 <= span.endFrameCam1;
@@ -1171,11 +1295,11 @@ export function mapEventTimeToCameraFrames(
 
   const isEndOfEvent =
     span.masterDurationSec <= 1e-9 ||
-    clampedTau >= span.masterDurationSec - 1e-6 ||
+    clampedTau >= span.maxTauSec - 1e-6 ||
     (frameCam1 >= span.endFrameCam1 && frameCam2 >= span.endFrameCam2);
 
   return {
-    tauSec: clampedTau,
+    tauSec: Math.abs(clampedTau) < 1e-12 ? 0 : clampedTau,
     normalizedProgress,
     rawFrameCam1,
     frameCam1,
@@ -1189,7 +1313,8 @@ export function mapEventTimeToCameraFrames(
 
 /**
  * Inverse mapping from a single camera's frame index to Master Event-Time `tauSec`
- * (anchored at `startFrameCam1 <-> startFrameCam2` at `tau = 0`).
+ * (anchored at `anchorFrameCam1 <-> anchorFrameCam2` at `tau = 0`, returning negative
+ * pre-trigger times for frames before the active anchor).
  */
 export function cameraFrameToEventTime(
   camId: 'cam1' | 'cam2',
@@ -1197,26 +1322,45 @@ export function cameraFrameToEventTime(
   cam1Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
   cam2Clip: Pick<ClipSettings, 'startFrame' | 'endFrame' | 'totalFrames' | 'fps'>,
   syncMode: StereoSyncMode = 'exact-fps',
-  subFrameResidualSec = 0
+  subFrameResidualSec = 0,
+  anchors?: EventTimeAnchorPair | null
 ): number {
-  const span = computeEventTimeSpanInfo(cam1Clip, cam2Clip, syncMode);
+  const residual = Number.isFinite(subFrameResidualSec) ? subFrameResidualSec : 0;
+  const span = computeEventTimeSpanInfo(cam1Clip, cam2Clip, syncMode, anchors, residual);
+
   if (syncMode === 'span-lock') {
     if (camId === 'cam1') {
-      const denom = Math.max(1, span.endFrameCam1 - span.startFrameCam1);
-      const u = Math.max(0, Math.min(1, (frame - span.startFrameCam1) / denom));
-      return u * span.masterDurationSec;
+      const a1In = Math.max(span.startFrameCam1, Math.min(span.endFrameCam1, span.anchorFrameCam1));
+      if (frame < a1In && a1In > span.startFrameCam1) {
+        const uPre = Math.max(0, Math.min(1, (a1In - frame) / (a1In - span.startFrameCam1)));
+        return uPre * span.minTauSec;
+      }
+      if (frame > a1In && span.endFrameCam1 > a1In) {
+        const uPost = Math.max(0, Math.min(1, (frame - a1In) / (span.endFrameCam1 - a1In)));
+        return uPost * span.maxTauSec;
+      }
+      return 0;
     } else {
-      const denom = Math.max(1, span.endFrameCam2 - span.startFrameCam2);
-      const u = Math.max(0, Math.min(1, (frame - span.startFrameCam2) / denom));
-      return u * span.masterDurationSec;
+      const a2In = Math.max(span.startFrameCam2, Math.min(span.endFrameCam2, span.anchorFrameCam2));
+      if (frame < a2In && a2In > span.startFrameCam2) {
+        const uPre = Math.max(0, Math.min(1, (a2In - frame) / (a2In - span.startFrameCam2)));
+        return uPre * span.minTauSec;
+      }
+      if (frame > a2In && span.endFrameCam2 > a2In) {
+        const uPost = Math.max(0, Math.min(1, (frame - a2In) / (span.endFrameCam2 - a2In)));
+        return uPost * span.maxTauSec;
+      }
+      return 0;
     }
   }
 
+  let tau: number;
   if (camId === 'cam1') {
-    return Math.max(0, (frame - span.startFrameCam1) / span.fpsCam1);
+    tau = (frame - span.anchorFrameCam1) / span.fpsCam1;
+  } else {
+    tau = (frame - span.anchorFrameCam2) / span.fpsCam2 - residual;
   }
-  const residual = Number.isFinite(subFrameResidualSec) ? subFrameResidualSec : 0;
-  return Math.max(0, (frame - span.startFrameCam2) / span.fpsCam2 - residual);
+  return Math.abs(tau) < 1e-12 ? 0 : tau;
 }
 
 export interface DualDecodeBarrierResult {
@@ -1287,21 +1431,21 @@ export class DualFrameDecodeBarrier {
     this.generation += 1;
     try {
       this.seekControllerCam1?.cancel();
-    } catch {
-      // ignore
+    } catch (err: unknown) {
+      recordSwallowedException('stereoSync.abort.cam1Cancel', err);
     }
     try {
       this.seekControllerCam2?.cancel();
-    } catch {
-      // ignore
+    } catch (err: unknown) {
+      recordSwallowedException('stereoSync.abort.cam2Cancel', err);
     }
     const resolvers = Array.from(this.activeResolvers);
     this.activeResolvers.clear();
     for (const resolve of resolvers) {
       try {
         resolve();
-      } catch {
-        // ignore
+      } catch (err: unknown) {
+        recordSwallowedException('stereoSync.abort.resolver', err);
       }
     }
   }
@@ -1348,8 +1492,8 @@ export class DualFrameDecodeBarrier {
         timer = setTimeout(() => {
           try {
             onTimeoutCancel?.();
-          } catch {
-            // ignore
+          } catch (err: unknown) {
+            recordSwallowedException('stereoSync.acquireAndDecode.watchdogCancel', err);
           }
           finish('watchdog');
         }, this.watchdogMs);

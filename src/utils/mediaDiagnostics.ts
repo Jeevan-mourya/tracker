@@ -312,7 +312,13 @@ class MediaDiagnosticsManager {
 
 export const mediaDiagnostics = new MediaDiagnosticsManager();
 
+declare global {
+  interface Window {
+    __TRACKER_MEDIA_DIAGNOSTICS__?: MediaDiagnosticsManager;
+  }
+}
+
 // Expose on window for runtime desktop diagnostics inspection
 if (typeof window !== 'undefined') {
-  (window as any).__TRACKER_MEDIA_DIAGNOSTICS__ = mediaDiagnostics;
+  window.__TRACKER_MEDIA_DIAGNOSTICS__ = mediaDiagnostics;
 }

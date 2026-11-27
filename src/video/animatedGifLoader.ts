@@ -373,7 +373,11 @@ export class AnimatedGifLoader implements UnifiedFrameSource {
   private file: File | Blob;
   private fileName: string;
   private parsed: ParsedGifContainer | null = null;
-  private imageDecoder: any | null = null;
+  private imageDecoder: {
+    tracks: { ready: Promise<void>; selectedTrack?: { frameCount?: number } | null };
+    decode: (opts: { frameIndex: number; completeFramesOnly?: boolean }) => Promise<{ image: VideoFrame & { close: () => void } }>;
+    close: () => void;
+  } | null = null;
   private useImageDecoder = false;
   private timestampsSec: Float64Array = new Float64Array(1);
   private delaysMs: number[] = [1000 / DEFAULT_FALLBACK_FPS];
@@ -430,8 +434,18 @@ export class AnimatedGifLoader implements UnifiedFrameSource {
     const frameCount = Math.max(1, this.parsed.frames.length);
 
     // Check if Chromium WebCodecs ImageDecoder is available for hardware-accelerated GIF frame decoding
-    const ImageDecoderCtor =
-      typeof globalThis !== 'undefined' ? (globalThis as any).ImageDecoder : undefined;
+    interface WebCodecsImageDecoderCtor {
+      isTypeSupported?: (mimeType: string) => Promise<boolean>;
+      new (init: { data: Uint8Array; type: string }): {
+        tracks: { ready: Promise<void>; selectedTrack?: { frameCount?: number } | null };
+        decode: (opts: { frameIndex: number; completeFramesOnly?: boolean }) => Promise<{ image: VideoFrame & { close: () => void } }>;
+        close: () => void;
+      };
+    }
+    const ImageDecoderCtor: WebCodecsImageDecoderCtor | undefined =
+      typeof globalThis !== 'undefined'
+        ? (globalThis as typeof globalThis & { ImageDecoder?: WebCodecsImageDecoderCtor }).ImageDecoder
+        : undefined;
 
     const rawDelaysMs: number[] = this.parsed.frames.map((f) => f.delayMs);
 

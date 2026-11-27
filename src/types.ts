@@ -26,6 +26,7 @@ export interface PointStep {
   totalEnergy?: number | null; // Joules
   // 2D Image Plane Reprojection Residual: mean ray reprojection discrepancy in PIXELS (not 3D error)
   triangulationResidual?: number | null; // pixels
+  reprojErrorPx?: number | null; // pixels (canonical alias for epipolar/PnP reprojection error)
   // Independent Physical 3D Ground-Truth Reference (when surveyed or physically measured)
   referenceX?: number | null; // meters
   referenceY?: number | null; // meters
@@ -59,6 +60,8 @@ export interface PointStep {
   isInterpolatedCam2?: boolean;
   isInterpolated?: boolean;
   rejected?: boolean; // If true, observation is rejected and treated as a gap in plots
+  rejectionCode?: DltRejectionCode; // Structured machine-readable DLT rejection code
+  rejectionReason?: string; // Human-readable numeric reason displayed on [REJECTED] tooltip
   valid?: boolean; // Explicit 6-DOF / tracking validity flag (false indicates occluded or invalid solve)
   temporalDeltaSeconds?: number;
   // Angular velocities & accelerations (deg/s, deg/s^2)
@@ -262,6 +265,10 @@ export interface Calibration {
   pixelsPerMeter?: number;
   locked: boolean;
   visible: boolean;
+  isCalibrated?: boolean;
+  lensDistortion?: LensDistortionParams;
+  lensDistortionCalibrated?: boolean;
+  scaleToleranceRel?: number; // Half-width relative calibration bar tolerance a_L / L (default 0.0005)
 }
 
 export interface CoordinateAxes {
@@ -370,6 +377,27 @@ export type SixDofSignMatrixConfig = Record<SixDofChannel, ChannelSignRule>;
 
 export type MetrologyGrade = 'A' | 'B' | 'C';
 
+export type GuardBandConformityStatus =
+  | 'CONFORMING'
+  | 'INDETERMINATE / GUARD-BAND RISK'
+  | 'NON-CONFORMING';
+
+export type GumUncertaintyType = 'Type A' | 'Type B';
+
+export type GumDistributionType = 'Normal' | 'Rectangular' | 'Triangular';
+
+export interface GuardBandEvaluation {
+  id: string;
+  label: string;
+  measuredValue: number;
+  expandedUncertainty: number;
+  toleranceLimit: number;
+  unit: string;
+  boundDirection: 'upper' | 'lower';
+  status: GuardBandConformityStatus;
+  summary: string;
+}
+
 export interface FrameErrorMetrics {
   stepKey?: string;
   frame: number;
@@ -383,7 +411,7 @@ export interface FrameErrorMetrics {
   accuracyPct: number;
   residualAbs: number;
   absoluteUncertainty: number;
-  reprojResidualPx: number;
+  reprojResidualPx: number | null;
   triangulationSkewMm: number;
   isOutlier2Sigma: boolean;
 }
@@ -392,7 +420,23 @@ export interface MetrologyBudgetSource {
   id: string;
   sourceLabel: string;
   name: string;
-  category: 'calibration' | 'centroid' | 'reprojection' | 'temporal_sync' | 'lever_arm' | 'kinematic_filter';
+  category: 'calibration' | 'centroid' | 'reprojection' | 'temporal_sync' | 'lever_arm' | 'kinematic_filter' | 'distortion';
+  /** NABL-141 / JCGM 100 Type A (statistical) vs Type B (non-statistical) */
+  uncertaintyType?: GumUncertaintyType;
+  /** Probability distribution model */
+  distribution?: GumDistributionType;
+  /** Divisor converting half-width/bound to 1-sigma standard uncertainty (1, sqrt(3), sqrt(6), k_cert) */
+  divisor?: number;
+  /** Input half-width or bound (a_i) in source unit such that halfWidth / divisor === standardUncertainty */
+  halfWidth?: number;
+  /** Sensitivity coefficient c_i */
+  sensitivityCoeff?: number;
+  /** 1-sigma standard uncertainty u_i in base physical unit (m for spatial, deg for rotational) */
+  standardUncertainty?: number;
+  /** Degrees of freedom nu_i (n - 1 for Type A; Infinity for Type B) */
+  degreesOfFreedom?: number;
+  /** Physical unit for halfWidth and standardUncertainty (e.g. 'm', 'deg') */
+  unit?: string;
   contributionPct: number;
   errorPct: number;
   shareOfTotalPct: number;
@@ -403,14 +447,33 @@ export interface MetrologyBudgetSource {
   description: string;
 }
 
+export interface MetrologySubDomainReport {
+  domain: 'translational' | 'rotational';
+  combinedStandardUncertainty: number; // u_c in base unit (m or deg)
+  expandedUncertainty9545: number; // U_95.45 = k * u_c in base unit (m or deg)
+  effectiveDegreesOfFreedom: number; // nu_eff
+  coverageFactorK: number; // k_95.45(nu_eff) from GUM Table G.2
+  span: number;
+  spanNormalizedNrmsePct: number | null;
+  expandedUncertaintyPct: number | null;
+  unit: string;
+  grade: MetrologyGrade;
+  gradeLabel: string;
+  budgetBreakdown: MetrologyBudgetSource[];
+}
+
 export interface AnalysisErrorReport {
   mode: '2D' | '3D' | '6DOF' | '2d' | '3d_stereo' | '6dof';
+  profileId?: string;
+  profileVersion?: string;
   channelName: string;
   channelLabel: string;
   varX: GraphAxisVariable;
   varY: PlotVariable;
   isParametric: boolean;
   sampleCount: number;
+  totalSampleCount?: number;
+  validFramePct?: number;
   spanY: number;
   refFloorY: number;
   effectiveDenominatorY: number;
@@ -419,22 +482,70 @@ export interface AnalysisErrorReport {
   refFloorX?: number;
   effectiveDenominatorX?: number;
   meanErrorPct: number;
-  rmsErrorPct: number; // NRMSE %
+  rmsErrorPct: number; // NRMSE % (0 when micro-displacement regime; use spanNormalizedNrmsePct for nullable)
   nrmsePct: number; // Alias for rmsErrorPct
+  /** Null when spatial span S < 0.10 m (Micro-Displacement Regime) so UI/reports never divide by S -> 0 */
+  spanNormalizedNrmsePct?: number | null;
+  isMicroDisplacementRegime?: boolean;
   maxErrorPct: number;
   worstFrameIndex: number;
-  p95ErrorPct: number; // 2-sigma (95th percentile) error %
+  p95ErrorPct: number; // Expanded U_95.45 % (or channel 2-sigma bound)
   overallAccuracyPct: number; // Math.max(0, 100 - rmsErrorPct)
-  absoluteRMSE: number; // In channel's native physical units (m, mm, deg, m/s, m/s^2)
+  absoluteRMSE: number; // Combined standard uncertainty u_c (m in 2D/3D/6DOF trans, or channel unit)
   unit: string;
   xAbsoluteRMSE?: number; // For parametric plots (varX !== 't')
   xUnit?: string;
-  meanReprojResidualPx: number;
-  meanReprojectionErrorPx: number;
+  /** Welch-Satterthwaite effective degrees of freedom nu_eff */
+  effectiveDegreesOfFreedom?: number;
+  /** Exact GUM Table G.2 Student's t coverage factor k_95.45(nu_eff) with Cl. G.4.1 floor truncation */
+  coverageFactorK?: number;
+  /** Expanded uncertainty U_95.45 = k(nu_eff) * u_c in base physical unit (m or deg) */
+  expandedUncertaintyAbs?: number;
+  /** Expanded uncertainty relative to spatial span (U_95.45 / S) * 100%, or null in micro-displacement regime */
+  expandedUncertaintyPct?: number | null;
+  /** Mean optical epipolar / PnP reprojection RMS in pixels (null when 3D Orthogonal Dual-Stick without DLT) */
+  meanReprojResidualPx: number | null;
+  meanReprojectionErrorPx: number | null;
+  /** Raw mean 3D ray skew or shared-axis parity RMS in mm */
   meanTriangulationSkewMm: number;
+  /** True when empirical 11-parameter DLT is active in 3D mode */
+  isDltCalibrated?: boolean;
+  /** Non-empty notice when 2D lens radial distortion is uncalibrated */
+  lensDistortionNotice?: string | null;
+  /** CSIR-NPL / NABL certificate expiry flag and overdue days */
+  certificateExpired?: boolean;
+  daysPastExpiry?: number;
+  certificateExpiryNotice?: string | null;
+  /** Local moist-air speed of sound a(T, P, RH) and active thermal scale correction applied */
+  ambientSoundSpeedMps?: number;
+  thermalScaleFactor?: number;
+  thermalCorrectionPpm?: number;
+  /** Separate filter-attenuated derivative noise bounds (never mixed into positional RSS) */
+  derivativeBounds?: {
+    sigmaVelocityMps: number;
+    sigmaAccelMps2: number;
+    etaFilt: number;
+  };
+  /** 6-DOF active marker counts summary */
+  markerCountsSummary?: {
+    meanA: number;
+    meanL: number;
+    meanM: number;
+    minM: number;
+  };
+  /** Separate translational & rotational GUM reports (populated in 6-DOF mode) */
+  translationalReport?: MetrologySubDomainReport;
+  rotationalReport?: MetrologySubDomainReport;
+  /** IS/ISO/IEC 17025:2017 Clause 7.8.6 Guard-Band conformity status */
+  guardBandStatus?: GuardBandConformityStatus;
+  guardBandEvaluations?: GuardBandEvaluation[];
+  decisionRuleStatement?: string;
+  softwareClassification?: string;
+  gradeGateReasons?: string[];
   filterAttenuationFactor: number; // eta_filt = min(1, sqrt(2 * fc * dt))
   metrologyGrade: MetrologyGrade;
   certificationGrade?: MetrologyGrade;
+  /** Clean unprefixed tier title (e.g., 'PRECISION ANALYTICAL (NABL-141 VERIFIED)') */
   metrologyGradeLabel: string;
   gradeDescription: string;
   budgetBreakdown: MetrologyBudgetSource[];
@@ -630,7 +741,24 @@ export interface SavedProjectData {
   axes: CoordinateAxes;
   tracks: Track[];
   graphConfig?: GraphConfig;
+  metrologyProfile?: import('./config/metrologyStandardsProfile').MetrologyStandardsProfile;
+  traceability?: import('./utils/metrologicalTraceability').MetrologicalTraceabilityRecord;
+  ambientEnvironment?: import('./utils/metrologicalTraceability').AmbientRangeEnvironment;
+  provenanceHashes?: import('./utils/provenanceHash').ProvenanceHashRecord;
+  auditTrail?: import('./utils/auditTrail').AuditTrailEntry[];
 }
+
+export type {
+  MetrologicalTraceabilityRecord,
+  AmbientRangeEnvironment,
+  ComputedAmbientPhysics,
+} from './utils/metrologicalTraceability';
+export type { ProvenanceHashRecord } from './utils/provenanceHash';
+export type {
+  AuditActionCategory,
+  AuditTrailEntry,
+  AuditTrailVerificationResult,
+} from './utils/auditTrail';
 
 export type FitType = 'none' | 'linear' | 'parabolic' | 'cubic';
 
@@ -659,6 +787,22 @@ export type DLT11 = [
   number, number, number
 ];
 
+export type DltRejectionCode =
+  | 'UNCALIBRATED_DLT'
+  | 'REPROJ_RESIDUAL'
+  | 'ANTI_PARALLEL_OPPOSING_CAMERAS'
+  | 'SHALLOW_CONVERGENCE'
+  | 'ILL_CONDITIONED'
+  | 'PRINCIPAL_PLANE';
+
+export interface DltRejectionDetail {
+  code: DltRejectionCode;
+  message: string;
+  measuredValue?: number;
+  thresholdValue?: number;
+  unit?: string;
+}
+
 export type TriangulationStatus =
   | 'valid'
   | 'invalid_input'
@@ -677,11 +821,16 @@ export interface RobustTriangulationResult {
   reprojectionRms: number;
   reprojectionMax: number;
   reprojectionMedian: number;
-  conditionMetric: number; // Matrix condition estimate (1.0 = ideal, > 1e6 = ill-conditioned)
-  rayAngleDeg: number; // Intersection angle between optical rays in degrees
+  conditionMetric: number; // Row-normalized matrix condition estimate (1.0 = ideal)
+  rayAngleDeg: number; // Intersection angle between optical rays in degrees (0..180)
+  effectiveConvergenceDeg?: number; // Acute convergence min(theta, 180 - theta) in degrees
+  rayDotProduct?: number; // Signed dot product v_hat_1 . v_hat_2
   valid: boolean;
   status: TriangulationStatus;
   statusMessage?: string;
+  rejectionCode?: DltRejectionCode;
+  rejectionReason?: string;
+  rejectionDetail?: DltRejectionDetail;
 }
 
 export type TemporalInterpMethod = 'pchip' | 'linear' | 'cubic-spline' | 'nearest';

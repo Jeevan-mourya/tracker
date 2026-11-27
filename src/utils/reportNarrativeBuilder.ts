@@ -1,17 +1,52 @@
+/**
+ * @module reportNarrativeBuilder
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room TypeScript Implementation
+ * @standard IS/ISO/IEC 17025:2017 Cl. 7.8.2.1 & 7.8.6; NABL-141 Issue 04; ISO 1151-1; FIPS 180-4
+ * @req REQ-MET-006, REQ-PRV-003
+ * @determinism 100% Deterministic (Bounded Sampling Loops; Modular Angle Unwrap; Live Audit Chain Status)
+ * @units Length: m/mm | Time: s | Velocity: m/s | Accel: m/s^2 | Angle: deg | Energy: J
+ */
 import {
   AnalysisErrorReport,
   AnalysisMode,
+  AmbientRangeEnvironment,
+  AuditTrailEntry,
+  AuditTrailVerificationResult,
   Calibration,
   ClipSettings,
   CoordinateAxes,
   GraphConfig,
+  MetrologicalTraceabilityRecord,
   MetrologyBudgetSource,
   PointStep,
+  ProvenanceHashRecord,
   Track,
   TriangulationConfig,
 } from '../types';
 import type { UnifiedFrameMetadata } from '../video/unifiedFrameSource';
-import { buildMetrologyAuditBudget } from './metrologyErrorEngine';
+import {
+  NABL141_DEFAULT_PROFILE,
+  MetrologyStandardsProfile,
+} from '../config/metrologyStandardsProfile';
+import {
+  DECISION_RULE_17025_STATEMENT,
+  SOFTWARE_CLASSIFICATION_STATEMENT,
+  buildMetrologyAuditBudget,
+  formatMetrologyGradeDisplay,
+  formatNuEff,
+} from './metrologyErrorEngine';
+import {
+  ISO_17025_DISCLOSURES,
+  formatIso17025MethodDeviations,
+} from '../config/appReleaseMeta';
+import {
+  computeAmbientPhysics,
+  evaluateCertificateExpiry,
+  resolveSoundSpeedMps,
+} from './metrologicalTraceability';
+import { formatShortDigest } from './provenanceHash';
+import { verifyAuditTrailIntegrity } from './auditTrail';
 import {
   DEFAULT_GRAPH_CONFIG,
   deriveSixChannelSeries,
@@ -147,7 +182,7 @@ export interface DefenseReportConfig {
   analystNotes: string;
   /** Official Conclusions & Engineering Recommendations (before Sign-Off) */
   conclusionsAndRecommendations?: string;
-  /** Governing References & Standards (one per line, e.g., MIL-HDBK-1763, RCC 253) */
+  /** Governing References & Standards (one per line, e.g., NABL-141 Issue 04, JCGM 100, IS/ISO/IEC 17025:2017) */
   referencesAndStandards?: string;
   /** Optional formal document revision history rows */
   revisionHistory?: ReportRevisionEntry[];
@@ -208,6 +243,13 @@ export interface SelectedTelemetryRow {
 export interface ReportNarrativePackage {
   analysisMode: AnalysisMode;
   analysisModeLabel: string;
+  gravityAxis: 'Y' | 'Z';
+  gravityAxisLabel: string;
+  decisionRuleStatement: string;
+  softwareClassification: string;
+  testItemScopeStatement: string;
+  nonPartialReproductionClause: string;
+  methodDeviationsStatement: string;
   summary: ReportKinematicsSummary | null;
   errorReport: AnalysisErrorReport;
   budgetBreakdown: MetrologyBudgetSource[];
@@ -231,6 +273,7 @@ export interface ReportNarrativePackage {
   section3CalibrationParagraph: string;
   section3ErrorBudgetParagraph: string;
   section3BudgetRows: string[][];
+  section3RotationalBudgetRows: string[][] | null;
   section4KinematicsParagraph: string;
   section4SummaryRows: string[][];
   section4DropTestRows: string[][];
@@ -239,6 +282,45 @@ export interface ReportNarrativePackage {
   section4ClearanceEnvelopeRows: string[][] | null;
   section4MultiTrackRows: string[][] | null;
   section4PlotInterpretation: string;
+  /** Local Cramer (1993) speed of sound (m/s) used for all Mach calculations */
+  soundSpeedMps: number;
+  /** Active versioned metrology standards profile identifier */
+  activeProfileId: string;
+  /** Structured CSIR-NPL traceability, SHA-256 provenance digests & IST audit trail appendix */
+  provenanceAppendix?: {
+    profileLabel: string;
+    traceabilityRows: string[][];
+    provenanceRows: string[][];
+    auditVerification: AuditTrailVerificationResult;
+    auditRows: string[][];
+    certificateExpired: boolean;
+    certificateExpiryNotice: string | null;
+  };
+}
+
+/**
+ * Resolves the actual physical gravity / vertical drop axis from the active camera rig geometry:
+ *   - 2D Planar & 3D Stereo `orthogonal-front-side`: strictly 'Y' (shared vertical axis between Cam 1 & Cam 2,
+ *     even when global NED_Z_DOWN sign convention is selected).
+ *   - 3D Stereo `orthogonal-front-top`, Leica/NED-calibrated DLT, and Monocular 6-DOF:
+ *     'Z' under NED_Z_DOWN, 'Y' under Cartesian Y-up (ENU_Z_UP).
+ */
+export function resolvePhysicalGravityAxis(params: {
+  analysisMode: AnalysisMode;
+  triangulation?: TriangulationConfig;
+  coordConvention?: GraphConfig['coordConvention'];
+}): { axis: 'Y' | 'Z'; label: string } {
+  const { analysisMode, triangulation, coordConvention } = params;
+  if (analysisMode === '2D') {
+    return { axis: 'Y', label: 'Y (2D Planar Vertical)' };
+  }
+  if (analysisMode === '3D' && triangulation?.method === 'orthogonal-front-side') {
+    return { axis: 'Y', label: 'Y (Orthogonal Front-Side Shared Vertical)' };
+  }
+  if (coordConvention === 'NED_Z_DOWN') {
+    return { axis: 'Z', label: 'Z (NED +Z Down Vertical)' };
+  }
+  return { axis: 'Y', label: 'Y (Cartesian Y-Up Vertical)' };
 }
 
 export const DEFAULT_DEFENSE_REPORT_SECTIONS: DefenseReportSectionToggles = {
@@ -267,7 +349,7 @@ export function createDefaultDefenseReportConfig(
     revision: 'Rev 1.0',
     author: 'Optical Metrology Analyst',
     facility: 'Optical Test Range Facility',
-    reviewerName: 'Range Safety Officer',
+    reviewerName: 'Metrology / QA Reviewer',
     testDate: today,
     footerLabel: '',
     organizationLogoDataUrl: '',
@@ -415,12 +497,17 @@ export function computeSixDofAngularRates(steps: PointStep[]): {
   }
 
   const unwrap = (vals: number[]): number[] => {
-    const out: number[] = [vals[0]];
+    const first = Number.isFinite(vals[0]) ? vals[0] : 0;
+    const out: number[] = [first];
     for (let i = 1; i < vals.length; i++) {
-      let diff = vals[i] - vals[i - 1];
-      while (diff > 180) diff -= 360;
-      while (diff < -180) diff += 360;
-      out.push(out[i - 1] + diff);
+      const cur = Number.isFinite(vals[i]) ? vals[i] : out[i - 1];
+      const prev = Number.isFinite(vals[i - 1]) ? vals[i - 1] : out[i - 1];
+      const rawDiff = cur - prev;
+      // O(1) bounded modular wrap onto (-180, 180] — immune to infinite loops on non-finite inputs
+      const diff = Number.isFinite(rawDiff)
+        ? ((((rawDiff + 180) % 360) + 360) % 360) - 180
+        : 0;
+      out.push(out[i - 1] + (diff === -180 && rawDiff > 0 ? 180 : diff));
     }
     return out;
   };
@@ -621,8 +708,13 @@ export function selectPhysicalMilestoneFrames(params: {
 
   // Deduplication fill: if collisions left fewer than desiredCount distinct frames,
   // insert evenly spaced interior midpoint frames until desiredCount is reached.
+  const MAX_SAMPLING_PASSES = 64;
   let fillPass = 1;
-  while (candidates.length < desiredCount && usedFrames.size < endF - startF + 1) {
+  while (
+    fillPass <= MAX_SAMPLING_PASSES &&
+    candidates.length < desiredCount &&
+    usedFrames.size < endF - startF + 1
+  ) {
     const divisions = desiredCount + fillPass;
     let addedInPass = false;
     for (let k = 1; k < divisions && candidates.length < desiredCount; k++) {
@@ -641,6 +733,7 @@ export function selectPhysicalMilestoneFrames(params: {
       for (let f = startF; f <= endF && candidates.length < desiredCount; f++) {
         pushUnique(f, 'Trajectory Frame', 'Intermediate sequence keyframe');
       }
+      break;
     }
     fillPass++;
   }
@@ -815,10 +908,17 @@ export function selectTelemetryTableRows(params: {
         }
       }
       // If rounding caused collisions, fill evenly from untaken indices up to MAX_ROWS
+      const MAX_TABLE_PROBE_ITERATIONS = 10_000;
       let probe = 1;
-      while (idxSet.size < Math.min(MAX_ROWS, steps.length) && probe < steps.length) {
+      let probeIterations = 0;
+      while (
+        probeIterations < MAX_TABLE_PROBE_ITERATIONS &&
+        idxSet.size < Math.min(MAX_ROWS, steps.length) &&
+        probe < steps.length
+      ) {
         idxSet.add(probe);
         probe += Math.max(1, Math.floor(steps.length / MAX_ROWS));
+        probeIterations++;
       }
       for (let f = 1; f < steps.length - 1 && idxSet.size < Math.min(MAX_ROWS, steps.length); f++) {
         idxSet.add(f);
@@ -858,6 +958,11 @@ export function buildReportNarrativePackage(params: {
   testArticle?: ReportTestArticleInfo;
   frameMetaCam1?: UnifiedFrameMetadata | null;
   frameMetaCam2?: UnifiedFrameMetadata | null;
+  metrologyProfile?: MetrologyStandardsProfile | null;
+  traceability?: MetrologicalTraceabilityRecord | null;
+  ambientEnvironment?: AmbientRangeEnvironment | null;
+  provenanceHashes?: ProvenanceHashRecord | null;
+  auditTrail?: AuditTrailEntry[] | null;
 }): ReportNarrativePackage {
   const {
     track,
@@ -872,35 +977,73 @@ export function buildReportNarrativePackage(params: {
     testArticle,
     frameMetaCam1,
     frameMetaCam2,
+    metrologyProfile,
+    traceability,
+    ambientEnvironment,
+    provenanceHashes,
+    auditTrail,
   } = params;
+
+  const activeProfile = metrologyProfile ?? NABL141_DEFAULT_PROFILE;
+  const localSoundSpeedMps = resolveSoundSpeedMps(ambientEnvironment);
+  const ambientPhysics = ambientEnvironment
+    ? computeAmbientPhysics({
+        ambient: ambientEnvironment,
+        traceability: traceability ?? undefined,
+        profile: activeProfile,
+      })
+    : null;
 
   const is3D = analysisMode === '3D' || analysisMode === '6DOF';
   const steps = track?.steps || [];
   const validSteps = steps.filter(isValidKinematicsStep);
   const fps = Math.max(0.001, clip?.fps || 30);
-  const summary = computeTrackSummary(track, fps, is3D);
+
+  const resolvedGravity = resolvePhysicalGravityAxis({
+    analysisMode,
+    triangulation,
+    coordConvention: graphConfig.coordConvention,
+  });
+  const summary = computeTrackSummary(track, fps, is3D, resolvedGravity.axis, localSoundSpeedMps);
+
+  const is3DOrthogonalNoDlt =
+    analysisMode === '3D' &&
+    (triangulation?.method === 'orthogonal-front-side' || triangulation?.method === 'orthogonal-front-top') &&
+    !(triangulation?.dltCam1 && triangulation?.dltCam2);
 
   const analysisModeLabel =
     analysisMode === '6DOF'
       ? 'Monocular 6-DOF Store Separation Photogrammetry'
       : analysisMode === '3D'
-      ? '3D Stereo Photogrammetry (11-Parameter DLT)'
+      ? is3DOrthogonalNoDlt
+        ? `3D Stereo Photogrammetry (${triangulation?.method === 'orthogonal-front-top' ? 'Orthogonal Front-Top' : 'Orthogonal Front-Side'} Dual-Stick)`
+        : '3D Stereo Photogrammetry (11-Parameter DLT)'
       : '2D Planar Optical Kinematics';
 
-  // Run certified metrology error engine on primary channel
-  const primaryVar =
-    graphConfig.varY || (analysisMode === '6DOF' ? 'z' : is3D ? 'z' : 'y');
+  // Strictly route canonical spatial channel by analysisMode — NEVER inherit phantom Roll/Pitch/Yaw for 2D/3D point tracks
+  const canonicalPrimaryVar =
+    analysisMode === '2D'
+      ? 'y'
+      : analysisMode === '3D'
+      ? resolvedGravity.axis === 'Z'
+        ? 'z'
+        : 'y'
+      : 'z';
   const normalizedCtxMode =
     analysisMode === '6DOF' ? '6dof' : analysisMode === '3D' ? '3d_stereo' : '2d';
   const { panel1ErrorReport: errorReport } = deriveSixChannelSeries(
     steps,
-    { ...graphConfig, varY: primaryVar },
+    { ...graphConfig, varY: canonicalPrimaryVar, varX: 't' },
     true,
     {
       analysisMode: normalizedCtxMode,
       calibration,
       triangulation,
       fps,
+      profile: activeProfile,
+      traceability: traceability ?? undefined,
+      ambientEnvironment: ambientEnvironment ?? undefined,
+      soundSpeedMps: localSoundSpeedMps,
     }
   );
 
@@ -961,7 +1104,7 @@ export function buildReportNarrativePackage(params: {
     triangulation?.syncConfig?.subFrameResidualSec ??
     undefined;
 
-  // ---------------- SECTION 1.0: EXECUTIVE SUMMARY & CERTIFICATION VERDICT ----------------
+  // ---------------- SECTION 1.0: EXECUTIVE SUMMARY & NABL-141 CONFORMITY VERDICT ----------------
   const durationStr = summary ? `${summary.deltaTime.toFixed(4)} s` : '0.0000 s';
   const dispStr = summary ? `${summary.totalDisplacement.toFixed(4)} m` : '0.0000 m';
   const maxVStr = summary ? `${summary.maxVelocity.toFixed(3)} m/s` : '0.000 m/s';
@@ -970,7 +1113,25 @@ export function buildReportNarrativePackage(params: {
       ? `reaching a peak resultant speed of ${maxVStr} at t = ${peakVelocityTimeSec.toFixed(4)} s (Frame ${peakVelocityFrame})`
       : `recording a peak resultant speed of ${maxVStr}`;
 
-  const gradeHeadline = `Grade ${errorReport.metrologyGrade} (${errorReport.metrologyGradeLabel}) | Overall Accuracy: ${errorReport.overallAccuracyPct.toFixed(2)}% | Span-Normalized NRMSE: ${errorReport.rmsErrorPct.toFixed(3)}% | 2-Sigma Bound: +/-${errorReport.p95ErrorPct.toFixed(3)}%`;
+  const gradeDisplayStr = formatMetrologyGradeDisplay(
+    errorReport.metrologyGrade,
+    errorReport.metrologyGradeLabel
+  );
+  const nuEffStr = formatNuEff(errorReport.effectiveDegreesOfFreedom);
+  const kStr = (errorReport.coverageFactorK ?? 2.0).toFixed(2);
+  const u9545MmStr = `${((errorReport.expandedUncertaintyAbs ?? errorReport.absoluteRMSE * 2) * 1000).toFixed(2)} mm`;
+  const guardBandStr = errorReport.guardBandStatus || 'CONFORMING';
+
+  const accuracySummaryClause = errorReport.isMicroDisplacementRegime
+    ? `U_95.45 = +/-${u9545MmStr} (k = ${kStr}, nu_eff = ${nuEffStr}) | Span NRMSE: N/A (Micro-Displacement Regime, S < 0.10 m)`
+    : `Overall Accuracy: ${errorReport.overallAccuracyPct.toFixed(2)}% | NRMSE: ${errorReport.rmsErrorPct.toFixed(3)}% | U_95.45 = +/-${u9545MmStr} (+/-${errorReport.p95ErrorPct.toFixed(3)}%, k = ${kStr}, nu_eff = ${nuEffStr})`;
+
+  const sixDofSplitBanner =
+    analysisMode === '6DOF' && errorReport.translationalReport && errorReport.rotationalReport
+      ? ` | Trans: Grade ${errorReport.translationalReport.grade} (+/-${(errorReport.translationalReport.expandedUncertainty9545 * 1000).toFixed(2)} mm) | Rot: Grade ${errorReport.rotationalReport.grade} (+/-${errorReport.rotationalReport.expandedUncertainty9545.toFixed(2)} deg)`
+      : '';
+
+  const gradeHeadline = `${gradeDisplayStr} | Conformity (17025 Cl. 7.8.6): ${guardBandStr} | ${accuracySummaryClause}${sixDofSplitBanner}`;
 
   const sec1P1 =
     steps.length > 0
@@ -981,11 +1142,13 @@ export function buildReportNarrativePackage(params: {
         }`
       : `This technical report documents the optical metrology configuration for "${track.name}" under ${analysisModeLabel}. No tracked coordinate steps were recorded in the active track at the time of export.`;
 
-  const sec1P2 = `Range Safety Metrology Certification evaluated the trajectory against RCC 253 / ITTC uncertainty standards, achieving an Overall Accuracy of ${errorReport.overallAccuracyPct.toFixed(2)}% with a Span-Normalized NRMSE of ${errorReport.rmsErrorPct.toFixed(3)}% and a 2-Sigma confidence bound of +/-${errorReport.p95ErrorPct.toFixed(3)}% (Classification: GRADE ${errorReport.metrologyGrade} - ${errorReport.metrologyGradeLabel}).${
-    errorReport.worstFrameIndex >= 0
-      ? ` Maximum instantaneous frame error occurred at Frame ${errorReport.worstFrameIndex} (${errorReport.maxErrorPct.toFixed(3)}%).`
-      : ''
-  }`;
+  const sec1P2 = errorReport.isMicroDisplacementRegime
+    ? `NABL-141 Issue 04 / JCGM 100 (GUM) uncertainty evaluation assessed the trajectory in the Micro-Displacement Regime (spatial span S < 0.10 m; Span NRMSE: N/A (Micro-Displacement Regime)), yielding an expanded uncertainty U_95.45 = +/-${u9545MmStr} (k_95.45 = ${kStr}, Welch-Satterthwaite nu_eff = ${nuEffStr}), Classification: ${gradeDisplayStr}, and IS/ISO/IEC 17025:2017 Clause 7.8.6 Guard-Band Conformity: ${guardBandStr}. ${DECISION_RULE_17025_STATEMENT}`
+    : `NABL-141 Issue 04 / JCGM 100 (GUM) uncertainty evaluation achieved an Overall Accuracy of ${errorReport.overallAccuracyPct.toFixed(2)}% with a Span-Normalized NRMSE of ${errorReport.rmsErrorPct.toFixed(3)}% and an expanded uncertainty U_95.45 = +/-${u9545MmStr} (+/-${errorReport.p95ErrorPct.toFixed(3)}%, k_95.45 = ${kStr}, Welch-Satterthwaite nu_eff = ${nuEffStr}), Classification: ${gradeDisplayStr}, and IS/ISO/IEC 17025:2017 Clause 7.8.6 Guard-Band Conformity: ${guardBandStr}.${
+        errorReport.worstFrameIndex >= 0
+          ? ` Maximum instantaneous channel error occurred at Frame ${errorReport.worstFrameIndex} (${errorReport.maxErrorPct.toFixed(3)}%).`
+          : ''
+      } ${DECISION_RULE_17025_STATEMENT}`;
 
   // ---------------- SECTION 2.0: TEST CONFIGURATION & INSTRUMENTATION ----------------
   const filterCfg = graphConfig.filterConfig ?? {
@@ -1021,6 +1184,7 @@ export function buildReportNarrativePackage(params: {
 
   const section2ConfigRows: string[][] = [
     ['Analysis Mode', analysisModeLabel],
+    ['Software Classification', SOFTWARE_CLASSIFICATION_STATEMENT],
     ['Primary Media Source (Cam 1)', `${cam1File} (${cam1Fmt}, ${cam1Res}, ${cam1Depth}-bit)`],
     ['Sensor Capture Rate (Cam 1)', `${clip.fps.toLocaleString()} fps (dt = ${(1 / fps).toExponential(4)} s)`],
     [
@@ -1058,9 +1222,38 @@ export function buildReportNarrativePackage(params: {
   }
 
   section2ConfigRows.push(
+    ['Metrology Standards Profile', `${activeProfile.profileId} (${activeProfile.displayName}, v${activeProfile.version})`],
     ['Signal Conditioning Filter', filterDesc],
-    ['Coordinate & Sign Convention', `${graphConfig.coordConvention || 'NED_Z_DOWN'} | ${signSummary}`]
+    ['Active Physical Gravity Axis', resolvedGravity.label],
+    [
+      'Coordinate & Sign Convention',
+      analysisMode === '6DOF'
+        ? `${graphConfig.coordConvention || 'NED_Z_DOWN'} | Ref Frame: ${graphConfig.referenceFrameMode || 'M_wrt_L'} | ${signSummary}`
+        : `${graphConfig.coordConvention || 'ENU_Z_UP'} | ${signSummary}`,
+    ],
+    [
+      'Local Speed of Sound a(T, P, RH)',
+      ambientEnvironment
+        ? `${localSoundSpeedMps.toFixed(2)} m/s (T=${ambientEnvironment.ambientTempC.toFixed(1)} deg C, P=${ambientEnvironment.ambientPressureHpa.toFixed(1)} hPa, RH=${ambientEnvironment.relativeHumidityPct.toFixed(0)}%, Cramer 1993)`
+        : `${localSoundSpeedMps.toFixed(2)} m/s (Standard Atmosphere 20 deg C, 1013.25 hPa, 0% RH)`,
+    ]
   );
+
+  if (ambientPhysics) {
+    section2ConfigRows.push([
+      'Thermal Scale Correction (Non-Mutating)',
+      `L0=${ambientPhysics.nominalLengthM.toFixed(4)} m -> L_eff=${ambientPhysics.effectiveLengthM.toFixed(6)} m (${ambientPhysics.thermalCorrectionMm >= 0 ? '+' : ''}${ambientPhysics.thermalCorrectionMm.toFixed(4)} mm, ${ambientPhysics.thermalCorrectionPpm >= 0 ? '+' : ''}${ambientPhysics.thermalCorrectionPpm.toFixed(1)} ppm)`,
+    ]);
+  }
+  if (traceability) {
+    const expiry = evaluateCertificateExpiry(traceability);
+    section2ConfigRows.push([
+      'CSIR-NPL / NABL Certificate',
+      `${traceability.certificateNumber} (${traceability.issuingLaboratory}) | Due: ${traceability.calibrationDueDateIso}${
+        expiry.certificateExpired ? ` [EXPIRED ${expiry.daysPastExpiry}d]` : ' [VALID]'
+      }`,
+    ]);
+  }
 
   const section2Paragraph = `Optical imagery was acquired from "${cam1File}" (${cam1Fmt}, ${cam1Res}, ${cam1Depth}-bit sensor quantization) and analyzed across Frames ${clip.startFrame} through ${clip.endFrame} at a physical sensor rate of ${clip.fps.toLocaleString()} fps.${
     irigOriginIso
@@ -1070,31 +1263,33 @@ export function buildReportNarrativePackage(params: {
             : ''
         }.`
       : ''
-  } Coordinate derivatives were processed using ${filterDesc} under the ${graphConfig.coordConvention || 'NED_Z_DOWN'} aerospace sign convention.`;
+  } Coordinate derivatives were processed using ${filterDesc} with physical vertical gravity bound to ${resolvedGravity.label}.`;
 
-  // ---------------- SECTION 3.0: CALIBRATION & ERROR BUDGET ----------------
+  // ---------------- SECTION 3.0: CALIBRATION & NABL-141 GUM ERROR BUDGET ----------------
   let section3CalibrationParagraph: string;
   if (analysisMode === '3D' && triangulation) {
-    const meanResMm = ((triangulation.meanResidualMeters ?? 0) * 1000).toFixed(3);
-    section3CalibrationParagraph = `Spatial 3D reconstruction employed ${triangulation.method} stereo triangulation across a calibrated camera baseline of ${triangulation.baselineMeters.toFixed(3)} m and convergence angle of ${triangulation.convergenceAngleDeg.toFixed(2)} deg. Camera 1 and Camera 2 spatial scales were calibrated to ${triangulation.pixelsPerMeterCam1.toFixed(2)} px/m and ${triangulation.pixelsPerMeterCam2.toFixed(2)} px/m respectively, yielding a mean triangulation ray-skew residual of ${meanResMm} mm.${
-      triangulation.dltCam1 && triangulation.dltCam2
+    const meanResMm = (errorReport.meanTriangulationSkewMm ?? (triangulation.meanResidualMeters ?? 0) * 1000).toFixed(3);
+    section3CalibrationParagraph = `Spatial 3D reconstruction employed ${triangulation.method} stereo triangulation across a calibrated camera baseline of ${triangulation.baselineMeters.toFixed(3)} m and convergence angle of ${triangulation.convergenceAngleDeg.toFixed(2)} deg. Camera 1 and Camera 2 spatial scales were calibrated to ${triangulation.pixelsPerMeterCam1.toFixed(2)} px/m and ${triangulation.pixelsPerMeterCam2.toFixed(2)} px/m respectively, yielding a mean ${errorReport.isDltCalibrated ? 'triangulation ray-skew residual' : 'shared-axis metric parity RMS'} of ${meanResMm} mm.${
+      errorReport.isDltCalibrated
         ? ' Full 11-parameter Hartley-normalized Direct Linear Transformation (DLT) projection matrices were active for both camera views.'
-        : ''
+        : ' Orthogonal Dual-Stick scaling operated without empirical 11-parameter DLT matrices (maximum certification grade capped at Grade B per NABL-141 policy; per-frame epipolar Res (px) reported as N/A).'
     }`;
   } else if (analysisMode === '6DOF') {
     section3CalibrationParagraph = `Monocular 6-DOF pose estimation solved rigid-body translation and Euler attitude [Roll, Pitch, Yaw] via Levenberg-Marquardt Perspective-n-Point (PnP) optimization over surveyed Leica ACS fiducial groups (Aircraft A1-A6, Launcher L7-L14, Store/Missile M15-M29), followed by SE(3) relative frame transformation (${graphConfig.referenceFrameMode || 'M_wrt_L'}) to cancel camera vibration and mount jitter.`;
   } else {
-    const worldLen = calibration.worldLength ?? 1.0;
+    const worldLen = calibration.worldLength ?? calibration.realLength ?? 1.0;
     const ppm = calibration.pixelsPerMeter ?? calibration.scale ?? 1.0;
     const axisAngle = axes.angle ?? 0;
     section3CalibrationParagraph = `Planar metric calibration was established using a ${worldLen.toFixed(4)} m reference scale stick spanning ${Math.hypot(
       calibration.pointB.x - calibration.pointA.x,
       calibration.pointB.y - calibration.pointA.y
-    ).toFixed(2)} pixels (${ppm.toFixed(2)} px/m). The Cartesian coordinate origin was placed at (${axes.origin.x.toFixed(1)}, ${axes.origin.y.toFixed(1)}) px with an axis tilt angle of ${axisAngle.toFixed(2)} deg.`;
+    ).toFixed(2)} pixels (${ppm.toFixed(2)} px/m). The Cartesian coordinate origin was placed at (${axes.origin.x.toFixed(1)}, ${axes.origin.y.toFixed(1)}) px with an axis tilt angle of ${axisAngle.toFixed(2)} deg.${
+      errorReport.lensDistortionNotice ? ` ${errorReport.lensDistortionNotice}` : ' Brown-Conrady radial lens distortion correction was active (u_dist = 0).'
+    }`;
   }
 
   const dominantText = dominantErrorSource
-    ? `The dominant contributor to the root-sum-square (RSS) uncertainty budget was "${dominantErrorSource.sourceLabel || dominantErrorSource.name}", accounting for ${dominantErrorSource.sharePct.toFixed(1)}% of total variance (${dominantErrorSource.contributionPct.toFixed(3)}% relative error; ${dominantErrorSource.absoluteValueStr}).`
+    ? `The dominant contributor to the NABL-141 / JCGM 100 bottom-up RSS uncertainty budget was "${dominantErrorSource.sourceLabel || dominantErrorSource.name}", accounting for ${dominantErrorSource.sharePct.toFixed(1)}% of combined variance (${dominantErrorSource.absoluteValueStr}).`
     : 'All uncertainty budget components remained within nominal optical tolerances.';
 
   const outlierText =
@@ -1102,15 +1297,48 @@ export function buildReportNarrativePackage(params: {
       ? ` Statistical screening flagged ${outlierFrames.length} frame(s) exceeding the 2-Sigma envelope (Frames: ${outlierFrames.slice(0, 8).join(', ')}${outlierFrames.length > 8 ? ', ...' : ''}).`
       : ' Zero frames exceeded the 2-Sigma statistical outlier threshold.';
 
-  const section3ErrorBudgetParagraph = `${dominantText} Across all ${errorReport.sampleCount} evaluated samples, span-normalized NRMSE measured ${errorReport.rmsErrorPct.toFixed(3)}% (absolute RMSE = ${errorReport.absoluteRMSE.toFixed(4)} ${errorReport.unit}, noise-bandwidth attenuation eta = ${errorReport.filterAttenuationFactor.toFixed(3)}). Worst-case instantaneous error occurred at Frame ${errorReport.worstFrameIndex} (MAX Error = ${errorReport.maxErrorPct.toFixed(3)}%).${outlierText}`;
+  const sixDofRotClause =
+    analysisMode === '6DOF' && errorReport.rotationalReport
+      ? ` Separately evaluated 6-DOF rotational uncertainty measured u_c = ${errorReport.rotationalReport.combinedStandardUncertainty.toFixed(3)} deg (U_95.45 = +/-${errorReport.rotationalReport.expandedUncertainty9545.toFixed(3)} deg, k = ${errorReport.rotationalReport.coverageFactorK.toFixed(2)}, nu_eff = ${formatNuEff(errorReport.rotationalReport.effectiveDegreesOfFreedom)}, Rotational Grade ${errorReport.rotationalReport.grade}).`
+      : '';
 
-  const section3BudgetRows: string[][] = budgetBreakdown.map((src) => [
-    src.sourceLabel || src.name,
-    `${src.contributionPct.toFixed(3)}%`,
-    src.absoluteValueStr,
-    `${src.sharePct.toFixed(1)}%`,
-    src.description,
-  ]);
+  const derivBoundsClause = errorReport.derivativeBounds
+    ? ` Separate filter-attenuated derivative bounds (eta = ${errorReport.derivativeBounds.etaFilt.toFixed(3)}) are sigma_v = +/-${errorReport.derivativeBounds.sigmaVelocityMps.toFixed(3)} m/s and sigma_a = +/-${errorReport.derivativeBounds.sigmaAccelMps2.toFixed(2)} m/s^2 (excluded from positional RSS).`
+    : '';
+
+  const section3ErrorBudgetParagraph = `${dominantText} Across ${errorReport.sampleCount} valid samples (${(errorReport.validFramePct ?? 100).toFixed(1)}% valid), combined standard uncertainty measured u_c = ${(errorReport.absoluteRMSE * 1000).toFixed(3)} mm with Welch-Satterthwaite effective degrees of freedom nu_eff = ${nuEffStr}, Student's t coverage factor k_95.45 = ${kStr}, and expanded uncertainty U_95.45 = +/-${u9545MmStr} (${
+    errorReport.isMicroDisplacementRegime
+      ? 'Span NRMSE: N/A (Micro-Displacement Regime)'
+      : `Span-Normalized NRMSE = ${errorReport.rmsErrorPct.toFixed(3)}%`
+  }).${sixDofRotClause}${derivBoundsClause}${outlierText} ${DECISION_RULE_17025_STATEMENT}`;
+
+  const formatGumRow = (src: MetrologyBudgetSource): string[] => {
+    const uType = src.uncertaintyType || 'Type B';
+    const dist = src.distribution || 'Normal';
+    const divStr =
+      src.divisor !== undefined && Math.abs(src.divisor - Math.sqrt(3)) < 0.01
+        ? 'sqrt(3)'
+        : src.divisor !== undefined && Math.abs(src.divisor - Math.sqrt(6)) < 0.01
+        ? 'sqrt(6)'
+        : (src.divisor ?? 1).toFixed(2).replace(/\.00$/, '');
+    const ciStr = (src.sensitivityCoeff ?? 1).toFixed(2).replace(/\.00$/, '');
+    const nuStr = formatNuEff(src.degreesOfFreedom);
+    return [
+      src.sourceLabel || src.name,
+      `${uType} / ${dist} (${divStr})`,
+      ciStr,
+      src.absoluteValueStr,
+      nuStr,
+      `${src.sharePct.toFixed(1)}%`,
+      src.description,
+    ];
+  };
+
+  const section3BudgetRows: string[][] = budgetBreakdown.map(formatGumRow);
+  const section3RotationalBudgetRows: string[][] | null =
+    analysisMode === '6DOF' && errorReport.rotationalReport && errorReport.rotationalReport.budgetBreakdown.length > 0
+      ? errorReport.rotationalReport.budgetBreakdown.map(formatGumRow)
+      : null;
 
   // Optional Table 2.2: Test Article & Drop/Release Conditions
   const section2TestArticleRows: string[][] | null = (() => {
@@ -1189,7 +1417,7 @@ export function buildReportNarrativePackage(params: {
       .filter((v): v is number => v !== undefined && Number.isFinite(v));
     const as = validSteps.map((s) => s.a).filter((v): v is number => v !== undefined && Number.isFinite(v));
     const gForces = as.map((a) => Math.abs(a) / 9.80665);
-    const machs = vs.map((v) => Math.abs(v) / 343.0);
+    const machs = vs.map((v) => Math.abs(v) / localSoundSpeedMps);
     const kes = vs.map((v) => 0.5 * massKg * v * v);
 
     const pushRow = (label: string, stats: [string, string, string, string]) => {
@@ -1216,7 +1444,10 @@ export function buildReportNarrativePackage(params: {
     const lastA = typeof lastValid.a === 'number' && Number.isFinite(lastValid.a) ? lastValid.a : null;
     const lastV = typeof lastValid.v === 'number' && Number.isFinite(lastValid.v) ? lastValid.v : null;
     pushRow('Load Factor (G)', finiteStats(gForces, 2, lastA !== null ? Math.abs(lastA) / 9.80665 : null));
-    pushRow('Mach Number (a = 343 m/s)', finiteStats(machs, 3, lastV !== null ? Math.abs(lastV) / 343.0 : null));
+    pushRow(
+      `Mach Number (a = ${localSoundSpeedMps.toFixed(2)} m/s)`,
+      finiteStats(machs, 3, lastV !== null ? Math.abs(lastV) / localSoundSpeedMps : null)
+    );
     pushRow(`Kinetic Energy KE (J, m=${massKg.toFixed(2)} kg)`, finiteStats(kes, 2, lastV !== null ? 0.5 * massKg * lastV * lastV : null));
 
     // Table 4.2: Defense Drop-Test & Ballistic Performance Metrics
@@ -1249,20 +1480,32 @@ export function buildReportNarrativePackage(params: {
         ? ` (${summary.rejectedStepCount ?? 0} rejected, ${summary.monocularStepCount ?? 0} monocular-only)`
         : ' (100% valid)';
 
+    const activeDropDisp =
+      resolvedGravity.axis === 'Z' && summary.displacementZ !== undefined
+        ? summary.displacementZ
+        : summary.displacementY;
+    const activeDropMag = Math.abs(activeDropDisp);
+    const activeVertAccel =
+      resolvedGravity.axis === 'Z' && summary.meanAz !== undefined
+        ? summary.meanAz
+        : summary.meanAy;
+    const activeDeltaPe = massKg * 9.80665 * activeDropMag;
+
     section4DropTestRows.push(
       ['Time of Flight / Observation Window', `${summary.deltaTime.toFixed(4)} s (t0 = ${t0.toFixed(4)} s to t_end = ${tEnd.toFixed(4)} s)`],
       ['Valid Kinematic Samples', `${validSteps.length} of ${steps.length} frames${qualityNote}`],
+      ['Active Physical Gravity Axis', resolvedGravity.label],
       [
         'Vertical Drop / Elevation Excursion',
-        `${(summary.dropHeight ?? Math.abs(summary.displacementY)).toFixed(4)} m (dY = ${summary.displacementY.toFixed(4)} m${
-          summary.displacementZ !== undefined ? `, dZ = ${summary.displacementZ.toFixed(4)} m` : ''
-        })`,
+        `${activeDropMag.toFixed(4)} m [Axis ${resolvedGravity.axis}: d${resolvedGravity.axis} = ${activeDropDisp.toFixed(4)} m]`,
       ],
       [
         'Horizontal Downrange / Lateral Drift',
-        `dX = ${summary.displacementX.toFixed(4)} m${
-          summary.displacementZ !== undefined ? ` | Cross/Depth dZ = ${summary.displacementZ.toFixed(4)} m` : ''
-        }`,
+        resolvedGravity.axis === 'Z'
+          ? `dX = ${summary.displacementX.toFixed(4)} m | Crossrange dY = ${summary.displacementY.toFixed(4)} m`
+          : `dX = ${summary.displacementX.toFixed(4)} m${
+              summary.displacementZ !== undefined ? ` | Depth/Cross dZ = ${summary.displacementZ.toFixed(4)} m` : ''
+            }`,
       ],
       [
         'Total Path Length & Net Displacement',
@@ -1292,11 +1535,11 @@ export function buildReportNarrativePackage(params: {
       ],
       [
         'Measured Mean Vertical Accel vs. 1g',
-        `${(summary.effectiveVerticalAccelMps2 ?? summary.meanAy).toFixed(3)} m/s^2 (Ref g = 9.80665 m/s^2, |Delta| = ${Math.abs(Math.abs(summary.effectiveVerticalAccelMps2 ?? summary.meanAy) - 9.80665).toFixed(3)} m/s^2)`,
+        `A${resolvedGravity.axis.toLowerCase()} = ${activeVertAccel.toFixed(3)} m/s^2 [Axis ${resolvedGravity.axis}] (Ref g = 9.80665 m/s^2, |Delta| = ${Math.abs(Math.abs(activeVertAccel) - 9.80665).toFixed(3)} m/s^2)`,
       ],
       [
-        'Peak Mach Number (ISA Sea-Level)',
-        `Mach ${(summary.machNumber ?? summary.maxVelocity / 343).toFixed(3)} (a = 343.0 m/s)`,
+        ambientEnvironment ? 'Peak Mach Number (Local Cramer 1993)' : 'Peak Mach Number (Std. Atmosphere)',
+        `Mach ${(summary.machNumber ?? summary.maxVelocity / localSoundSpeedMps).toFixed(3)} (a = ${localSoundSpeedMps.toFixed(2)} m/s)`,
       ],
       [
         'Kinetic Energy (Release / Peak / Terminal)',
@@ -1304,7 +1547,7 @@ export function buildReportNarrativePackage(params: {
       ],
       [
         'Gravitational Potential Drop & Peak Momentum',
-        `Delta PE = ${(summary.potentialEnergyChange ?? massKg * 9.80665 * Math.abs(summary.displacementY)).toFixed(2)} J | Peak Momentum p = ${(summary.peakMomentum ?? massKg * summary.maxVelocity).toFixed(2)} kg*m/s`,
+        `Delta PE (${resolvedGravity.axis}) = ${activeDeltaPe.toFixed(2)} J | Peak Momentum p = ${(summary.peakMomentum ?? massKg * summary.maxVelocity).toFixed(2)} kg*m/s`,
       ]
     );
   }
@@ -1491,7 +1734,7 @@ export function buildReportNarrativePackage(params: {
     const populated = allTracks.filter((t) => t.steps && t.steps.length > 0);
     if (populated.length <= 1) return null;
     return populated.map((t) => {
-      const s = computeTrackSummary(t, fps, is3D);
+      const s = computeTrackSummary(t, fps, is3D, resolvedGravity.axis, localSoundSpeedMps);
       if (!s) {
         return [t.name, '0', '--', '--', '--', '--', '--'];
       }
@@ -1507,11 +1750,94 @@ export function buildReportNarrativePackage(params: {
     });
   })();
 
-  const section4PlotInterpretation = `The Publication-Light plots below depict the physical trajectory, multi-view spatial geometry, and kinematic response of "${track.name}" plotted on calibrated white-paper axes. All plotted series incorporate the active ${filterDesc} conditioning and reflect the certified +/-${errorReport.p95ErrorPct.toFixed(3)}% (2-Sigma) measurement confidence envelope.`;
+  const section4PlotInterpretation = `The Publication-Light plots below depict the physical trajectory, multi-view spatial geometry, and kinematic response of "${track.name}" plotted on calibrated white-paper axes. All plotted series incorporate the active ${filterDesc} conditioning and reflect the NABL-141 expanded uncertainty U_95.45 = +/-${u9545MmStr} (k = ${kStr}, nu_eff = ${nuEffStr}).`;
+
+  // Build Provenance, CSIR-NPL Traceability & IST Audit Trail Appendix
+  const auditList = auditTrail ?? [];
+  const auditVerification = verifyAuditTrailIntegrity(auditList);
+  const traceabilityRows: string[][] = [];
+  if (traceability) {
+    const expiry = evaluateCertificateExpiry(traceability);
+    traceabilityRows.push(
+      ['Calibration Artifact', `${traceability.artifactName} (S/N: ${traceability.artifactSerialNumber})`],
+      ['CSIR-NPL / NABL Certificate No.', `${traceability.certificateNumber} | Lab: ${traceability.issuingLaboratory}`],
+      [
+        'Calibration Validity Window',
+        `Cal: ${traceability.calibrationDateIso} | Due: ${traceability.calibrationDueDateIso} | Test: ${traceability.testDateIso}`,
+      ],
+      [
+        'Certificate Expiry Status',
+        expiry.certificateExpired
+          ? `EXPIRED (${expiry.daysPastExpiry} days overdue; max grade capped at Grade ${activeProfile.expiryCapGrade})`
+          : `VALID (due ${traceability.calibrationDueDateIso})`,
+      ],
+      [
+        'Certified Uncertainty & Nominal L0',
+        `L0 = ${traceability.nominalLengthM.toFixed(4)} m at 20.0 deg C | U_cert = +/-${traceability.expandedUncertaintyMm.toFixed(3)} mm (k = ${traceability.coverageFactorK.toFixed(2)}) | Material: ${traceability.scaleBarMaterial}`,
+      ]
+    );
+  }
+  if (ambientEnvironment && ambientPhysics) {
+    traceabilityRows.push(
+      [
+        'Ambient Range Conditions',
+        `T = ${ambientEnvironment.ambientTempC.toFixed(2)} deg C (+/-${ambientEnvironment.tempUncertaintyHalfWidthC.toFixed(2)} deg C), P = ${ambientEnvironment.ambientPressureHpa.toFixed(2)} hPa, RH = ${ambientEnvironment.relativeHumidityPct.toFixed(1)}%`,
+      ],
+      [
+        'Local Speed of Sound a(T, P, RH)',
+        `${ambientPhysics.soundSpeedMps.toFixed(2)} m/s (Cramer 1993 / Davis 1992 moist-air model)`,
+      ],
+      [
+        'Active Thermal Scale Correction',
+        `alpha = ${(ambientPhysics.alphaPerDegC * 1e6).toFixed(2)} ppm/deg C | L_eff = ${ambientPhysics.effectiveLengthM.toFixed(6)} m (${ambientPhysics.thermalCorrectionMm >= 0 ? '+' : ''}${ambientPhysics.thermalCorrectionMm.toFixed(4)} mm, ${ambientPhysics.thermalCorrectionPpm >= 0 ? '+' : ''}${ambientPhysics.thermalCorrectionPpm.toFixed(1)} ppm) | u_dT = ${ambientPhysics.residualThermalStdUncertaintyMmPerM.toFixed(4)} mm/m`,
+      ]
+    );
+  }
+
+  const provenanceRows: string[][] = [];
+  if (provenanceHashes?.cam1VideoSha256) {
+    provenanceRows.push([
+      `Camera 1 Media (${provenanceHashes.cam1VideoFilename || cam1File})`,
+      provenanceHashes.cam1VideoSha256,
+    ]);
+  }
+  if (provenanceHashes?.cam2VideoSha256) {
+    provenanceRows.push([
+      `Camera 2 Media (${provenanceHashes.cam2VideoFilename || 'Cam 2'})`,
+      provenanceHashes.cam2VideoSha256,
+    ]);
+  }
+  if (provenanceHashes?.projectCanonicalSha256) {
+    provenanceRows.push(['Canonical Project State Digest', provenanceHashes.projectCanonicalSha256]);
+  }
+  if (provenanceHashes?.lastExportCsvSha256) {
+    provenanceRows.push(['Last Certified CSV Digest', provenanceHashes.lastExportCsvSha256]);
+  }
+  if (provenanceHashes?.lastExportPdfSha256) {
+    provenanceRows.push(['Previous Certified PDF Digest', provenanceHashes.lastExportPdfSha256]);
+  }
+
+  const auditRows: string[][] = auditList.map((e) => [
+    String(e.seq),
+    e.istTimestamp,
+    e.analystId,
+    e.category,
+    e.summary,
+    formatShortDigest(e.entryHashSha256),
+  ]);
+
+  const methodDeviationsStatement = formatIso17025MethodDeviations(errorReport, triangulation);
 
   return {
     analysisMode,
     analysisModeLabel,
+    gravityAxis: resolvedGravity.axis,
+    gravityAxisLabel: resolvedGravity.label,
+    decisionRuleStatement: DECISION_RULE_17025_STATEMENT,
+    softwareClassification: SOFTWARE_CLASSIFICATION_STATEMENT,
+    testItemScopeStatement: ISO_17025_DISCLOSURES.testItemScopeStatement,
+    nonPartialReproductionClause: ISO_17025_DISCLOSURES.nonPartialReproductionClause,
+    methodDeviationsStatement,
     summary,
     errorReport,
     budgetBreakdown,
@@ -1534,6 +1860,7 @@ export function buildReportNarrativePackage(params: {
     section3CalibrationParagraph,
     section3ErrorBudgetParagraph,
     section3BudgetRows,
+    section3RotationalBudgetRows,
     section4KinematicsParagraph,
     section4SummaryRows,
     section4DropTestRows,
@@ -1542,5 +1869,16 @@ export function buildReportNarrativePackage(params: {
     section4ClearanceEnvelopeRows,
     section4MultiTrackRows,
     section4PlotInterpretation,
+    soundSpeedMps: localSoundSpeedMps,
+    activeProfileId: activeProfile.profileId,
+    provenanceAppendix: {
+      profileLabel: `${activeProfile.profileId} (${activeProfile.displayName}, v${activeProfile.version})`,
+      traceabilityRows,
+      provenanceRows,
+      auditVerification,
+      auditRows,
+      certificateExpired: Boolean(errorReport.certificateExpired),
+      certificateExpiryNotice: errorReport.certificateExpiryNotice ?? null,
+    },
   };
 }

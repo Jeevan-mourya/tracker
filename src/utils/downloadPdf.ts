@@ -644,7 +644,7 @@ export async function downloadUserManualPDF(): Promise<void> {
     // SAVE AND TRIGGER DOWNLOAD
     // =========================================================================
     const pdfBytes = await pdfDoc.save();
-    const blob = new Blob([pdfBytes as unknown as BlobPart], { type: 'application/pdf' });
+    const blob = new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' });
     const blobUrl = URL.createObjectURL(blob);
 
     const fileName = 'Tracker_Video_Analysis_User_Manual.pdf';

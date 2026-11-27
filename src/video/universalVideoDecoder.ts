@@ -1473,7 +1473,8 @@ export async function loadUniversalVideoFile(
   if (typeof window !== 'undefined' && window.electronVideoBridge?.transcodeOrDecodeFile) {
     try {
       onProgress?.(5, `Decoding ${magic.container} (${magic.detectedFourCC}) via Desktop FFmpeg Bridge...`);
-      const filePath = (file as any).path as string | undefined;
+      const electronFile = file as File & { path?: string };
+      const filePath = typeof electronFile.path === 'string' ? electronFile.path : undefined;
       const inputPayload = filePath ? filePath : await file.arrayBuffer();
       const bridgeRes = await window.electronVideoBridge.transcodeOrDecodeFile(
         inputPayload,
@@ -1504,11 +1505,12 @@ export async function loadUniversalVideoFile(
       if (bridgeRes.error) {
         return buildBrowserCodecRejection(file.name, magic, `Desktop FFmpeg Bridge error: ${bridgeRes.error}`);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : 'Unknown error';
       return buildBrowserCodecRejection(
         file.name,
         magic,
-        `Desktop FFmpeg Bridge failed: ${err?.message || 'Unknown error'}`
+        `Desktop FFmpeg Bridge failed: ${errMsg}`
       );
     }
   }

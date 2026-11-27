@@ -589,7 +589,7 @@ describe('Advanced Six-Channel Motion-Analysis Graphing & Position-to-Distance E
       }
     );
 
-    expect(csv).toContain('# CERTIFIED DEFENSE TELEMETRY');
+    expect(csv).toContain('# NABL-141 ISSUE 04 / JCGM 100 (GUM) CERTIFIED OPTICAL TELEMETRY EXPORT');
     expect(csv).toContain('# 6-DOF Sign & Direction Matrix:');
     expect(csv).toContain('X|+|:');
 

@@ -336,7 +336,7 @@ describe('Final Defense Metrology & Range Safety Certification (Covariance, Virt
       'ms'
     );
 
-    expect(csvFin).toContain('# CERTIFIED DEFENSE TELEMETRY & RANGE SAFETY METROLOGY EXPORT');
+    expect(csvFin).toContain('# NABL-141 ISSUE 04 / JCGM 100 (GUM) CERTIFIED OPTICAL TELEMETRY EXPORT');
     expect(csvFin).toContain('# Active Workspace Mode: 6DOF');
     expect(csvFin).toContain('# Relative Reference Frame: M_wrt_L');
     expect(csvFin).toContain('# Coordinate Axes Convention: NED_Z_DOWN');
@@ -391,8 +391,8 @@ describe('Final Defense Metrology & Range Safety Certification (Covariance, Virt
     );
 
     expect(svgLight).toContain('<svg');
-    expect(svgLight).toContain('IEEE / Defense Publication Light');
-    expect(svgLight).toContain('TELEMETRY CERTIFICATION CAPTION');
+    expect(svgLight).toContain('Theme: Publication Light');
+    expect(svgLight).toContain('TELEMETRY METADATA');
     expect(svgLight).toContain('Reference Frame: M_wrt_L');
     expect(svgLight).toContain('Axes Convention: NED_Z_DOWN');
 
@@ -407,7 +407,7 @@ describe('Final Defense Metrology & Range Safety Certification (Covariance, Virt
       'tactical-dark'
     );
 
-    expect(svgDark).toContain('Tactical Workstation Dark');
+    expect(svgDark).toContain('Theme: Workstation Dark');
     expect(svgDark).toContain('#0b1120');
   });
 });

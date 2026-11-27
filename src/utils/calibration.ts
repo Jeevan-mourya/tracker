@@ -1,3 +1,12 @@
+/**
+ * @module calibration
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room TypeScript Implementation
+ * @standard NABL-141 Issue 04; JCGM 100:2008; Hartley Isotropic DLT & Brown-Conrady Lens Model
+ * @req REQ-GEO-001, REQ-GEO-004, REQ-SEC-003
+ * @determinism 100% Deterministic (Bounded Jacobi SVD12 & Newton-Raphson Solvers; Finite SI Guards)
+ * @units Length: m | Image: px | Distortion: dimensionless normalized coefficients
+ */
 import {
   DLT11,
   CalibrationControlPoint3D,
@@ -66,6 +75,9 @@ export function applyBrownConradyDistortion(
  * Iterative fixed-point inversion of Brown-Conrady distortion model.
  * Returns undistorted image coordinates (u, v) and convergence diagnostic metrics.
  */
+export const MAX_BROWN_CONRADY_ITERATIONS = 25;
+export const MAX_JACOBI_SVD12_SWEEPS = 35;
+
 export function undistortBrownConradyPoint(
   ud: number,
   vd: number,
@@ -73,10 +85,17 @@ export function undistortBrownConradyPoint(
   v0: number,
   params: LensDistortionParams,
   scale: number = 1000,
-  maxIterations: number = 25,
+  maxIterations: number = MAX_BROWN_CONRADY_ITERATIONS,
   tolerancePx: number = 1e-5
 ): UndistortResult {
-  if (!Number.isFinite(ud) || !Number.isFinite(vd)) {
+  if (
+    !Number.isFinite(ud) ||
+    !Number.isFinite(vd) ||
+    !Number.isFinite(u0) ||
+    !Number.isFinite(v0) ||
+    !Number.isFinite(scale) ||
+    Math.abs(scale) < 1e-12
+  ) {
     return {
       u: NaN,
       v: NaN,
@@ -385,7 +404,7 @@ export function jacobiSVD12(
     Array.from({ length: n }, (_, j) => (i === j ? 1.0 : 0.0))
   );
 
-  const maxSweeps = 35;
+  const maxSweeps = MAX_JACOBI_SVD12_SWEEPS;
   const tol = 1e-15;
 
   for (let sweep = 0; sweep < maxSweeps; sweep++) {

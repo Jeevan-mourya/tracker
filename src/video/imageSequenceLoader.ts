@@ -58,6 +58,18 @@ function inferImageMimeType(fileName: string, fallbackType?: string): string {
   }
 }
 
+interface JsZipObjectWithInternalData extends JSZip.JSZipObject {
+  _data?: { uncompressedSize?: number };
+}
+
+function getZipEntryUncompressedSize(zipObj: JSZip.JSZipObject): number | null {
+  const internalData = (zipObj as JsZipObjectWithInternalData)._data;
+  if (internalData && typeof internalData.uncompressedSize === 'number') {
+    return internalData.uncompressedSize;
+  }
+  return null;
+}
+
 /**
  * Inspects a JSZip archive and returns strictly filtered, naturally-sorted lazy image entries.
  * Ignores directory entries, `__MACOSX/`, dotfiles (`._*`, `.*`), non-image extensions, and 0-byte entries.
@@ -70,12 +82,8 @@ export async function filterAndSortZipImageEntries(zip: JSZip): Promise<LazyZipI
     if (!isValidSequenceImagePath(entryPath)) continue;
 
     // Fast 0-byte check via JSZip internal metadata if available
-    const internalData = (zipObj as any)._data;
-    if (
-      internalData &&
-      typeof internalData.uncompressedSize === 'number' &&
-      internalData.uncompressedSize === 0
-    ) {
+    const internalSize = getZipEntryUncompressedSize(zipObj);
+    if (internalSize === 0) {
       continue;
     }
 
@@ -93,9 +101,9 @@ export async function filterAndSortZipImageEntries(zip: JSZip): Promise<LazyZipI
   // Only check uncompressed size lazily when needed; if _data is missing, probe byteLength safely
   const verified: LazyZipImageEntry[] = [];
   for (const entry of candidates) {
-    const internalData = (entry.zipObject as any)._data;
-    if (internalData && typeof internalData.uncompressedSize === 'number') {
-      if (internalData.uncompressedSize > 0) {
+    const internalSize = getZipEntryUncompressedSize(entry.zipObject);
+    if (internalSize !== null) {
+      if (internalSize > 0) {
         verified.push(entry);
       }
       continue;
@@ -423,8 +431,8 @@ export class ImageSequenceLoader implements UnifiedFrameSource {
       if (d.kind === 'blob') {
         totalSizeBytes += d.blob.size;
       } else {
-        const internalSize = (d.zipObject as any)._data?.uncompressedSize;
-        if (typeof internalSize === 'number') totalSizeBytes += internalSize;
+        const internalSize = getZipEntryUncompressedSize(d.zipObject);
+        if (internalSize !== null) totalSizeBytes += internalSize;
       }
     }
 

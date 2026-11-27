@@ -14,6 +14,7 @@ import {
   extractImageDataFromFrameSource,
   UnifiedFrameSource,
 } from '../video/unifiedFrameSource';
+import { recordSwallowedException } from '../utils/diagnosticLog';
 
 export interface AutoTrackerConfig {
   templateRadius: number; // Half-width of template patch in pixels (default: 7 -> 15x15 patch)
@@ -894,8 +895,8 @@ export async function autoTrackSequenceOnVideoUrl(
       video.pause();
       video.removeAttribute('src');
       video.load();
-    } catch {
-      // ignore cleanup errors
+    } catch (err: unknown) {
+      recordSwallowedException('autoTracker.cleanupDetachedVideo', err);
     }
   }
 }

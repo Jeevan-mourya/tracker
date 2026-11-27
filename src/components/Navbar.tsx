@@ -91,6 +91,7 @@ interface NavbarProps {
   onResetSplitters?: () => void;
   onSwapPanes?: () => void;
   onOpenMetrologyAudit?: () => void;
+  onOpenBistModal?: () => void;
   onResetWorkspace?: () => void;
 }
 
@@ -150,6 +151,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onResetSplitters,
   onSwapPanes,
   onOpenMetrologyAudit,
+  onOpenBistModal,
   onResetWorkspace,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -1120,6 +1122,21 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </span>
                 <kbd className="text-[10px] font-mono text-[#94A3B8]">?</kbd>
               </button>
+            )}
+
+            {onOpenBistModal && (
+              <>
+                <div className="my-1 border-t border-[#2A2E37]" />
+                <button
+                  id="btn-open-bist-verification"
+                  type="button"
+                  onClick={() => closeAndRun(onOpenBistModal)}
+                  className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white flex items-center gap-2 transition-colors"
+                >
+                  <Shield className="w-3.5 h-3.5 text-[#38BDF8]" />
+                  <span>On-Site Mathematical Verification (BIST)...</span>
+                </button>
+              </>
             )}
           </div>
         </div>

@@ -1,13 +1,35 @@
+/**
+ * @module generatePdfReport
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room TypeScript Implementation
+ * @standard IS/ISO/IEC 17025:2017 Cl. 7.8.2.1 & 7.8.6; NABL-141 Issue 04; FIPS 180-4
+ * @req REQ-MET-006, REQ-PRV-003
+ * @determinism 100% Deterministic (Injectable Clock; UTC+05:30 IST Stamps; Live Audit Chain Verification)
+ * @units SI Telemetry Units (m, s, m/s, m/s^2, deg, mm) | Layout: pt (A4)
+ */
 import {
   AnalysisMode,
+  AmbientRangeEnvironment,
+  AuditTrailEntry,
   Calibration,
   ClipSettings,
   CoordinateAxes,
   GraphConfig,
+  MetrologicalTraceabilityRecord,
+  ProvenanceHashRecord,
   Track,
   TriangulationConfig,
 } from '../types';
 import type { UnifiedFrameMetadata } from '../video/unifiedFrameSource';
+import type { MetrologyStandardsProfile } from '../config/metrologyStandardsProfile';
+import {
+  APP_VERSION,
+  CLEAN_ROOM_DECLARATION,
+  SOFTWARE_CLASSIFICATION,
+} from '../config/appReleaseMeta';
+import { formatIstTimestamp } from './auditTrail';
+import { recordSwallowedException } from './diagnosticLog';
+import { resolveSoundSpeedMps } from './metrologicalTraceability';
 import {
   CONTENT_WIDTH_PT,
   WordFigureInput,
@@ -29,10 +51,17 @@ import {
   createDefaultDefenseReportConfig,
   getSnapshotKindLabel,
   isValidKinematicsStep,
+  resolvePhysicalGravityAxis,
   resolveStepEventTimeSec,
   resolveVirtualPointClearanceM,
   selectTelemetryTableRows,
 } from './reportNarrativeBuilder';
+import {
+  DECISION_RULE_17025_STATEMENT,
+  SOFTWARE_CLASSIFICATION_STATEMENT,
+  formatMetrologyGradeDisplay,
+  resolveStepReprojPx,
+} from './metrologyErrorEngine';
 import { DEFAULT_GRAPH_CONFIG, deriveSixChannelSeries } from './sixChannelGraphing';
 
 export type ReportTheme =
@@ -139,6 +168,18 @@ export interface DefenseTechnicalPdfParams {
   snapshots?: ReportSnapshotItem[];
   /** Auto-generated Publication-Light plots to place in Section 4.3 when user didn't curate graph snaps */
   autoGraphSnapshots?: ReportSnapshotItem[];
+  /** Active versioned metrology standards profile */
+  metrologyProfile?: MetrologyStandardsProfile | null;
+  /** CSIR-NPL / NABL calibration artifact traceability */
+  traceability?: MetrologicalTraceabilityRecord | null;
+  /** Local ambient range conditions for Cramer (1993) speed of sound & thermal expansion */
+  ambientEnvironment?: AmbientRangeEnvironment | null;
+  /** Cryptographic SHA-256 provenance digests for input media & project state */
+  provenanceHashes?: ProvenanceHashRecord | null;
+  /** Append-only hash-chained IST audit trail */
+  auditTrail?: AuditTrailEntry[] | null;
+  /** Optional injectable clock for deterministic ISO 17025 +05:30 (IST) report issue timestamping */
+  now?: () => Date;
 }
 
 export interface DefenseTechnicalPdfResult {
@@ -183,7 +224,9 @@ function createSafeCanvas2D(
 export function computeTrackSummary(
   track: Track,
   _fps: number,
-  is3D: boolean = false
+  is3D: boolean = false,
+  gravityAxis?: 'Y' | 'Z',
+  soundSpeedMps?: number
 ): ReportKinematicsSummary | null {
   if (!track.steps || track.steps.length === 0) return null;
 
@@ -300,15 +343,20 @@ export function computeTrackSummary(
   const terminalKineticEnergy = 0.5 * massKg * Math.pow(terminalVelocity, 2);
   const peakMomentum = massKg * maxV;
 
-  // Vertical drop height: pick dominant vertical axis (|dz| when 3D Z dominates vertical motion, else |dy|)
-  const dropHeight =
-    is3D && valid3DSteps.length >= 2 && Math.abs(dz) > Math.abs(dy)
-      ? Math.abs(dz)
-      : Math.abs(dy);
-  const effectiveVerticalAccelMps2 =
-    is3D && validAzSteps.length > 0 && Math.abs(meanAz) > Math.abs(meanAy)
+  // Vertical drop height & gravity axis: bind strictly to caller-resolved rig gravity axis when provided
+  // (preventing Cartesian Y gravity from being mixed with NED Z depth on front+side orthogonal rigs).
+  const useZAsGravity =
+    gravityAxis === 'Z'
+      ? is3D && valid3DSteps.length >= 2
+      : gravityAxis === 'Y'
+      ? false
+      : is3D && valid3DSteps.length >= 2 && Math.abs(dz) > Math.abs(dy);
+  const dropHeight = useZAsGravity ? Math.abs(dz) : Math.abs(dy);
+  const effectiveVerticalAccelMps2 = useZAsGravity
+    ? validAzSteps.length > 0
       ? meanAz
-      : meanAy;
+      : meanAy
+    : meanAy;
   const potentialEnergyChange = massKg * 9.80665 * dropHeight;
 
   let initialAngleDeg = 0;
@@ -322,7 +370,7 @@ export function computeTrackSummary(
     impactAngleDeg = (Math.atan2(sLast.y - sPrev.y, sLast.x - sPrev.x) * 180) / Math.PI;
   }
 
-  const speedOfSound = 343;
+  const speedOfSound = resolveSoundSpeedMps(soundSpeedMps);
   const machNumber = maxV > 0 ? Number((maxV / speedOfSound).toFixed(3)) : undefined;
 
   let maxAltitudeZ: number | undefined;
@@ -995,7 +1043,24 @@ export function generateSelectedTestGraphs(params: {
   const fps = Math.max(0.001, clip?.fps || 30);
   const massKg = Number.isFinite(track.mass) && track.mass > 0 ? track.mass : 1.0;
 
-  const primaryVar = graphConfig.varY || (is3D ? 'z' : 'y');
+  const ATTITUDE_VARS = new Set([
+    'roll',
+    'pitch',
+    'yaw',
+    'omegaRoll',
+    'omegaPitch',
+    'omegaYaw',
+    'alphaRoll',
+    'alphaPitch',
+    'alphaYaw',
+  ]);
+  const rawPrimaryVar = graphConfig.varY || (is3D ? 'z' : 'y');
+  const primaryVar =
+    analysisMode !== '6DOF' && ATTITUDE_VARS.has(rawPrimaryVar)
+      ? is3D
+        ? 'z'
+        : 'y'
+      : rawPrimaryVar;
   const ctxMode = analysisMode === '6DOF' ? '6dof' : analysisMode === '3D' ? '3d_stereo' : '2d';
   const { panel1ErrorReport } = deriveSixChannelSeries(
     rawSteps,
@@ -1180,14 +1245,28 @@ export function generateSelectedTestGraphs(params: {
       }
 
       case 'energy-mach-time': {
-        const y0 = validSteps[0].y;
+        const grav = resolvePhysicalGravityAxis({
+          analysisMode,
+          triangulation,
+          coordConvention: graphConfig?.coordConvention,
+        });
+        const positiveDown =
+          grav.axis === 'Z' &&
+          (graphConfig?.coordConvention === 'NED_Z_DOWN' || analysisMode === '6DOF');
+        const useZPE = grav.axis === 'Z' && is3D && hasValidZ;
+        const refCoord0 = useZPE
+          ? (validSteps[0].z ?? 0)
+          : validSteps[0].y;
+        const coordSeries = useZPE ? zs : ys;
         const keSeries = vs.map((v) => (v !== null ? 0.5 * massKg * v * v : null));
-        const peSeries = ys.map((y) => (y !== null ? massKg * 9.80665 * (y - y0) : null));
+        const peSeries = coordSeries.map((c) =>
+          c !== null ? massKg * 9.80665 * (positiveDown ? refCoord0 - c : c - refCoord0) : null
+        );
         const teSeries = keSeries.map((ke, i) =>
           ke !== null && peSeries[i] !== null ? ke + (peSeries[i] as number) : null
         );
         title = 'Mechanical Energy Balance (KE, PE, TE vs. t)';
-        caption = `Translational kinetic energy, relative gravitational potential energy, and total mechanical energy (mass = ${massKg.toFixed(3)} kg).`;
+        caption = `Translational kinetic energy, relative gravitational potential energy (${grav.axis} axis), and total mechanical energy (mass = ${massKg.toFixed(3)} kg).`;
         url = renderPublicationLightChartSnapshot({
           xValues: times,
           yValues: keSeries,
@@ -1198,7 +1277,7 @@ export function generateSelectedTestGraphs(params: {
           xLabel: 'Elapsed Physical Time t (s)',
           yLabel: 'Mechanical Energy (J)',
           title: `Mechanical Energy Profile (m = ${massKg.toFixed(3)} kg) - ${track.name}`,
-          subtitle: `Reference PE = 0 at t0 (y0 = ${y0.toFixed(3)} m) | g = 9.80665 m/s^2`,
+          subtitle: `Reference PE = 0 at t0 (${grav.axis.toLowerCase()}0 = ${refCoord0.toFixed(3)} m) | g = 9.80665 m/s^2`,
           traceLabel: 'Kinetic Energy KE (J)',
           strokeColor: '#1D4ED8',
         });
@@ -1300,6 +1379,7 @@ export function generateSelectedTestGraphs(params: {
       }
 
       case 'attitude-rpy-time': {
+        if (analysisMode !== '6DOF') break;
         const rolls = rawSteps.map((s) => (isValidKinematicsStep(s) ? (s.rollDeg ?? s.roll ?? null) : null));
         const pitches = rawSteps.map((s) => (isValidKinematicsStep(s) ? (s.pitch ?? s.elevationDeg ?? null) : null));
         const yaws = rawSteps.map((s) => (isValidKinematicsStep(s) ? (s.yaw ?? s.azimuthDeg ?? null) : null));
@@ -1324,6 +1404,7 @@ export function generateSelectedTestGraphs(params: {
       }
 
       case 'angular-rates-time': {
+        if (analysisMode !== '6DOF') break;
         const rates = computeSixDofAngularRates(rawSteps);
         if (rates.pitchRates.length < 2) break;
         const validTimes = validSteps.map(resolveStepEventTimeSec);
@@ -1347,6 +1428,7 @@ export function generateSelectedTestGraphs(params: {
       }
 
       case 'angular-accel-time': {
+        if (analysisMode !== '6DOF') break;
         const rates = computeSixDofAngularRates(rawSteps);
         if (rates.pitchAccels.length < 2) break;
         const validTimes = validSteps.map(resolveStepEventTimeSec);
@@ -2186,7 +2268,8 @@ async function renderSnapshotSequence(
 
 export function buildTelemetryTableSpec(
   analysisMode: AnalysisMode,
-  selectedRows: ReturnType<typeof selectTelemetryTableRows>
+  selectedRows: ReturnType<typeof selectTelemetryTableRows>,
+  isDltCalibrated?: boolean
 ): { columns: WordTableColumn[]; rows: string[][] } {
   const fmt = (val: number | undefined | null, digits: number = 3): string =>
     val !== undefined && val !== null && Number.isFinite(val) ? val.toFixed(digits) : '--';
@@ -2252,6 +2335,13 @@ export function buildTelemetryTableSpec(
     const rows = selectedRows.map((r) => {
       const ok = isValidKinematicsStep(r.step);
       const has3D = ok && !r.step.isMonocularOnly;
+      const reprojPx = has3D ? resolveStepReprojPx(r.step) : null;
+      const resCell =
+        isDltCalibrated === false
+          ? 'N/A'
+          : reprojPx !== null
+          ? reprojPx.toFixed(2)
+          : '--';
       return [
         fmtFrameTag(r.step, r.markers),
         fmt(resolveStepEventTimeSec(r.step), 4),
@@ -2260,9 +2350,7 @@ export function buildTelemetryTableSpec(
         has3D ? fmt(r.step.z, 3) : '--',
         ok ? fmt(r.step.v, 2) : '--',
         ok ? fmt(r.step.a, 1) : '--',
-        has3D && r.step.triangulationResidual !== undefined && r.step.triangulationResidual !== null && Number.isFinite(r.step.triangulationResidual)
-          ? r.step.triangulationResidual.toFixed(2)
-          : '--',
+        resCell,
         r.errorPct !== null && Number.isFinite(r.errorPct) ? `${r.errorPct.toFixed(2)}%` : '--',
         r.accuracyPct !== null && Number.isFinite(r.accuracyPct) ? `${r.accuracyPct.toFixed(1)}%` : '--',
       ];
@@ -2308,9 +2396,11 @@ export function buildTelemetryTableSpec(
 export function buildExtendedKinematicsTableSpec(
   analysisMode: AnalysisMode,
   selectedRows: ReturnType<typeof selectTelemetryTableRows>,
-  massKg: number = 1.0
+  massKg: number = 1.0,
+  soundSpeedMps?: number
 ): { columns: WordTableColumn[]; rows: string[][] } {
   const safeMass = Number.isFinite(massKg) && massKg > 0 ? massKg : 1.0;
+  const localSoundSpeed = resolveSoundSpeedMps(soundSpeedMps);
   const fmt = (val: number | undefined | null, digits: number = 2): string =>
     val !== undefined && val !== null && Number.isFinite(val) ? val.toFixed(digits) : '--';
 
@@ -2348,7 +2438,7 @@ export function buildExtendedKinematicsTableSpec(
         ok ? fmt(r.step.ay, 1) : '--',
         has3D ? fmt(r.step.az, 1) : '--',
         a !== null ? (a / 9.80665).toFixed(2) : '--',
-        v !== null ? (Math.abs(v) / 343.0).toFixed(2) : '--',
+        v !== null ? (Math.abs(v) / localSoundSpeed).toFixed(2) : '--',
         v !== null ? (0.5 * safeMass * v * v).toFixed(1) : '--',
       ];
     });
@@ -2381,7 +2471,7 @@ export function buildExtendedKinematicsTableSpec(
       ok ? fmt(r.step.ax, 2) : '--',
       ok ? fmt(r.step.ay, 2) : '--',
       a !== null ? (a / 9.80665).toFixed(2) : '--',
-      v !== null ? (Math.abs(v) / 343.0).toFixed(3) : '--',
+      v !== null ? (Math.abs(v) / localSoundSpeed).toFixed(3) : '--',
       v !== null ? (0.5 * safeMass * v * v).toFixed(1) : '--',
     ];
   });
@@ -2486,6 +2576,11 @@ export async function buildDefenseTechnicalPdfBytes(
     frameMetaCam2,
     snapshots = [],
     autoGraphSnapshots = [],
+    metrologyProfile,
+    traceability,
+    ambientEnvironment,
+    provenanceHashes,
+    auditTrail,
   } = params;
 
   const narrative = buildReportNarrativePackage({
@@ -2501,16 +2596,27 @@ export async function buildDefenseTechnicalPdfBytes(
     testArticle: config.testArticle,
     frameMetaCam1,
     frameMetaCam2,
+    metrologyProfile,
+    traceability,
+    ambientEnvironment,
+    provenanceHashes,
+    auditTrail,
   });
 
   const engine = await WordPdfDocumentEngine.create();
-  const generatedDateTime = new Date().toISOString().replace('T', ' ').slice(0, 16);
-  const testDate = config.testDate || new Date().toISOString().slice(0, 10);
+  const issueDate = params.now ? params.now() : new Date();
+  const generatedDateTime = formatIstTimestamp(issueDate);
+  const testDate =
+    traceability?.testDateIso || config.testDate || generatedDateTime.slice(0, 10);
 
   const documentTitle = config.documentTitle?.trim() || `${track.name} - Optical Trajectory Analysis Report`;
+  const gradeDisplay = formatMetrologyGradeDisplay(
+    narrative.errorReport.metrologyGrade,
+    narrative.errorReport.metrologyGradeLabel
+  );
   const subtitle =
     config.documentSubtitle?.trim() ||
-    `${narrative.analysisModeLabel} | Track: ${track.name} | Metrology Grade ${narrative.errorReport.metrologyGrade}`;
+    `${narrative.analysisModeLabel} | Track: ${track.name} | ${gradeDisplay}`;
   const logoImage = await engine.addEmbeddedLogo(config.organizationLogoDataUrl);
 
   const renderCustomSectionsFor = (placement: ReportCustomSection['placement'], prefixNum: string) => {
@@ -2544,10 +2650,14 @@ export async function buildDefenseTechnicalPdfBytes(
       testId: config.testId || 'TRK-RUN-01',
       programOrContract: config.programOrContract,
       distributionStatement: config.distributionStatement,
+      softwareClassification: SOFTWARE_CLASSIFICATION,
       facility: config.facility || 'Optical Test Range Facility',
       author: config.author || 'Optical Metrology Analyst',
-      reviewer: config.reviewerName || 'Range Safety Officer',
+      reviewer: config.reviewerName || 'Metrology / QA Reviewer',
       testDate,
+      issuedIstTimestamp: generatedDateTime,
+      softwareVersion: APP_VERSION,
+      activeProfileId: narrative.activeProfileId,
       analysisModeLabel: narrative.analysisModeLabel,
       verdictSummary: narrative.section1VerdictBanner,
       logoImage,
@@ -2558,7 +2668,8 @@ export async function buildDefenseTechnicalPdfBytes(
       triangulation?.syncConfig?.irigOriginIso ||
       'Relative Frame Clock';
     const metaRows: Array<[string, string, string, string]> = [
-      ['Document ID', config.testId || 'TRK-RUN-01', 'Revision / Date', `${config.revision || 'Rev 1.0'} | ${testDate}`],
+      ['Document ID', config.testId || 'TRK-RUN-01', 'Test Date / Rev', `${testDate} | ${config.revision || 'Rev 1.0'}`],
+      ['Issued (IST)', generatedDateTime, 'Software / Profile', `v${APP_VERSION} | ${narrative.activeProfileId}`],
       ['Facility', config.facility || 'Optical Test Range', 'Prepared By', config.author || 'Optical Metrology Analyst'],
       ['Analysis Mode', narrative.analysisModeLabel, 'Target Track', `${track.name} (m = ${(track.mass ?? 1).toFixed(3)} kg)`],
       ['Sample Rate', `${(clip.fps || 30).toLocaleString()} fps (${track.steps.length} pts)`, 'Time Reference', irigOrigin],
@@ -2568,7 +2679,7 @@ export async function buildDefenseTechnicalPdfBytes(
         'Program / Ref.',
         config.programOrContract.trim(),
         'Reviewed By',
-        config.reviewerName || 'Range Safety Officer',
+        config.reviewerName || 'Metrology / QA Reviewer',
       ]);
     }
     engine.addCompactTitleBlock({
@@ -2578,6 +2689,7 @@ export async function buildDefenseTechnicalPdfBytes(
       metaRows,
       logoImage,
       distributionStatement: config.distributionStatement,
+      softwareClassification: SOFTWARE_CLASSIFICATION,
     });
   }
 
@@ -2609,7 +2721,14 @@ export async function buildDefenseTechnicalPdfBytes(
         engine.addParagraph(para);
       }
     }
-    engine.addSummaryNoticeBox('CERTIFICATION VERDICT', narrative.section1VerdictBanner);
+    engine.addSummaryNoticeBox('NABL-141 / JCGM 100 CONFORMITY VERDICT', narrative.section1VerdictBanner);
+    engine.addSummaryNoticeBox(
+      'IS/ISO/IEC 17025:2017 CLAUSE 7.8.2.1 MANDATORY DISCLOSURES',
+      `Method Deviations / Exclusions (IS/ISO/IEC 17025 Cl. 7.8.2.1): ${narrative.methodDeviationsStatement} | ${narrative.testItemScopeStatement} | ${narrative.nonPartialReproductionClause}`
+    );
+    if (customExec) {
+      engine.addParagraph(DECISION_RULE_17025_STATEMENT, { size: 8.6, lineHeight: 12.2, spaceAfter: 6 });
+    }
     let sub1 = 1;
     if (config.testObjective && config.testObjective.trim().length > 0) {
       engine.addSubheading(`1.${sub1++}`, 'Test Objective & Scope');
@@ -2670,23 +2789,53 @@ export async function buildDefenseTechnicalPdfBytes(
     engine.addSubheading('3.1', 'Spatial Calibration Geometry');
     engine.addParagraph(narrative.section3CalibrationParagraph);
 
-    engine.addSubheading('3.2', 'Uncertainty Propagation & RSS Error Decomposition');
+    engine.addSubheading('3.2', 'Uncertainty Propagation & NABL-141 / JCGM 100 GUM Budget');
     engine.addParagraph(narrative.section3ErrorBudgetParagraph);
+    engine.addParagraph(
+      `Method Deviations / Exclusions (IS/ISO/IEC 17025 Cl. 7.8.2.1): ${narrative.methodDeviationsStatement}`,
+      { size: 8.5, lineHeight: 12.0, spaceAfter: 5 }
+    );
+    if (narrative.errorReport.certificateExpired && narrative.errorReport.certificateExpiryNotice) {
+      engine.addSummaryNoticeBox(
+        'EXPIRED CALIBRATION CERTIFICATE NOTICE',
+        narrative.errorReport.certificateExpiryNotice
+      );
+    }
+
+    // 7-column NABL-141 / JCGM 100 GUM Budget — widths sum strictly to CONTENT_WIDTH_PT (451.28 pt)
+    const gumColumns: WordTableColumn[] = [
+      { header: 'Component', width: 98, align: 'left' },
+      { header: 'Type / Dist (Div)', width: 70, align: 'left' },
+      { header: 'c_i', width: 22, align: 'right', mono: true },
+      { header: 'u_i', width: 58, align: 'right', mono: true },
+      { header: 'nu_i', width: 28, align: 'right', mono: true },
+      { header: 'Var %', width: 36, align: 'right', mono: true },
+      { header: 'Physical Basis / Propagation Model', width: CONTENT_WIDTH_PT - 312, align: 'left' },
+    ];
 
     if (narrative.section3BudgetRows.length > 0) {
       engine.addTable({
-        caption: 'Table 3.1: Root-Sum-Square (RSS) Metrology Uncertainty Budget Decomposition',
-        columns: [
-          { header: 'Uncertainty Component', width: 112, align: 'left' },
-          { header: 'Rel. Err', width: 48, align: 'right', mono: true },
-          { header: 'Abs. Bound', width: 64, align: 'right', mono: true },
-          { header: 'RSS Share', width: 50, align: 'right', mono: true },
-          { header: 'Physical Basis / Propagation Model', width: CONTENT_WIDTH_PT - 274, align: 'left' },
-        ],
+        caption:
+          analysisMode === '6DOF'
+            ? 'Table 3.1: Monocular 6-DOF Translational Uncertainty Budget (NABL-141 Issue 04 / JCGM 100 GUM)'
+            : 'Table 3.1: NABL-141 Issue 04 / JCGM 100 (GUM) Uncertainty Budget Decomposition',
+        columns: gumColumns,
         rows: narrative.section3BudgetRows,
-        fontSize: 8.0,
-        headerFontSize: 8.1,
-        rowPaddingY: 4,
+        fontSize: 7.4,
+        headerFontSize: 7.5,
+        rowPaddingY: 3.6,
+      });
+    }
+
+    if (narrative.section3RotationalBudgetRows && narrative.section3RotationalBudgetRows.length > 0) {
+      engine.addTable({
+        caption:
+          'Table 3.2: Monocular 6-DOF Rotational Uncertainty Budget (deg, NABL-141 Issue 04 / JCGM 100 GUM)',
+        columns: gumColumns,
+        rows: narrative.section3RotationalBudgetRows,
+        fontSize: 7.4,
+        headerFontSize: 7.5,
+        rowPaddingY: 3.6,
       });
     }
     renderCustomSectionsFor('after-calibration', '3.3');
@@ -2874,7 +3023,18 @@ export async function buildDefenseTechnicalPdfBytes(
     if (selectedRows.length === 0) {
       engine.addParagraph('No telemetry frames were recorded for the active track.');
     } else {
-      const tableSpec = buildTelemetryTableSpec(analysisMode, selectedRows);
+      const isDltCalibrated =
+        analysisMode === '3D'
+          ? Boolean(
+              triangulation?.calibrationMode === 'empirical_measured' ||
+                (triangulation?.dltCam1 &&
+                  triangulation?.dltCam2 &&
+                  (triangulation?.method === 'convergent-stereo' ||
+                    triangulation?.method === 'dlt-parameters')) ||
+                narrative.errorReport.meanReprojResidualPx !== null
+            )
+          : undefined;
+      const tableSpec = buildTelemetryTableSpec(analysisMode, selectedRows, isDltCalibrated);
       const tableFontSize = analysisMode === '6DOF' || analysisMode === '3D' ? 7.5 : 7.8;
       engine.addTable({
         caption: `Table 6.1: Certified Frame-by-Frame Spatial & Metrology Telemetry (${narrative.analysisModeLabel})`,
@@ -2886,9 +3046,14 @@ export async function buildDefenseTechnicalPdfBytes(
       });
 
       if (config.includeExtendedVelocityTable !== false) {
-        const extSpec = buildExtendedKinematicsTableSpec(analysisMode, selectedRows, track.mass ?? 1.0);
+        const extSpec = buildExtendedKinematicsTableSpec(
+          analysisMode,
+          selectedRows,
+          track.mass ?? 1.0,
+          narrative.soundSpeedMps
+        );
         engine.addTable({
-          caption: `Table 6.2: Frame-by-Frame Velocity, Acceleration, Load Factor (G), Mach & Kinetic Energy (m = ${(track.mass ?? 1.0).toFixed(3)} kg)`,
+          caption: `Table 6.2: Frame-by-Frame Velocity, Acceleration, Load Factor (G), Mach (a = ${narrative.soundSpeedMps.toFixed(2)} m/s) & Kinetic Energy (m = ${(track.mass ?? 1.0).toFixed(3)} kg)`,
           columns: extSpec.columns,
           rows: extSpec.rows,
           fontSize: 7.2,
@@ -2897,14 +3062,7 @@ export async function buildDefenseTechnicalPdfBytes(
         });
       }
 
-      const hasSixDofTableData =
-        analysisMode === '6DOF' ||
-        (track.steps || []).some(
-          (s) =>
-            isValidKinematicsStep(s) &&
-            ((typeof s.rollDeg === 'number' && Number.isFinite(s.rollDeg)) ||
-              (typeof s.pitch === 'number' && Number.isFinite(s.pitch)))
-        );
+      const hasSixDofTableData = analysisMode === '6DOF';
       if (hasSixDofTableData && config.includeSixDofExtendedTable !== false) {
         const sixDofSpec = buildSixDofExtendedTableSpec(track.steps || [], selectedRows);
         engine.addTable({
@@ -2987,11 +3145,87 @@ export async function buildDefenseTechnicalPdfBytes(
     );
     engine.addSignOffBlock({
       author: config.author || 'Optical Metrology Analyst',
-      reviewer: config.reviewerName || 'Range Safety Officer',
+      reviewer: config.reviewerName || 'Metrology / QA Reviewer',
       facility: config.facility || 'Optical Test Range Facility',
       dateStr: testDate,
       customRoles: config.signOffRoles,
     });
+  }
+
+  // =========================================================================
+  // APPENDIX A: PROVENANCE, SHA-256 DIGESTS & IST AUDIT TRAIL
+  // =========================================================================
+  if (narrative.provenanceAppendix) {
+    const app = narrative.provenanceAppendix;
+    engine.addSectionHeading('Appendix A', 'Provenance, SHA-256 Digests & IST Audit Trail');
+    engine.addParagraph(
+      `Software Build: v${APP_VERSION} | Active Metrology Standards Profile: ${app.profileLabel} | Report Issued: ${generatedDateTime}. ${CLEAN_ROOM_DECLARATION}. All cryptographic digests below were computed using deterministic FIPS 180-4 SHA-256 over canonical sorted-key JSON representations and raw media byte streams.`
+    );
+    engine.addParagraph(
+      `${narrative.testItemScopeStatement} ${narrative.nonPartialReproductionClause}`,
+      { size: 8.3, lineHeight: 11.8, spaceAfter: 6 }
+    );
+
+    if (app.certificateExpired && app.certificateExpiryNotice) {
+      engine.addSummaryNoticeBox('CALIBRATION TRACEABILITY WARNING', app.certificateExpiryNotice);
+    }
+
+    if (app.traceabilityRows.length > 0) {
+      engine.addSubheading('A.1', 'CSIR-NPL / NABL Artifact Traceability & Ambient Range Physics');
+      engine.addTable({
+        caption: 'Table A.1: Metrological Traceability & Local Range Thermodynamic Parameters',
+        columns: [
+          { header: 'Traceability / Physics Field', width: 165, align: 'left' },
+          { header: 'Recorded Value / Derivation', width: CONTENT_WIDTH_PT - 165, align: 'left', mono: true },
+        ],
+        rows: app.traceabilityRows,
+        fontSize: 7.9,
+        headerFontSize: 8.0,
+        rowPaddingY: 3.4,
+      });
+    }
+
+    if (app.provenanceRows.length > 0) {
+      engine.addSubheading('A.2', 'Cryptographic SHA-256 Media & Project Digests');
+      engine.addTable({
+        caption: 'Table A.2: FIPS 180-4 SHA-256 Input Media & Canonical Project State Digests',
+        columns: [
+          { header: 'Artifact / Stream', width: 155, align: 'left' },
+          { header: 'SHA-256 Digest (Hex)', width: CONTENT_WIDTH_PT - 155, align: 'left', mono: true },
+        ],
+        rows: app.provenanceRows,
+        fontSize: 7.2,
+        headerFontSize: 7.5,
+        rowPaddingY: 3.4,
+      });
+    }
+
+    engine.addSubheading('A.3', 'Hash-Chained IST Operational Audit Trail');
+    const chainBanner = app.auditVerification.intact
+      ? `Hash Chain: INTACT (${app.auditVerification.verifiedCount} ${app.auditVerification.verifiedCount === 1 ? 'entry' : 'entries'} verified from GENESIS; UTC+05:30 IST).`
+      : `Hash Chain: TAMPER DETECTED — BROKEN at Seq #${app.auditVerification.brokenAtSeq ?? '?'} (${app.auditVerification.reason || 'integrity mismatch'}).`;
+    engine.addSummaryNoticeBox('AUDIT TRAIL CRYPTOGRAPHIC INTEGRITY', chainBanner);
+
+    if (app.auditRows.length > 0) {
+      // Columns sum strictly to CONTENT_WIDTH_PT (451.28 pt)
+      engine.addTable({
+        caption: 'Table A.3: Append-Only Operational Audit Trail (UTC+05:30 IST)',
+        columns: [
+          { header: '#', width: 22, align: 'right', mono: true },
+          { header: 'IST Timestamp', width: 108, align: 'left', mono: true },
+          { header: 'Analyst', width: 56, align: 'left' },
+          { header: 'Category', width: 66, align: 'left', mono: true },
+          { header: 'Action Summary', width: 135.28, align: 'left' },
+          { header: 'Entry SHA', width: 64, align: 'left', mono: true },
+        ],
+        rows: app.auditRows,
+        fontSize: 7.0,
+        headerFontSize: 7.2,
+        rowPaddingY: 3.0,
+      });
+    } else {
+      engine.addParagraph('No operational audit events were recorded in this session prior to report generation.');
+    }
   }
 
   const { pdfBytes, pageCount } = await engine.finalize({
@@ -3001,6 +3235,8 @@ export async function buildDefenseTechnicalPdfBytes(
     revision: config.revision || 'Rev 1.0',
     generatedDateTime,
     footerLabel: config.footerLabel,
+    softwareVersion: APP_VERSION,
+    softwareClassification: SOFTWARE_CLASSIFICATION_STATEMENT,
     skipFirstPageHeader: true,
     skipFirstPageFooter: config.includeDedicatedCoverPage,
   });
@@ -3034,7 +3270,7 @@ export async function downloadDefenseTechnicalPdf(
   const fileName = `${safeTitle || 'Trajectory_Report'}_${params.analysisMode}_Technical_Report.pdf`;
 
   if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-    const blob = new Blob([result.pdfBytes as unknown as BlobPart], { type: 'application/pdf' });
+    const blob = new Blob([new Uint8Array(result.pdfBytes)], { type: 'application/pdf' });
     const blobUrl = URL.createObjectURL(blob);
 
     if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
@@ -3047,8 +3283,8 @@ export async function downloadDefenseTechnicalPdf(
         try {
           document.body?.removeChild?.(link);
           URL.revokeObjectURL?.(blobUrl);
-        } catch {
-          // Ignore cleanup errors in headless mocks
+        } catch (err: unknown) {
+          recordSwallowedException('generatePdfReport.downloadDefenseTechnicalPdf.cleanup', err);
         }
       }, 1200);
     }

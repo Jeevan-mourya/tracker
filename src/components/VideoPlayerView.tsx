@@ -679,6 +679,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
       return () => video.removeEventListener('loadeddata', handleReady);
     }
     lastReportedFrameRef.current = currentFrame;
+    return undefined;
   }, [currentFrame, isPlaying, isSynthetic, isGif, isChunkedAvi, containerFps, videoUrl]);
 
   // 3. Synthetic simulation or UnifiedFrameSource (.AVI, .MOV stbl, .GIF, image sequence) frame ticker
@@ -821,6 +822,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
         video.removeEventListener('loadeddata', handleReady);
       };
     }
+    return undefined;
   }, [videoUrl, containerFps, isChunkedAvi, aviLoader]);
 
   // 5. Cleanup on unmount

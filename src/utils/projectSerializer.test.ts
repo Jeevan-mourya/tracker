@@ -60,7 +60,7 @@ function makeClip(overrides: Partial<ClipSettings>): ClipSettings {
 
 describe('Schema v2 Bulletproof Project Serializer, ZIP Bundle & v1 Migration', () => {
   it('deepSanitizeForJson strips circular refs, runtime frame loaders, blob: URLs, converts Float64Array to number[] and NaN/Infinity to null', () => {
-    const circular: Record<string, any> = {
+    const circular: Record<string, unknown> = {
       name: 'Stereo Test',
       badNan: Number.NaN,
       badInf: Number.POSITIVE_INFINITY,
@@ -78,7 +78,7 @@ describe('Schema v2 Bulletproof Project Serializer, ZIP Bundle & v1 Migration', 
     };
     circular.self = circular;
 
-    const sanitized = deepSanitizeForJson(circular);
+    const sanitized = deepSanitizeForJson(circular) as Record<string, unknown>;
     expect(() => JSON.stringify(sanitized)).not.toThrow();
 
     expect(sanitized.name).toBe('Stereo Test');

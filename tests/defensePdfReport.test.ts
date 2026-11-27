@@ -400,11 +400,16 @@ describe('Official Word-Style Defense Technical PDF Engine & Report Builder', ()
       },
     });
 
-    // Must cite exact Metrology Grade and numeric accuracy
+    // Must cite exact Metrology Grade and numeric accuracy (or U_95.45 in Micro-Displacement Regime)
     expect(narrative.section1VerdictBanner).toContain(`Grade ${narrative.errorReport.metrologyGrade}`);
-    expect(narrative.section1Paragraphs.join(' ')).toContain(
-      narrative.errorReport.overallAccuracyPct.toFixed(2)
-    );
+    if (narrative.errorReport.isMicroDisplacementRegime) {
+      expect(narrative.section1Paragraphs.join(' ')).toContain('Micro-Displacement Regime');
+      expect(narrative.section1Paragraphs.join(' ')).toContain('U_95.45');
+    } else {
+      expect(narrative.section1Paragraphs.join(' ')).toContain(
+        narrative.errorReport.overallAccuracyPct.toFixed(2)
+      );
+    }
     // Must preserve IRIG-B epoch and dt residual in Section 2 config table
     const configFlat = narrative.section2ConfigRows.map((r) => r.join(' ')).join(' | ');
     expect(configFlat).toContain('2026:201:09:15:00.123456');
@@ -875,7 +880,7 @@ describe('Official Word-Style Defense Technical PDF Engine & Report Builder', ()
     expect(summaryLabels).toContain('Vz Velocity (m/s)');
     expect(summaryLabels).toContain('Ax Accel (m/s^2)');
     expect(summaryLabels).toContain('Load Factor (G)');
-    expect(summaryLabels).toContain('Mach Number (a = 343 m/s)');
+    expect(summaryLabels).toContain('Mach Number (a = 343.21 m/s)');
     expect(summaryLabels.some((l) => l.startsWith('Kinetic Energy KE'))).toBe(true);
 
     const dropLabels = res.narrative.section4DropTestRows.map((r) => r[0]);

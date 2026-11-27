@@ -1,4 +1,12 @@
 /**
+ * @module videoPtsExtractor
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room TypeScript Implementation
+ * @standard ISO BMFF (MP4/MOV) stts Sample-Duration Parsing; Monotonic Media PTS Contract
+ * @req REQ-SYNC-005
+ * @determinism 100% Deterministic (Bounded File.slice() Reads; Strictly Monotonic PTS; Structured Diagnostics)
+ * @units Time: s | Frame Index | Bytes
+ *
  * Video Presentation Timestamp (PTS) Extractor
  *
  * Extracts true per-frame timestamps (`ptsSec[]`) without loading multi-GB files into RAM:
@@ -9,6 +17,7 @@
  */
 
 import type { UnifiedFrameSource } from '../video/unifiedFrameSource';
+import { recordSwallowedException } from './diagnosticLog';
 
 export interface ExtractedPtsTable {
   timestampsSec: number[];
@@ -277,7 +286,7 @@ export function recordRvfcTimestamp(
         ptsMap.set(frameIndex, meta.mediaTime);
       }
     });
-  } catch {
-    // ignore unsupported runtime contexts
+  } catch (err: unknown) {
+    recordSwallowedException('videoPtsExtractor.captureVideoFramePts', err, `frame=${frameIndex}`);
   }
 }

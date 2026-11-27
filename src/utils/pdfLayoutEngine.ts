@@ -1,3 +1,12 @@
+/**
+ * @module pdfLayoutEngine
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room TypeScript Implementation
+ * @standard IS/ISO/IEC 17025:2017 Cl. 7.8.2.1; A4 Technical Report Typography
+ * @req REQ-MET-006
+ * @determinism 100% Deterministic (WinAnsi ASCII Sanitizer; Non-Overlapping Footer Layout)
+ * @units Typography: pt (1/72 in) | Page: A4 (595.28 x 841.89 pt)
+ */
 import {
   PDFDocument,
   PDFFont,
@@ -70,6 +79,10 @@ export interface WordChromeConfig {
   generatedDateTime: string;
   /** Optional user-configured organization or custom footer label */
   footerLabel?: string;
+  /** Optional release version string (from package.json) stamped in running footer */
+  softwareVersion?: string;
+  /** Optional software classification statement (e.g. Non-Flight-Critical Ground Support Software) */
+  softwareClassification?: string;
   skipFirstPageHeader?: boolean;
   skipFirstPageFooter?: boolean;
 }
@@ -79,18 +92,29 @@ export interface WordChromeConfig {
  * - If footerLabel is set: `<footerLabel> | Generated: YYYY-MM-DD HH:MM`
  * - Else if testId is set: `Test ID: <testId> | Generated: YYYY-MM-DD HH:MM`
  * - Else: `Generated: YYYY-MM-DD HH:MM`
+ * When `softwareVersion` is provided, appends ` | v<softwareVersion>`.
  */
-export function formatWordFooterLeft(chrome: Pick<WordChromeConfig, 'footerLabel' | 'testId' | 'generatedDateTime'>): string {
-  const ts = sanitizeWinAnsiAscii(chrome.generatedDateTime || '').replace(/\s*UTC$/i, '').slice(0, 16).trim();
-  const label = sanitizeWinAnsiAscii(chrome.footerLabel || '').trim();
-  const testId = sanitizeWinAnsiAscii(chrome.testId || '').trim();
+export function formatWordFooterLeft(
+  chrome: Pick<WordChromeConfig, 'footerLabel' | 'testId' | 'generatedDateTime' | 'softwareVersion'>
+): string {
+  const rawTs = sanitizeWinAnsiAscii(chrome.generatedDateTime || '').trim();
+  const isIst = /\+05:30\s*\(IST\)/i.test(rawTs);
+  const ts = isIst
+    ? rawTs
+    : rawTs.replace(/\s*UTC$/i, '').slice(0, 16).trim();
+  const rawLabel = sanitizeWinAnsiAscii(chrome.footerLabel || '').trim();
+  const rawTestId = sanitizeWinAnsiAscii(chrome.testId || '').trim();
+  const label = rawLabel.length > 34 ? `${rawLabel.slice(0, 31)}...` : rawLabel;
+  const testId = rawTestId.length > 26 ? `${rawTestId.slice(0, 23)}...` : rawTestId;
+  const ver = sanitizeWinAnsiAscii(chrome.softwareVersion || '').replace(/^v/i, '').trim();
+  const verSuffix = ver ? ` | v${ver}` : '';
   if (label) {
-    return `${label} | Generated: ${ts}`;
+    return `${label} | Generated: ${ts}${verSuffix}`;
   }
   if (testId) {
-    return `Test ID: ${testId} | Generated: ${ts}`;
+    return `Test ID: ${testId} | Generated: ${ts}${verSuffix}`;
   }
-  return `Generated: ${ts}`;
+  return `Generated: ${ts}${verSuffix}`;
 }
 
 /**
@@ -364,6 +388,7 @@ export class WordPdfDocumentEngine {
     metaRows: Array<[string, string, string, string]>;
     logoImage?: PDFImage | null;
     distributionStatement?: string;
+    softwareClassification?: string;
   }): void {
     const page = this.currentPage;
 
@@ -550,6 +575,26 @@ export class WordPdfDocumentEngine {
     } else {
       this.cursorY -= 4;
     }
+
+    if (params.softwareClassification && params.softwareClassification.trim().length > 0) {
+      const clsLines = this.wrapText(
+        `Software Classification: ${params.softwareClassification.trim()}`,
+        this.fontItalic,
+        7.8,
+        CONTENT_WIDTH_PT
+      );
+      for (const cl of clsLines) {
+        this.drawSafeText(page, cl, {
+          x: MARGIN_X_PT,
+          y: this.cursorY,
+          size: 7.8,
+          font: this.fontItalic,
+          color: WORD_COLORS.chromeGray,
+        });
+        this.cursorY -= 10;
+      }
+      this.cursorY -= 4;
+    }
   }
 
   /**
@@ -565,10 +610,14 @@ export class WordPdfDocumentEngine {
     author: string;
     reviewer: string;
     testDate: string;
+    issuedIstTimestamp?: string;
+    softwareVersion?: string;
+    activeProfileId?: string;
     analysisModeLabel: string;
     verdictSummary: string;
     programOrContract?: string;
     distributionStatement?: string;
+    softwareClassification?: string;
     logoImage?: PDFImage | null;
   }): void {
     this.hasDedicatedCover = true;
@@ -671,7 +720,7 @@ export class WordPdfDocumentEngine {
       borderColor: WORD_COLORS.ruleDark,
       borderWidth: 0.75,
     });
-    this.drawSafeText(page, 'RANGE SAFETY METROLOGY CERTIFICATION SUMMARY', {
+    this.drawSafeText(page, 'NABL-141 / JCGM 100 METROLOGY CONFORMITY SUMMARY', {
       x: MARGIN_X_PT + 12,
       y: y - 16,
       size: 9,
@@ -699,20 +748,36 @@ export class WordPdfDocumentEngine {
       ['Analysis Methodology', params.analysisModeLabel],
       ['Test Facility / Range', params.facility],
       ['Prepared By (Analyst)', params.author],
-      ['Reviewed By (Range Safety)', params.reviewer],
-      ['Test / Report Date', params.testDate],
+      ['Reviewed By (Metrology / QA)', params.reviewer],
+      ['Test Execution Date', params.testDate],
+      ...(params.issuedIstTimestamp?.trim()
+        ? [['Report Issue Timestamp (IST)', params.issuedIstTimestamp.trim()]]
+        : []),
+      ...(params.softwareVersion?.trim() || params.activeProfileId?.trim()
+        ? [
+            [
+              'Software Build / Profile',
+              `v${(params.softwareVersion || '').replace(/^v/i, '')}${
+                params.activeProfileId ? ` | Profile: ${params.activeProfileId}` : ''
+              }`.trim(),
+            ],
+          ]
+        : []),
       ['Classification / Distribution', params.classification],
+      ...(params.softwareClassification?.trim()
+        ? [['Software Classification', params.softwareClassification.trim()]]
+        : []),
     ];
-    this.cursorY = Math.min(y - boxH - 28, 345);
+    this.cursorY = Math.min(y - boxH - 22, 375);
     this.addTable({
       columns: [
         { header: 'Document Control Field', width: 165, align: 'left' },
         { header: 'Recorded Trial Specification', width: CONTENT_WIDTH_PT - 165, align: 'left' },
       ],
       rows: coverRows,
-      fontSize: 9.2,
-      headerFontSize: 8.8,
-      rowPaddingY: 4.5,
+      fontSize: 8.6,
+      headerFontSize: 8.5,
+      rowPaddingY: 3.6,
     });
 
     if (params.distributionStatement && params.distributionStatement.trim().length > 0) {
@@ -1339,7 +1404,7 @@ export class WordPdfDocumentEngine {
         ? customRows
         : [
             ['Prepared By (Analyst)', params.author || 'Optical Metrology Engineer', '', params.dateStr],
-            ['Reviewed By (Range Safety Officer)', params.reviewer || 'Range Safety Authority', '', ''],
+            ['Reviewed By (Metrology / QA)', params.reviewer || 'Quality Assurance Authority', '', ''],
             ['Facility / Issuing Authority', params.facility || 'Optical Test Range', '', ''],
           ];
 
@@ -1368,7 +1433,11 @@ export class WordPdfDocumentEngine {
     const totalPages = this.pages.length;
     const cleanTitle = sanitizeWinAnsiAscii(chrome.documentTitle || 'Optical Trajectory Analysis Report');
     this.pdfDoc.setTitle(cleanTitle);
-    this.pdfDoc.setSubject('Optical Trajectory Analysis Report');
+    this.pdfDoc.setSubject(
+      sanitizeWinAnsiAscii(
+        chrome.softwareClassification || 'Optical Trajectory Analysis Report'
+      )
+    );
     this.pdfDoc.setCreator('Optical Trajectory Analysis Report');
     this.pdfDoc.setProducer('Optical Trajectory Analysis Report');
 
@@ -1425,14 +1494,16 @@ export class WordPdfDocumentEngine {
           color: WORD_COLORS.hairline,
         });
 
-        const leftFitted = this.fitSingleLine(footerLeft, this.fontRegular, 8.0, CONTENT_WIDTH_PT - 80);
         const pageStr = `Page ${pageNum} of ${totalPages}`;
-        const pageStrW = this.fontRegular.widthOfTextAtSize(pageStr, 8.2);
+        const pageStrW = this.fontBold.widthOfTextAtSize(pageStr, 8.2);
+        // Guarantee strict non-overlapping clearance (>= 14 pt) between left IST+version footer and right Page X of Y
+        const maxLeftFooterW = Math.max(120, CONTENT_WIDTH_PT - pageStrW - 14);
+        const leftFitted = this.fitSingleLine(footerLeft, this.fontRegular, 7.6, maxLeftFooterW);
 
         this.drawSafeText(page, leftFitted, {
           x: MARGIN_X_PT,
           y: footerY,
-          size: 8.0,
+          size: 7.6,
           font: this.fontRegular,
           color: WORD_COLORS.chromeGray,
         });
@@ -1443,6 +1514,21 @@ export class WordPdfDocumentEngine {
           font: this.fontBold,
           color: WORD_COLORS.chromeGray,
         });
+        if (chrome.softwareClassification && chrome.softwareClassification.trim().length > 0) {
+          const swFitted = this.fitSingleLine(
+            chrome.softwareClassification.trim(),
+            this.fontItalic,
+            6.8,
+            CONTENT_WIDTH_PT
+          );
+          this.drawSafeText(page, swFitted, {
+            x: MARGIN_X_PT,
+            y: footerY - 10,
+            size: 6.8,
+            font: this.fontItalic,
+            color: WORD_COLORS.chromeGray,
+          });
+        }
       }
     }
 

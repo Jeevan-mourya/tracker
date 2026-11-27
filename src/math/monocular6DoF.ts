@@ -1,4 +1,12 @@
 /**
+ * @module monocular6DoF
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room TypeScript Implementation
+ * @standard ISO 1151-1; NABL-141 Issue 04; JCGM 100:2008
+ * @req REQ-GEO-003, REQ-GEO-004, REQ-SEC-003
+ * @determinism 100% Deterministic (Bounded Jacobi SVD, Newton-Raphson & LM Iterations; Finite SI Guards)
+ * @units Length: m | Angle: deg/rad | Image: px | Velocity: m/s | Angular Rate: deg/s
+ *
  * Defense-Grade Monocular & Stereo 6-DOF Store Separation Photogrammetry Engine
  * (Range Instrumentation Photogrammetry Architecture)
  *
@@ -309,7 +317,19 @@ export function matrixToRodrigues(R: Mat3): Vec3 {
  * Operates directly on columns of A (zero column pre-normalization and without forming A^T A),
  * preserving full floating-point precision on slender, highly anisotropic geometries.
  */
+export const MAX_JACOBI_SVD_SWEEPS = 30;
+export const MAX_UNDISTORT_NEWTON_ITERATIONS = 15;
+export const MAX_POSIT_ITERATIONS = 10;
+
 export function svd3x3(A: Mat3): { U: Mat3; S: Vec3; V: Mat3 } {
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 3; c++) {
+      if (!Number.isFinite(A[r][c])) {
+        return { U: identityMat3(), S: [0, 0, 0], V: identityMat3() };
+      }
+    }
+  }
+
   const B: Mat3 = [
     [A[0][0], A[0][1], A[0][2]],
     [A[1][0], A[1][1], A[1][2]],
@@ -324,7 +344,7 @@ export function svd3x3(A: Mat3): { U: Mat3; S: Vec3; V: Mat3 } {
   ];
 
   // One-sided Jacobi sweeps orthogonalizing columns of B = A * V
-  for (let sweep = 0; sweep < 30; sweep++) {
+  for (let sweep = 0; sweep < MAX_JACOBI_SVD_SWEEPS; sweep++) {
     let converged = true;
     for (const [p, q] of pairs) {
       let alpha = 0;
@@ -858,10 +878,14 @@ export function undistortPixelToNormalized(
     return { xn: xd, yn: yd };
   }
 
+  if (!Number.isFinite(xd) || !Number.isFinite(yd)) {
+    return { xn: 0, yn: 0 };
+  }
+
   let x = xd;
   let y = yd;
 
-  for (let iter = 0; iter < 15; iter++) {
+  for (let iter = 0; iter < MAX_UNDISTORT_NEWTON_ITERATIONS; iter++) {
     const r2 = x * x + y * y;
     const r4 = r2 * r2;
     const r6 = r4 * r2;
@@ -879,13 +903,16 @@ export function undistortPixelToNormalized(
     const j22 = radial + 2 * y * y * dRadialDr2 + 6 * p1 * y + 2 * p2 * x;
 
     const det = j11 * j22 - j12 * j21;
-    if (Math.abs(det) < 1e-12) break;
+    if (!Number.isFinite(det) || Math.abs(det) < 1e-12) break;
 
-    x -= (j22 * fx - j12 * fy) / det;
-    y -= (-j21 * fx + j11 * fy) / det;
+    const nextX = x - (j22 * fx - j12 * fy) / det;
+    const nextY = y - (-j21 * fx + j11 * fy) / det;
+    if (!Number.isFinite(nextX) || !Number.isFinite(nextY)) break;
+    x = nextX;
+    y = nextY;
   }
 
-  return { xn: x, yn: y };
+  return Number.isFinite(x) && Number.isFinite(y) ? { xn: x, yn: y } : { xn: xd, yn: yd };
 }
 
 // ============================================================================
@@ -1083,7 +1110,7 @@ export function computeInitialPnPPose(
     valid: true,
   };
 
-  for (let iter = 0; iter < 10; iter++) {
+  for (let iter = 0; iter < MAX_POSIT_ITERATIONS; iter++) {
     const pseudoCamPts: Vec3[] = [];
     for (let i = 0; i < n; i++) {
       const zi = Math.max(0.1, depths[i]);

@@ -1,4 +1,14 @@
+/**
+ * @module physics
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room TypeScript Implementation
+ * @standard ISO 1151-1; Fritsch-Carlson Monotone Cubic Hermite (PCHIP) Differentiation
+ * @req REQ-GEO-005, REQ-GEO-006
+ * @determinism 100% Deterministic (Finite SI-Unit Kinematics; Zero Math.random())
+ * @units Length: m | Time: s | Velocity: m/s | Accel: m/s^2 | Mass: kg | Energy: J | Image: px
+ */
 import { PointStep, Calibration, CoordinateAxes, FitResult, FitType, PlotVariable } from '../types';
+import { resolveSoundSpeedMps } from './metrologicalTraceability';
 
 /**
  * Convert pixel length to meters based on calibration stick
@@ -85,9 +95,11 @@ export function worldToPixel(
 export function computeKinematics(
   steps: PointStep[],
   mass: number = 0.1, // kg
-  gravity: number = 9.81 // m/s²
+  gravity: number = 9.81, // m/s²
+  soundSpeedMps?: number
 ): PointStep[] {
   if (steps.length === 0) return [];
+  const localSoundSpeed = resolveSoundSpeedMps(soundSpeedMps);
 
   // Sort by time / frame
   const sorted = [...steps].sort((a, b) => a.frame - b.frame);
@@ -195,9 +207,9 @@ export function computeKinematics(
     result[i].ay = ay;
     result[i].a = ax !== null && ay !== null ? Math.hypot(ax, ay) : null;
 
-    // Defense & Aerospace Ballistics Metrics (Photron / Phantom high-speed standards)
+    // Defense & Aerospace Ballistics Metrics (local Cramer 1993 moist-air speed of sound)
     if (result[i].v !== null && result[i].v !== undefined) {
-      result[i].machNumber = result[i].v! / 343.0; // Mach at sea level standard atmosphere
+      result[i].machNumber = result[i].v! / localSoundSpeed;
     } else {
       result[i].machNumber = null;
     }

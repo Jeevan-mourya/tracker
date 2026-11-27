@@ -4,6 +4,11 @@
  * Used in defense ballistics, aerospace propulsion, hypersonic shockwaves, and impact testing.
  */
 
+import {
+  resolveSoundSpeedMps,
+  type AmbientRangeEnvironment,
+} from './metrologicalTraceability';
+
 export interface HighSpeedCameraModel {
   id: string;
   manufacturer: string;
@@ -170,10 +175,14 @@ export function formatHighSpeedTime(
 }
 
 /**
- * Convert velocity in m/s to Mach number at sea level standard atmosphere (343 m/s)
+ * Convert velocity in m/s to Mach number using local Cramer (1993) moist-air speed of sound
+ * (falls back to standard dry sea-level atmosphere ~343.21 m/s when omitted).
  */
-export function velocityToMach(speedMps: number, soundSpeedMps = 343.0): number {
-  return speedMps / soundSpeedMps;
+export function velocityToMach(
+  speedMps: number,
+  soundSpeedOrAmbient?: number | Partial<AmbientRangeEnvironment>
+): number {
+  return speedMps / resolveSoundSpeedMps(soundSpeedOrAmbient);
 }
 
 /**

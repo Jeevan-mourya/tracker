@@ -1,5 +1,34 @@
 import React, { useState } from 'react';
-import { Track, PointStep, ClipSettings, AnalysisMode, GraphConfig, TriangulationConfig } from '../types';
+import {
+  Track,
+  PointStep,
+  ClipSettings,
+  AnalysisMode,
+  GraphConfig,
+  TriangulationConfig,
+  Calibration,
+  AmbientRangeEnvironment,
+  AuditTrailEntry,
+  MetrologicalTraceabilityRecord,
+  ProvenanceHashRecord,
+} from '../types';
+import {
+  NABL141_DEFAULT_PROFILE,
+  MetrologyStandardsProfile,
+} from '../config/metrologyStandardsProfile';
+import {
+  computeAmbientPhysics,
+  evaluateCertificateExpiry,
+  resolveSoundSpeedMps,
+} from '../utils/metrologicalTraceability';
+import { computeSha256Hex } from '../utils/provenanceHash';
+import { formatIstTimestamp, verifyAuditTrailIntegrity } from '../utils/auditTrail';
+import {
+  APP_VERSION,
+  CLEAN_ROOM_DECLARATION,
+  ISO_17025_DISCLOSURES,
+  formatIso17025MethodDeviations,
+} from '../config/appReleaseMeta';
 import { Copy, Download, Trash2, Check, Shield, Clock } from 'lucide-react';
 import { formatHighSpeedTime } from '../utils/highSpeedCameras';
 import {
@@ -11,7 +40,23 @@ import {
   getStepUniqueKey,
   DEFAULT_GRAPH_CONFIG,
 } from '../utils/sixChannelGraphing';
-import { formatCompactAbsoluteError } from '../utils/metrologyErrorEngine';
+import {
+  DECISION_RULE_17025_STATEMENT,
+  SOFTWARE_CLASSIFICATION_STATEMENT,
+  formatCompactAbsoluteError,
+  formatMetrologyGradeDisplay,
+  formatNuEff,
+} from '../utils/metrologyErrorEngine';
+
+export interface CertifiedCsvProvenanceOptions {
+  metrologyProfile?: MetrologyStandardsProfile;
+  traceability?: MetrologicalTraceabilityRecord;
+  ambientEnvironment?: AmbientRangeEnvironment;
+  provenanceHashes?: ProvenanceHashRecord;
+  auditTrail?: AuditTrailEntry[];
+  /** Optional injectable clock for deterministic ISO 17025 issue timestamping */
+  now?: () => Date;
+}
 
 interface TableViewProps {
   tracks: Track[];
@@ -21,7 +66,14 @@ interface TableViewProps {
   analysisMode?: AnalysisMode;
   graphConfig?: GraphConfig;
   triangulation?: TriangulationConfig;
+  calibration?: Calibration;
   irigOriginIso?: string;
+  metrologyProfile?: MetrologyStandardsProfile;
+  traceability?: MetrologicalTraceabilityRecord;
+  ambientEnvironment?: AmbientRangeEnvironment;
+  provenanceHashes?: ProvenanceHashRecord;
+  auditTrail?: AuditTrailEntry[];
+  onExportCsvComplete?: (info: { csvSha256: string; fileName: string }) => void;
   onSelectFrame: (frame: number) => void;
   onSelectEventTime?: (tauSec: number, cam1Frame?: number, cam2Frame?: number) => void;
   onDeletePoint: (frame: number) => void;
@@ -40,10 +92,15 @@ export function buildCertifiedDefenseTelemetryCSV(
   viewMode: 'standard' | 'defense' = 'defense',
   effectiveUnit: 's' | 'ms' | 'us' | 'ns' = 's',
   triangulation?: TriangulationConfig,
-  irigOriginIsoOverride?: string
+  irigOriginIsoOverride?: string,
+  calibration?: Calibration,
+  provenanceOptions?: CertifiedCsvProvenanceOptions
 ): string {
   const rawSteps = activeTrack?.steps || [];
   if (rawSteps.length === 0) return '';
+
+  const activeProfile = provenanceOptions?.metrologyProfile ?? NABL141_DEFAULT_PROFILE;
+  const localSoundSpeedMps = resolveSoundSpeedMps(provenanceOptions?.ambientEnvironment);
 
   const refFrameMode = graphConfig?.referenceFrameMode ?? 'M_wrt_L';
   const coordConv = graphConfig?.coordConvention ?? 'NED_Z_DOWN';
@@ -55,7 +112,13 @@ export function buildCertifiedDefenseTelemetryCSV(
   };
   const activeVirtPtId = graphConfig?.activeVirtualPointId;
 
-  const steps = conditionStepsForGraphing(rawSteps, filterCfg, refFrameMode, activeVirtPtId);
+  const steps = conditionStepsForGraphing(
+    rawSteps,
+    filterCfg,
+    refFrameMode,
+    activeVirtPtId,
+    localSoundSpeedMps
+  );
   const sorted = [...steps].sort((a, b) => {
     if (a.eventTimeSec !== undefined || b.eventTimeSec !== undefined) {
       const dt = (a.eventTimeSec ?? a.time) - (b.eventTimeSec ?? b.time);
@@ -109,16 +172,45 @@ export function buildCertifiedDefenseTelemetryCSV(
       ? '6dof'
       : '2d';
 
+  const ATTITUDE_VARS = new Set([
+    'roll',
+    'pitch',
+    'yaw',
+    'omegaRoll',
+    'omegaPitch',
+    'omegaYaw',
+    'alphaRoll',
+    'alphaPitch',
+    'alphaYaw',
+  ]);
+  const rawVarY = graphConfig?.varY ?? DEFAULT_GRAPH_CONFIG.varY;
+  const safeVarY =
+    analysisMode !== '6DOF' && ATTITUDE_VARS.has(rawVarY)
+      ? analysisMode === '3D'
+        ? 'z'
+        : 'y'
+      : rawVarY;
+
   const effectiveGraphCfg: GraphConfig = {
     ...DEFAULT_GRAPH_CONFIG,
     ...graphConfig,
+    varY: safeVarY,
   };
 
   const { panel1ErrorReport } = deriveSixChannelSeries(
     rawSteps,
     effectiveGraphCfg,
     true,
-    { analysisMode: normMode, fps: clip?.fps || 500 }
+    {
+      analysisMode: normMode,
+      fps: clip?.fps || 500,
+      calibration,
+      triangulation,
+      profile: activeProfile,
+      traceability: provenanceOptions?.traceability,
+      ambientEnvironment: provenanceOptions?.ambientEnvironment,
+      soundSpeedMps: localSoundSpeedMps,
+    }
   );
 
   const frameErrorLookup = new Map(
@@ -144,28 +236,148 @@ export function buildCertifiedDefenseTelemetryCSV(
     );
   }
 
+  const modeSpecificHeaderLines: string[] =
+    analysisMode === '6DOF'
+      ? [
+          `# Relative Reference Frame: ${refFrameMode}`,
+          `# Coordinate Axes Convention: ${coordConv}`,
+          `# 6-DOF Sign & Direction Matrix: ${signMatrixHeader}`,
+          `# Active Virtual Critical Point: ${activeVirtPtId || 'vp-cg (Missile CG)'}`,
+          `# Minimum Store-to-Pylon Clearance: ${minClearanceLine}`,
+        ]
+      : analysisMode === '3D'
+      ? [
+          `# Stereo Calibration Method: ${
+            triangulation?.method === 'convergent-stereo'
+              ? '11-Parameter Normalized DLT (Convergent Stereo)'
+              : triangulation?.method === 'orthogonal-front-top'
+              ? 'Orthogonal Dual-Stick (Front + Top)'
+              : 'Orthogonal Dual-Stick (Front + Side)'
+          }`,
+          `# Coordinate Axes Convention: ${coordConv}`,
+        ]
+      : [
+          `# Planar Calibration Scale: ${(calibration?.pixelsPerMeter || calibration?.scale || 1).toFixed(2)} px/m`,
+        ];
+
+  const isMicroDisp = Boolean(panel1ErrorReport.isMicroDisplacementRegime);
+  const k95 = panel1ErrorReport.coverageFactorK ?? 2.0;
+  const nuEffStr = formatNuEff(panel1ErrorReport.effectiveDegreesOfFreedom ?? Infinity);
+  const u95Text =
+    panel1ErrorReport.expandedUncertaintyAbs !== undefined &&
+    Number.isFinite(panel1ErrorReport.expandedUncertaintyAbs)
+      ? formatCompactAbsoluteError(panel1ErrorReport.expandedUncertaintyAbs, panel1ErrorReport.unit)
+      : formatCompactAbsoluteError(panel1ErrorReport.absoluteRMSE * k95, panel1ErrorReport.unit);
+  const ucText = formatCompactAbsoluteError(panel1ErrorReport.absoluteRMSE, panel1ErrorReport.unit);
+  const primaryGuardBand = panel1ErrorReport.guardBandEvaluations?.[0];
+  const reprojText =
+    panel1ErrorReport.meanReprojectionErrorPx !== null &&
+    panel1ErrorReport.meanReprojectionErrorPx !== undefined &&
+    Number.isFinite(panel1ErrorReport.meanReprojectionErrorPx)
+      ? `${panel1ErrorReport.meanReprojectionErrorPx.toFixed(3)} px`
+      : 'N/A';
+  const gradeDisplay = formatMetrologyGradeDisplay(
+    panel1ErrorReport.metrologyGrade,
+    panel1ErrorReport.metrologyGradeLabel
+  );
+
+  const issueDate = provenanceOptions?.now ? provenanceOptions.now() : new Date();
+  const reportIssueIstTimestamp = formatIstTimestamp(issueDate);
+  const methodDeviationsLine = formatIso17025MethodDeviations(panel1ErrorReport, triangulation);
+
+  const provenanceHeaderLines: string[] = [
+    `# Software Version: v${APP_VERSION}`,
+    `# Software Origin: ${CLEAN_ROOM_DECLARATION}`,
+    `# Report Issue Timestamp (IST): ${reportIssueIstTimestamp}`,
+    ...(provenanceOptions?.traceability?.testDateIso
+      ? [`# Test Execution Date (ISO): ${provenanceOptions.traceability.testDateIso}`]
+      : []),
+    `# Metrology Standards Profile: ${activeProfile.profileId} (${activeProfile.displayName}, v${activeProfile.version})`,
+    `# Local Speed of Sound a(T, P, RH): ${localSoundSpeedMps.toFixed(2)} m/s`,
+  ];
+  if (provenanceOptions?.ambientEnvironment) {
+    const amb = provenanceOptions.ambientEnvironment;
+    const phys = computeAmbientPhysics({
+      ambient: amb,
+      traceability: provenanceOptions.traceability,
+      profile: activeProfile,
+    });
+    provenanceHeaderLines.push(
+      `# Ambient Range Conditions: T=${amb.ambientTempC.toFixed(2)} deg C (+/-${amb.tempUncertaintyHalfWidthC.toFixed(2)} deg C), P=${amb.ambientPressureHpa.toFixed(2)} hPa, RH=${amb.relativeHumidityPct.toFixed(1)}%`,
+      `# Active Thermal Scale Correction (Non-Mutating): L0=${phys.nominalLengthM.toFixed(4)} m -> L_eff=${phys.effectiveLengthM.toFixed(6)} m (${phys.thermalCorrectionPpm >= 0 ? '+' : ''}${phys.thermalCorrectionPpm.toFixed(1)} ppm)`
+    );
+  }
+  if (provenanceOptions?.traceability) {
+    const tr = provenanceOptions.traceability;
+    const exp = evaluateCertificateExpiry(tr);
+    provenanceHeaderLines.push(
+      `# CSIR-NPL / NABL Certificate: ${tr.certificateNumber} (${tr.issuingLaboratory}) | Due: ${tr.calibrationDueDateIso} | Status: ${
+        exp.certificateExpired ? `EXPIRED (${exp.daysPastExpiry}d overdue; Grade capped at ${activeProfile.expiryCapGrade})` : 'VALID'
+      }`
+    );
+  }
+  if (provenanceOptions?.provenanceHashes?.cam1VideoSha256) {
+    provenanceHeaderLines.push(
+      `# Video Cam 1 SHA-256: ${provenanceOptions.provenanceHashes.cam1VideoSha256}`
+    );
+  }
+  if (provenanceOptions?.provenanceHashes?.cam2VideoSha256) {
+    provenanceHeaderLines.push(
+      `# Video Cam 2 SHA-256: ${provenanceOptions.provenanceHashes.cam2VideoSha256}`
+    );
+  }
+  if (provenanceOptions?.provenanceHashes?.projectCanonicalSha256) {
+    provenanceHeaderLines.push(
+      `# Project State SHA-256: ${provenanceOptions.provenanceHashes.projectCanonicalSha256}`
+    );
+  }
+  const auditVerify = verifyAuditTrailIntegrity(provenanceOptions?.auditTrail ?? []);
+  provenanceHeaderLines.push(
+    `# Audit Trail Integrity (IST UTC+05:30): ${
+      auditVerify.intact
+        ? `Hash Chain: INTACT (${auditVerify.verifiedCount} entries)`
+        : `Hash Chain: TAMPER DETECTED — BROKEN at Seq #${auditVerify.brokenAtSeq ?? '?'} (${auditVerify.reason || 'integrity mismatch'})`
+    }`
+  );
+
   const metadataHeaderLines = [
     `# ==============================================================================`,
-    `# CERTIFIED DEFENSE TELEMETRY & RANGE SAFETY METROLOGY EXPORT`,
+    `# NABL-141 ISSUE 04 / JCGM 100 (GUM) CERTIFIED OPTICAL TELEMETRY EXPORT`,
+    `# Software Classification: ${SOFTWARE_CLASSIFICATION_STATEMENT}`,
     `# Track Name: ${activeTrack.name} (ID: ${activeTrack.id})`,
     `# Active Workspace Mode: ${analysisMode}`,
-    `# Relative Reference Frame: ${refFrameMode}`,
-    `# Coordinate Axes Convention: ${coordConv}`,
-    `# 6-DOF Sign & Direction Matrix: ${signMatrixHeader}`,
+    ...modeSpecificHeaderLines,
     `# Event-Zero Tare Frame (t0): Frame #${refStep.frame} (t0 = ${refStep.time.toFixed(6)} s)`,
     `# Derivative Conditioning Filter: ${filterLabel}`,
-    `# Active Virtual Critical Point: ${activeVirtPtId || 'vp-cg (Missile CG)'}`,
-    `# Minimum Store-to-Pylon Clearance: ${minClearanceLine}`,
     `# Sample Rate: ${clip?.fps || 500} fps`,
     ...irigHeaderLines,
+    ...provenanceHeaderLines,
     `# ==============================================================================`,
-    `# METROLOGICAL ACCURACY SUMMARY`,
-    `# Overall Analysis Accuracy: ${panel1ErrorReport.overallAccuracyPct.toFixed(2)}%`,
-    `# Span-Normalized RMS Error (NRMSE): ${panel1ErrorReport.nrmsePct.toFixed(2)}% (±${panel1ErrorReport.absoluteRMSE.toFixed(4)} ${panel1ErrorReport.unit})`,
-    `# 95% Confidence Bound (2-Sigma): ${panel1ErrorReport.p95ErrorPct.toFixed(2)}%`,
+    `# METROLOGICAL UNCERTAINTY & CONFORMITY SUMMARY (NABL-141 / IS/ISO/IEC 17025:2017)`,
+    `# Metrology Grade: ${gradeDisplay}`,
+    `# Expanded Uncertainty (U_95.45): ${u95Text} (u_c = ${ucText}, k_95.45 = ${k95.toFixed(2)}, nu_eff = ${nuEffStr})`,
+    `# Overall Spatial Accuracy: ${
+      isMicroDisp ? 'N/A (Micro-Displacement Regime)' : `${panel1ErrorReport.overallAccuracyPct.toFixed(2)}%`
+    }`,
+    `# Span-Normalized RMS Error (NRMSE): ${
+      isMicroDisp
+        ? `N/A (Micro-Displacement Regime; U_95.45 = ${u95Text})`
+        : `${(panel1ErrorReport.spanNormalizedNrmsePct ?? panel1ErrorReport.nrmsePct).toFixed(2)}% (${formatCompactAbsoluteError(panel1ErrorReport.absoluteRMSE, panel1ErrorReport.unit)})`
+    }`,
     `# Peak Instantaneous Error: ${panel1ErrorReport.maxErrorPct.toFixed(2)}% @ Frame #${panel1ErrorReport.worstFrameIndex}`,
-    `# Mean Optical Reprojection Residual: ${panel1ErrorReport.meanReprojectionErrorPx.toFixed(2)} px`,
-    `# Range Safety Metrology Grade: GRADE ${panel1ErrorReport.metrologyGrade} (${panel1ErrorReport.gradeDescription})`,
+    `# Mean Optical Reprojection Residual: ${reprojText}`,
+    `# Method Deviations / Exclusions (IS/ISO/IEC 17025 Cl. 7.8.2.1): ${methodDeviationsLine}`,
+    ...(panel1ErrorReport.certificateExpired && panel1ErrorReport.certificateExpiryNotice
+      ? [`# CERTIFICATE EXPIRY WARNING: ${panel1ErrorReport.certificateExpiryNotice}`]
+      : []),
+    ...(primaryGuardBand
+      ? [
+          `# Guard-Band Conformity (Cl. 7.8.6): ${primaryGuardBand.status} (${primaryGuardBand.summary})`,
+        ]
+      : []),
+    `# ${DECISION_RULE_17025_STATEMENT}`,
+    `# ${ISO_17025_DISCLOSURES.testItemScopeStatement}`,
+    `# ${ISO_17025_DISCLOSURES.nonPartialReproductionClause}`,
     `# ==============================================================================`,
   ];
 
@@ -419,7 +631,14 @@ export const TableView: React.FC<TableViewProps> = ({
   analysisMode = '2D',
   graphConfig,
   triangulation,
+  calibration,
   irigOriginIso,
+  metrologyProfile,
+  traceability,
+  ambientEnvironment,
+  provenanceHashes,
+  auditTrail,
+  onExportCsvComplete,
   onSelectFrame,
   onSelectEventTime,
   onDeletePoint,
@@ -429,6 +648,7 @@ export const TableView: React.FC<TableViewProps> = ({
   const [tableTimeUnit, setTableTimeUnit] = useState<'auto' | 's' | 'ms' | 'us' | 'ns'>(clip?.timeUnit || 'auto');
 
   const activeTrack = tracks.find((t) => t.id === activeTrackId) || tracks[0];
+  const localSoundSpeedMps = resolveSoundSpeedMps(ambientEnvironment);
   const steps = React.useMemo(() => {
     const raw = activeTrack ? activeTrack.steps : [];
     if (raw.length === 0) return [];
@@ -436,9 +656,16 @@ export const TableView: React.FC<TableViewProps> = ({
       raw,
       graphConfig?.filterConfig ?? { type: 'raw', windowSize: 7, polyOrder: 2, cutoffHz: 45 },
       graphConfig?.referenceFrameMode ?? 'M_wrt_L',
-      graphConfig?.activeVirtualPointId
+      graphConfig?.activeVirtualPointId,
+      localSoundSpeedMps
     );
-  }, [activeTrack, graphConfig?.filterConfig, graphConfig?.referenceFrameMode, graphConfig?.activeVirtualPointId]);
+  }, [
+    activeTrack,
+    graphConfig?.filterConfig,
+    graphConfig?.referenceFrameMode,
+    graphConfig?.activeVirtualPointId,
+    localSoundSpeedMps,
+  ]);
   const fps = clip?.fps || 30;
 
   const errorReport = React.useMemo(() => {
@@ -449,15 +676,51 @@ export const TableView: React.FC<TableViewProps> = ({
         : analysisMode === '6DOF'
         ? '6dof'
         : '2d';
+    const ATTITUDE_VARS = new Set([
+      'roll',
+      'pitch',
+      'yaw',
+      'omegaRoll',
+      'omegaPitch',
+      'omegaYaw',
+      'alphaRoll',
+      'alphaPitch',
+      'alphaYaw',
+    ]);
+    const rawVarY = graphConfig?.varY ?? DEFAULT_GRAPH_CONFIG.varY;
+    const safeVarY =
+      analysisMode !== '6DOF' && ATTITUDE_VARS.has(rawVarY)
+        ? analysisMode === '3D'
+          ? 'z'
+          : 'y'
+        : rawVarY;
     const effectiveGraphCfg: GraphConfig = {
       ...DEFAULT_GRAPH_CONFIG,
       ...graphConfig,
+      varY: safeVarY,
     };
     return deriveSixChannelSeries(raw, effectiveGraphCfg, true, {
       analysisMode: normMode,
       fps,
+      calibration,
+      triangulation,
+      profile: metrologyProfile,
+      traceability,
+      ambientEnvironment,
+      soundSpeedMps: localSoundSpeedMps,
     }).panel1ErrorReport;
-  }, [activeTrack, graphConfig, analysisMode, fps]);
+  }, [
+    activeTrack,
+    graphConfig,
+    analysisMode,
+    fps,
+    calibration,
+    triangulation,
+    metrologyProfile,
+    traceability,
+    ambientEnvironment,
+    localSoundSpeedMps,
+  ]);
 
   const [selectedStepKey, setSelectedStepKey] = useState<string | null>(null);
 
@@ -495,6 +758,14 @@ export const TableView: React.FC<TableViewProps> = ({
     }
   };
 
+  const provenanceOpts: CertifiedCsvProvenanceOptions = {
+    metrologyProfile,
+    traceability,
+    ambientEnvironment,
+    provenanceHashes,
+    auditTrail,
+  };
+
   const copyToClipboard = () => {
     if (!activeTrack || steps.length === 0) return;
     const csvStr = buildCertifiedDefenseTelemetryCSV(
@@ -505,7 +776,9 @@ export const TableView: React.FC<TableViewProps> = ({
       viewMode,
       effectiveUnit,
       triangulation,
-      irigOriginIso
+      irigOriginIso,
+      calibration,
+      provenanceOpts
     );
     const tsv = csvStr.replace(/,/g, '\t');
     navigator.clipboard.writeText(tsv);
@@ -523,21 +796,24 @@ export const TableView: React.FC<TableViewProps> = ({
       viewMode,
       effectiveUnit,
       triangulation,
-      irigOriginIso
+      irigOriginIso,
+      calibration,
+      provenanceOpts
     );
 
+    const fileName = `${activeTrack?.name || 'tracker'}_${viewMode}_telemetry.csv`;
     const blob = new Blob([csvStr], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
-    link.setAttribute(
-      'download',
-      `${activeTrack?.name || 'tracker'}_${viewMode}_telemetry.csv`
-    );
+    link.setAttribute('download', fileName);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+    if (onExportCsvComplete) {
+      onExportCsvComplete({ csvSha256: computeSha256Hex(csvStr), fileName });
+    }
   };
 
   const hasZ = steps.some((s) => s.z !== undefined);
@@ -862,7 +1138,10 @@ export const TableView: React.FC<TableViewProps> = ({
                       }`}
                       title={
                         isRejected
-                          ? 'Rejected observation (degenerate triangulation or outlier)'
+                          ? s.rejectionReason ||
+                            (s.rejectionCode
+                              ? `${s.rejectionCode} — Rejected triangulation observation`
+                              : 'Rejected observation (degenerate triangulation or outlier)')
                           : isOccluded
                           ? 'Occluded / invalid 6-DOF pose solve (valid: false)'
                           : hasDualSourceFrames
@@ -882,6 +1161,12 @@ export const TableView: React.FC<TableViewProps> = ({
                           className={`ml-1 text-[8.5px] font-bold px-0.5 rounded-[1px] ${
                             isActive ? 'bg-red-300/30 text-white' : 'bg-red-100 text-red-700'
                           }`}
+                          title={
+                            s.rejectionReason ||
+                            (s.rejectionCode
+                              ? `${s.rejectionCode} — Rejected triangulation observation`
+                              : 'Rejected observation (degenerate triangulation or outlier)')
+                          }
                         >
                           [REJECTED]
                         </span>

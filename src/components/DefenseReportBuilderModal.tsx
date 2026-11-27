@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Award,
   Camera,
   Check,
   FileDown,
@@ -19,13 +20,28 @@ import {
 } from 'lucide-react';
 import {
   AnalysisMode,
+  AmbientRangeEnvironment,
+  AuditTrailEntry,
   Calibration,
   ClipSettings,
   CoordinateAxes,
   GraphConfig,
+  MetrologicalTraceabilityRecord,
+  ProvenanceHashRecord,
   Track,
   TriangulationConfig,
 } from '../types';
+import {
+  NABL141_DEFAULT_PROFILE,
+  MetrologyStandardsProfile,
+} from '../config/metrologyStandardsProfile';
+import {
+  DEFAULT_AMBIENT_ENVIRONMENT,
+  createDefaultTraceabilityRecord,
+} from '../utils/metrologicalTraceability';
+import { computeSha256Hex } from '../utils/provenanceHash';
+import { nextDeterministicUiId } from '../utils/diagnosticLog';
+import { TraceabilityEnvironmentPanel } from './TraceabilityEnvironmentPanel';
 import type { UnifiedFrameMetadata } from '../video/unifiedFrameSource';
 import {
   DefenseReportConfig,
@@ -47,6 +63,10 @@ import {
   selectPhysicalMilestoneFrames,
   selectTelemetryTableRows,
 } from '../utils/reportNarrativeBuilder';
+import {
+  formatCompactAbsoluteError,
+  formatMetrologyGradeDisplay,
+} from '../utils/metrologyErrorEngine';
 import {
   SPATIAL_3D_VIEW_CATALOG,
   buildDefaultPublicationGraphSnapshots,
@@ -114,10 +134,24 @@ export interface DefenseReportBuilderModalProps {
   onCaptureCurrentGraphs?: () => Promise<ReportSnapshotItem[]>;
   /** Captures active 3D trajectory canvas in Publication-Light theme */
   onCapture3DPlot?: () => Promise<ReportSnapshotItem | null>;
-  onExportComplete?: (info: { pageCount: number; rowCount: number; snapCount: number }) => void;
+  metrologyProfile?: MetrologyStandardsProfile;
+  onProfileChange?: (profile: MetrologyStandardsProfile) => void;
+  traceability?: MetrologicalTraceabilityRecord;
+  onTraceabilityChange?: (next: MetrologicalTraceabilityRecord) => void;
+  ambientEnvironment?: AmbientRangeEnvironment;
+  onAmbientEnvironmentChange?: (next: AmbientRangeEnvironment) => void;
+  provenanceHashes?: ProvenanceHashRecord;
+  hashProgress?: { cam1?: number | null; cam2?: number | null };
+  auditTrail?: AuditTrailEntry[];
+  onExportComplete?: (info: {
+    pageCount: number;
+    rowCount: number;
+    snapCount: number;
+    pdfSha256?: string;
+  }) => void;
 }
 
-type BuilderTab = 'info' | 'snapshots' | 'layout';
+type BuilderTab = 'info' | 'snapshots' | 'layout' | 'traceability';
 
 export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps> = ({
   isOpen,
@@ -145,8 +179,26 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
   onExtractFrameAt,
   onCaptureCurrentGraphs,
   onCapture3DPlot,
+  metrologyProfile = NABL141_DEFAULT_PROFILE,
+  onProfileChange,
+  traceability,
+  onTraceabilityChange,
+  ambientEnvironment,
+  onAmbientEnvironmentChange,
+  provenanceHashes,
+  hashProgress,
+  auditTrail,
   onExportComplete,
 }) => {
+  const effectiveTraceability = useMemo(
+    () =>
+      traceability ?? {
+        ...createDefaultTraceabilityRecord(),
+        nominalLengthM: calibration?.realLength || calibration?.worldLength || 1.0,
+      },
+    [traceability, calibration?.realLength, calibration?.worldLength]
+  );
+  const effectiveAmbient = ambientEnvironment ?? DEFAULT_AMBIENT_ENVIRONMENT;
   const [activeTab, setActiveTab] = useState<BuilderTab>('info');
   const [selectedTrackId, setSelectedTrackId] = useState<string>(activeTrackId);
   const [config, setConfig] = useState<DefenseReportConfig>(() => {
@@ -311,6 +363,11 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
       testArticle: config.testArticle,
       frameMetaCam1,
       frameMetaCam2,
+      metrologyProfile,
+      traceability: effectiveTraceability,
+      ambientEnvironment: effectiveAmbient,
+      provenanceHashes,
+      auditTrail,
     });
   }, [
     activeTrack,
@@ -325,6 +382,11 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
     config.testArticle,
     frameMetaCam1,
     frameMetaCam2,
+    metrologyProfile,
+    effectiveTraceability,
+    effectiveAmbient,
+    provenanceHashes,
+    auditTrail,
   ]);
 
   const selectedRowsPreview = useMemo(() => {
@@ -393,7 +455,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
 
   const handleAddCustomSection = () => {
     const newSec: ReportCustomSection = {
-      id: `custom-sec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: nextDeterministicUiId('custom-sec'),
       title: 'Test Methodology & Special Conditions',
       body: '',
       placement: 'after-exec',
@@ -436,7 +498,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
 
   const handleAddRevisionEntry = () => {
     const newRev: ReportRevisionEntry = {
-      id: `rev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: nextDeterministicUiId('rev'),
       revision: config.revision || 'Rev 1.0',
       date: config.testDate || new Date().toISOString().slice(0, 10),
       author: config.author || 'Optical Metrology Analyst',
@@ -533,7 +595,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
 
   const handleAddSignOffRole = () => {
     const newRole: ReportSignOffRole = {
-      id: `sign-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: nextDeterministicUiId('sign'),
       role: 'Test Director / Quality Assurance',
       name: '',
       date: config.testDate || '',
@@ -545,7 +607,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
         existing.length === 0
           ? [
               { id: 'sign-analyst', role: 'Prepared By (Analyst)', name: prev.author || '', date: prev.testDate || '' },
-              { id: 'sign-rso', role: 'Reviewed By (Range Safety Officer)', name: prev.reviewerName || '', date: '' },
+              { id: 'sign-rso', role: 'Reviewed By (Metrology / QA)', name: prev.reviewerName || '', date: '' },
               { id: 'sign-fac', role: 'Facility / Issuing Authority', name: prev.facility || '', date: '' },
             ]
           : existing;
@@ -856,7 +918,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
       if (!normalized) return null;
       const cleanName = file.name.replace(/\.[^.]+$/, '');
       return {
-        id: `ext-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: nextDeterministicUiId('ext'),
         dataUrl: normalized.dataUrl,
         mimeType: normalized.mimeType,
         width: normalized.width,
@@ -989,8 +1051,14 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
         frameMetaCam2,
         snapshots: workingSnapshots,
         autoGraphSnapshots: autoGraphs,
+        metrologyProfile,
+        traceability: effectiveTraceability,
+        ambientEnvironment: effectiveAmbient,
+        provenanceHashes,
+        auditTrail,
       });
 
+      const pdfSha256 = computeSha256Hex(result.pdfBytes);
       setStatusMessage(
         `Exported ${result.pageCount}-page official technical PDF (${result.selectedRowCount} telemetry rows, ${result.section4FigureCount} plots, ${result.section5FigureCount} frame snaps).`
       );
@@ -998,6 +1066,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
         pageCount: result.pageCount,
         rowCount: result.selectedRowCount,
         snapCount: result.section4FigureCount + result.section5FigureCount,
+        pdfSha256,
       });
     } catch (err) {
       setErrorMessage(
@@ -1009,7 +1078,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
   };
 
   /**
-   * Standard configured export honoring exact user curation in Tabs 1–3
+   * Standard configured export honoring exact user curation in Tabs 1–4
    * AND automatically rendering checked graphs & 3D views from Tab 2 if not manually queued.
    */
   const handleConfiguredExport = async () => {
@@ -1036,8 +1105,14 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
         frameMetaCam2,
         snapshots,
         autoGraphSnapshots: autoGraphs,
+        metrologyProfile,
+        traceability: effectiveTraceability,
+        ambientEnvironment: effectiveAmbient,
+        provenanceHashes,
+        auditTrail,
       });
 
+      const pdfSha256 = computeSha256Hex(result.pdfBytes);
       setStatusMessage(
         `Exported ${result.pageCount}-page official technical PDF (${result.selectedRowCount} telemetry rows, ${result.section4FigureCount} plots, ${result.section5FigureCount} frame snaps).`
       );
@@ -1045,6 +1120,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
         pageCount: result.pageCount,
         rowCount: result.selectedRowCount,
         snapCount: result.section4FigureCount + result.section5FigureCount,
+        pdfSha256,
       });
     } catch (err) {
       setErrorMessage(
@@ -1087,13 +1163,29 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                 <span>
                   Verdict:{' '}
                   <strong className="text-slate-900">
-                    Grade {errRep.metrologyGrade} ({errRep.metrologyGradeLabel})
+                    {formatMetrologyGradeDisplay(errRep.metrologyGrade, errRep.metrologyGradeLabel)}
                   </strong>
                 </span>
                 <span>·</span>
-                <span>Accuracy {errRep.overallAccuracyPct.toFixed(2)}%</span>
-                <span>·</span>
-                <span>RMS Err {errRep.rmsErrorPct.toFixed(2)}%</span>
+                {errRep.isMicroDisplacementRegime ? (
+                  <>
+                    <span>
+                      U_95.45{' '}
+                      {formatCompactAbsoluteError(
+                        errRep.expandedUncertaintyAbs ?? errRep.absoluteRMSE * (errRep.coverageFactorK ?? 2),
+                        errRep.unit
+                      )}
+                    </span>
+                    <span>·</span>
+                    <span>Accuracy N/A (Micro-Displacement Regime)</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Accuracy {errRep.overallAccuracyPct.toFixed(2)}%</span>
+                    <span>·</span>
+                    <span>NRMSE {(errRep.spanNormalizedNrmsePct ?? errRep.nrmsePct).toFixed(2)}%</span>
+                  </>
+                )}
                 <span>·</span>
                 <span>{activeTrack.steps.length} tracked frames</span>
               </div>
@@ -1213,6 +1305,21 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
           >
             <Table2 className="h-3.5 w-3.5" />
             3. Tables, Sign-Off &amp; Layout
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('traceability')}
+            className={`flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-semibold transition-colors ${
+              activeTab === 'traceability'
+                ? 'border-blue-600 bg-white text-blue-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Award className="h-3.5 w-3.5" />
+            4. Traceability, Env &amp; Audit
+            {errRep.certificateExpired && (
+              <span className="font-mono text-[10px] font-bold text-red-700">[EXP]</span>
+            )}
           </button>
         </div>
 
@@ -1342,7 +1449,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                   </div>
                   <div>
                     <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-                      Reviewed By (Range Safety Officer)
+                      Reviewed By (Metrology / QA)
                     </label>
                     <input
                       type="text"
@@ -1609,12 +1716,12 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                           setConfig((p) => ({
                             ...p,
                             referencesAndStandards:
-                              'MIL-HDBK-1763: Aircraft/Stores Compatibility Systems Engineering Data Requirements\nRCC 253: Optical Instrumentation & Range Metrology Standards\nIRIG Standard 200-04: Serial Time Code Formats (IRIG-B)',
+                              'NABL-141 Issue 04: Guidelines for Estimation and Expression of Uncertainty in Measurement\nJCGM 100:2008 (GUM): Evaluation of Measurement Data\nIS/ISO/IEC 17025:2017 (Clause 7.8.6): General Requirements for the Competence of Testing and Calibration Laboratories\nILAC-G8:09/2019: Guidelines on Decision Rules and Statements of Conformity',
                           }))
                         }
                         className="border border-slate-300 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:border-blue-500 hover:text-blue-700"
                       >
-                        Insert Defense Standards
+                        Insert NABL / ISO Standards
                       </button>
                     </div>
                     <textarea
@@ -1623,7 +1730,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                       onChange={(e) =>
                         setConfig((p) => ({ ...p, referencesAndStandards: e.target.value }))
                       }
-                      placeholder="MIL-HDBK-1763, RCC 253, Test Plan Ref. #TP-04..."
+                      placeholder="NABL-141 Issue 04, JCGM 100 (GUM), IS/ISO/IEC 17025:2017, Test Plan Ref..."
                       className="w-full border border-slate-300 bg-white p-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
                     />
                   </div>
@@ -2479,7 +2586,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                   </div>
                   {(config.signOffRoles || []).length === 0 ? (
                     <p className="text-[11px] text-slate-600">
-                      Using default 3-row official sign-off block (Prepared By Analyst, Range Safety Officer, Issuing Facility). Click <strong>+ Add Signatory</strong> to customize roles or add Test Director / QA approvers.
+                      Using default 3-row official sign-off block (Prepared By Analyst, Metrology / QA Reviewer, Issuing Facility). Click <strong>+ Add Signatory</strong> to customize roles or add Test Director / QA approvers.
                     </p>
                   ) : (
                     <div className="space-y-1.5">
@@ -2713,6 +2820,24 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                 )}
               </div>
             </div>
+          )}
+
+          {/* ===============================================================
+              TAB 4: CSIR-NPL TRACEABILITY, AMBIENT PHYSICS & IST AUDIT TRAIL
+             =============================================================== */}
+          {activeTab === 'traceability' && (
+            <TraceabilityEnvironmentPanel
+              metrologyProfile={metrologyProfile}
+              onProfileChange={onProfileChange}
+              traceability={effectiveTraceability}
+              onTraceabilityChange={onTraceabilityChange}
+              ambientEnvironment={effectiveAmbient}
+              onAmbientEnvironmentChange={onAmbientEnvironmentChange}
+              provenanceHashes={provenanceHashes}
+              hashProgress={hashProgress}
+              auditTrail={auditTrail}
+              nominalCalibrationLengthM={calibration?.realLength || calibration?.worldLength}
+            />
           )}
         </div>
 

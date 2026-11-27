@@ -1,4 +1,12 @@
 /**
+ * @module sixChannelGraphing
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room TypeScript Implementation
+ * @standard ISO 1151-1 (Flight Dynamics Axes & Polarity); ENU/NED Multi-Channel Graphing
+ * @req REQ-SYNC-002, REQ-GEO-006
+ * @determinism 100% Deterministic (Preserves Negative tau < 0; Zero Explicit any; Zero Math.random())
+ * @units Length: m | Time: s | Velocity: m/s | Accel: m/s^2 | Angle: deg/rad | Rate: deg/s
+ *
  * Tracker / Open Source Physics & Defense Store Separation –
  * Six-Channel Motion-Analysis Graphing, Position-to-Distance Conversion,
  * Aerospace NED (+Z Down) Convention, Relative Reference Frames & Signal Conditioning Engine
@@ -42,6 +50,7 @@ import {
   computeSeriesErrorAnalysis,
   MetrologyEvaluationContext,
 } from './metrologyErrorEngine';
+import { resolveSoundSpeedMps } from './metrologicalTraceability';
 
 export const SIX_DOF_CHANNELS: SixDofChannel[] = ['x', 'y', 'z', 'roll', 'pitch', 'yaw'];
 export const TRANSLATIONAL_CHANNELS: SixDofChannel[] = ['x', 'y', 'z'];
@@ -572,9 +581,11 @@ export function conditionStepsForGraphing(
   steps: PointStep[],
   filterConfig?: SignalFilterConfig,
   referenceFrameMode: RelativeReferenceFrameMode = 'M_wrt_L',
-  activeVirtualPointId?: string
+  activeVirtualPointId?: string,
+  soundSpeedMps?: number
 ): PointStep[] {
   if (!steps || steps.length === 0) return [];
+  const localSoundSpeed = resolveSoundSpeedMps(soundSpeedMps);
 
   // Map steps through the selected relative reference frame and virtual point first
   const mapped = [...steps]
@@ -582,6 +593,13 @@ export function conditionStepsForGraphing(
     .map((s) => resolveStepForReferenceFrame(s, referenceFrameMode, activeVirtualPointId));
 
   if (!filterConfig || filterConfig.type === 'raw') {
+    if (soundSpeedMps !== undefined) {
+      return mapped.map((s) =>
+        s.v !== null && s.v !== undefined && Number.isFinite(s.v)
+          ? { ...s, machNumber: s.v / localSoundSpeed }
+          : s
+      );
+    }
     return mapped;
   }
 
@@ -728,7 +746,7 @@ export function conditionStepsForGraphing(
       vzVal !== null
         ? Math.hypot(result[idx].vx!, result[idx].vy!, vzVal)
         : Math.hypot(result[idx].vx!, result[idx].vy!);
-    result[idx].machNumber = result[idx].v! / 343.0;
+    result[idx].machNumber = result[idx].v! / localSoundSpeed;
 
     if (rolls) {
       result[idx].omegaRoll = ((result[nextIdx].roll ?? 0) - (result[prevIdx].roll ?? 0)) / dt;
@@ -1140,6 +1158,25 @@ export function resolveReferenceStep(
   if (validSteps.length === 0) return null;
 
   if (referenceFrameT0 === null || referenceFrameT0 === undefined) {
+    // If fused stereo steps carry signed pre-trigger times (eventTimeSec < 0),
+    // default the Event-Zero reference to the step closest to tau = 0.000 s
+    // so relative plotting preserves negative pre-trigger times instead of shifting F#0 back to 0.
+    const hasSignedPreTrigger = validSteps.some(
+      (s) => s.eventTimeSec !== undefined && Number.isFinite(s.eventTimeSec) && s.eventTimeSec < -1e-9
+    );
+    if (hasSignedPreTrigger) {
+      let bestZero = validSteps[0];
+      let bestAbsT = Math.abs(getStepEventTime(bestZero));
+      for (const s of validSteps) {
+        const t = getStepEventTime(s);
+        const absT = Math.abs(t);
+        if (absT < bestAbsT - 1e-12 || (Math.abs(absT - bestAbsT) <= 1e-12 && t >= 0 && getStepEventTime(bestZero) < 0)) {
+          bestZero = s;
+          bestAbsT = absT;
+        }
+      }
+      return bestZero;
+    }
     return validSteps[0];
   }
 
@@ -1233,6 +1270,7 @@ export interface EvaluateChannelOptions {
   invertChannels?: Partial<Record<SixDofChannel, boolean>>;
   channelSignConfig?: SixDofSignMatrixConfig;
   extraInvert?: boolean;
+  soundSpeedMps?: number;
 }
 
 /**
@@ -1297,7 +1335,18 @@ export function evaluateSixChannelStepValue(
     if (transformMode === 'magnitude' || transformMode === 'path_length') {
       return null;
     }
-    const rawRate = (step as any)[variable];
+    const rateLookup: Record<
+      'omegaRoll' | 'omegaPitch' | 'omegaYaw' | 'alphaRoll' | 'alphaPitch' | 'alphaYaw',
+      number | null | undefined
+    > = {
+      omegaRoll: step.omegaRoll,
+      omegaPitch: step.omegaPitch,
+      omegaYaw: step.omegaYaw,
+      alphaRoll: step.alphaRoll,
+      alphaPitch: step.alphaPitch,
+      alphaYaw: step.alphaYaw,
+    };
+    const rawRate = rateLookup[variable];
     if (rawRate === null || rawRate === undefined || !Number.isFinite(rawRate)) {
       return null;
     }
@@ -1481,12 +1530,15 @@ export function evaluateSixChannelStepValue(
     case 'totalEnergy':
       raw = step.totalEnergy != null ? step.totalEnergy * (extraInvert ? -1 : 1) : null;
       break;
-    case 'mach':
-      raw =
-        (step.machNumber ?? (step.v != null ? step.v / 343.0 : null)) !== null
-          ? (step.machNumber ?? step.v! / 343.0) * (extraInvert ? -1 : 1)
-          : null;
+    case 'mach': {
+      const localSoundSpeed = resolveSoundSpeedMps(options.soundSpeedMps);
+      const machVal =
+        options.soundSpeedMps !== undefined && step.v != null
+          ? step.v / localSoundSpeed
+          : step.machNumber ?? (step.v != null ? step.v / localSoundSpeed : null);
+      raw = machVal !== null ? machVal * (extraInvert ? -1 : 1) : null;
       break;
+    }
     case 'gForce':
       raw =
         (step.gForce ?? (step.a != null ? step.a / 9.80665 : null)) !== null
@@ -1509,11 +1561,17 @@ export function evaluateSixChannelStepValue(
             (extraInvert ? -1 : 1)
           : (step.triangulationResidual ?? step.residual ?? 0.15) * 0.4;
       break;
-    case 'errorPct':
-      raw = (step as any).errorPct ?? 0;
+    case 'errorPct': {
+      const candidate = (step as { errorPct?: unknown }).errorPct;
+      raw = typeof candidate === 'number' && Number.isFinite(candidate) ? candidate : 0;
       break;
-    default:
-      raw = (step as any)[variable] ?? null;
+    }
+    default: {
+      const val: unknown = Object.prototype.hasOwnProperty.call(step, variable)
+        ? Reflect.get(step, variable)
+        : undefined;
+      raw = typeof val === 'number' && Number.isFinite(val) ? val : null;
+    }
   }
 
   if (raw === null || raw === undefined || !Number.isFinite(raw)) {
@@ -1731,7 +1789,17 @@ export function deriveSixChannelSeries(
   const nominalStep = frameDiffs.length > 0 ? Math.min(...frameDiffs) : 1;
 
   const resultPoints: DerivedGraphPoint[] = [];
-  const refTimeSec = refStep ? getStepEventTime(refStep) : 0;
+  const hasSignedPreTriggerAnchor =
+    hasEventTimeFusion &&
+    (config.referenceFrameT0 === null || config.referenceFrameT0 === undefined) &&
+    sorted.some(
+      (s) => s.eventTimeSec !== undefined && Number.isFinite(s.eventTimeSec) && s.eventTimeSec < -1e-9
+    );
+  const refTimeSec = hasSignedPreTriggerAnchor
+    ? 0
+    : refStep
+    ? getStepEventTime(refStep)
+    : 0;
   const refStepIdx = refStep ? sorted.indexOf(refStep) : -1;
   const refStepKey = refStep
     ? getStepUniqueKey(refStep, refStepIdx >= 0 ? refStepIdx : undefined)

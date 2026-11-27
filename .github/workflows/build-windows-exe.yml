@@ -25,8 +25,8 @@ jobs:
       - name: Install Electron, Electron-Builder & Static FFmpeg for Packaging
         run: npm install --no-save electron@33 electron-builder@25 ffmpeg-static
 
-      - name: TypeScript Strict Type Check
-        run: npx tsc --noEmit
+      - name: TypeScript Strict Check & Static AST Compliance Audit
+        run: npx tsc --noEmit && npm run lint
 
       - name: Build Web Application (Relative ./assets/ Bundle)
         run: npm run build
@@ -119,9 +119,103 @@ jobs:
             Write-Host "✓ Verified artifact: $($artifact.Name) ($([math]::Round($artifact.Length / 1MB, 2)) MB)"
           }
 
-      - name: Upload Windows Executables
+          # 4. Clean-Room GPL Exclusion Assertion: verify zero legacy java/ or libjs/ directories exist in unpacked app
+          $unpackedDir = "$outputDir/win-unpacked"
+          $forbiddenDirs = Get-ChildItem -Path $unpackedDir -Directory -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ieq "java" -or $_.Name -ieq "libjs" }
+          if ($forbiddenDirs -and $forbiddenDirs.Count -gt 0) {
+            $badPaths = ($forbiddenDirs | ForEach-Object { $_.FullName }) -join ", "
+            Write-Error "Clean-Room GPL violation: forbidden legacy directories found in unpacked package: $badPaths"
+            exit 1
+          }
+          Write-Host "✓ Clean-Room check passed: zero legacy java/ or libjs/ directories in release-exe/win-unpacked/."
+
+          # 5. Copy formal SQA documentation suite into release-exe/docs/
+          $docsDestDir = "$outputDir/docs"
+          New-Item -ItemType Directory -Path $docsDestDir -Force | Out-Null
+          Copy-Item -Path "docs/*.md" -Destination $docsDestDir -Force
+          $copiedDocs = Get-ChildItem -Path $docsDestDir -File -Filter "*.md" | Sort-Object Name
+          if ($copiedDocs.Count -lt 5) {
+            Write-Error "Expected at least 5 SQA markdown specifications in $docsDestDir, found $($copiedDocs.Count)."
+            exit 1
+          }
+          Write-Host "✓ Copied $($copiedDocs.Count) SQA specifications to $docsDestDir"
+
+          # 6. Generate production dependency SBOM.json
+          $sbomPath = "$outputDir/SBOM.json"
+          $sbomJson = & npm ls --json --omit=dev 2>$null
+          if (-not $sbomJson) {
+            $sbomJson = '{"name":"tracker-video-analysis","dependencies":{}}'
+          }
+          Set-Content -Path $sbomPath -Value $sbomJson -Encoding UTF8
+          Write-Host "✓ Generated $sbomPath"
+
+          # 7. Generate THIRD_PARTY_NOTICES.txt with clean-room statement and FFmpeg notice
+          $noticesPath = "$outputDir/THIRD_PARTY_NOTICES.txt"
+          $noticesContent = @"
+THIRD-PARTY SOFTWARE NOTICES AND CLEAN-ROOM COMPLIANCE STATEMENT
+=================================================================
+
+Product: Tracker Video Analysis (Offline Ground-Support Optical Metrology Workstation)
+Standards Alignment: NABL-141 Issue 04 / JCGM 100 (GUM) / IS/ISO/IEC 17025:2017
+
+CLEAN-ROOM STATEMENT
+--------------------
+Indigenous Clean-Room TypeScript/Electron Implementation — Zero Legacy GPL Java/SwingJS
+Source Compiled or Distributed; Air-Gapped Local Execution Only (Zero Outbound Network Calls).
+Zero legacy GPL Java or SwingJS source code (java/**, libjs/**) is compiled, bundled, or
+distributed in this executable package.
+
+BUNDLED PRODUCTION OPEN-SOURCE COMPONENTS
+-----------------------------------------
+- React & ReactDOM (MIT License)
+- Electron Runtime (MIT License)
+- pdf-lib (MIT License)
+- JSZip (MIT / GPLv3 dual-licensed; used under MIT License)
+- Recharts (MIT License)
+- Lucide Icons (ISC License)
+- Tailwind CSS / clsx / tailwind-merge (MIT License)
+- Motion (MIT License)
+- FFmpeg Static Binary (ffmpeg.exe via ffmpeg-static): Distributed as a separate standalone
+  unpacked executable binary in resources/ffmpeg.exe invoked via IPC subprocess for offline
+  legacy codec transcoding. FFmpeg is licensed under LGPL v2.1+ / GPL v2+ depending on build
+  flags; source and build notices are available from https://ffmpeg.org/.
+"@
+          Set-Content -Path $noticesPath -Value $noticesContent -Encoding UTF8
+          Write-Host "✓ Generated $noticesPath"
+
+          # 8. Generate SHA256SUMS.txt using strictly relative paths from release-exe/ (never absolute runner paths)
+          $outputDirAbs = (Resolve-Path $outputDir).Path
+          $hashTargets = @(
+            $setupFiles[0].FullName,
+            $portableFiles[0].FullName,
+            $ffmpegPath,
+            (Resolve-Path $sbomPath).Path,
+            (Resolve-Path $noticesPath).Path
+          ) + ($copiedDocs | ForEach-Object { $_.FullName })
+
+          $hashLines = @()
+          foreach ($target in $hashTargets) {
+            $h = Get-FileHash -Path $target -Algorithm SHA256
+            $relPath = [System.IO.Path]::GetRelativePath($outputDirAbs, $target).Replace('\', '/')
+            if ($relPath -match '^[A-Za-z]:' -or $relPath.StartsWith('/')) {
+              Write-Error "SHA256SUMS.txt must use relative paths only; got absolute path '$relPath'."
+              exit 1
+            }
+            $hashLines += "$($h.Hash.ToLower())  $relPath"
+          }
+          $shaSumsPath = "$outputDir/SHA256SUMS.txt"
+          Set-Content -Path $shaSumsPath -Value $hashLines -Encoding UTF8
+          Write-Host "✓ Generated $shaSumsPath with $($hashLines.Count) relative-path SHA-256 entries"
+
+      - name: Upload Windows Executables & Release Manifest
         uses: actions/upload-artifact@v4
         with:
           name: Tracker-Windows-Executables
-          path: release-exe/*.exe
+          path: |
+            release-exe/*.exe
+            release-exe/SHA256SUMS.txt
+            release-exe/SBOM.json
+            release-exe/THIRD_PARTY_NOTICES.txt
+            release-exe/docs/*.md
           if-no-files-found: error

@@ -1,5 +1,16 @@
+/**
+ * @module triangulation
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room TypeScript Implementation
+ * @standard NABL-141 Issue 04; Hartley-Normalized DLT & Householder QR 4x3 Triangulation
+ * @req REQ-GEO-002, REQ-GEO-005, REQ-SEC-003
+ * @determinism 100% Deterministic (Handedness-Invariant Ray Orientation; Finite SI Guards; Zero Math.random())
+ * @units Length: m | Time: s | Velocity: m/s | Accel: m/s^2 | Image: px | Angle: deg
+ */
 import {
   DLT11,
+  DltRejectionCode,
+  DltRejectionDetail,
   PointStep,
   TriangulationConfig,
   TriangulationMethod,
@@ -7,12 +18,28 @@ import {
   RobustTriangulationResult,
   TriangulationStatus,
 } from '../types';
+import {
+  MetrologyStandardsProfile,
+  NABL141_DEFAULT_PROFILE,
+} from '../config/metrologyStandardsProfile';
 import { interpolateCameraPchip } from './stereoTemporalFusion';
+import { resolveSoundSpeedMps } from './metrologicalTraceability';
 
 /**
  * Solve a 3x3 linear system M * x = b via Cramer's rule / Gaussian elimination
  */
 export function solve3x3(M: number[][], b: number[]): [number, number, number] | null {
+  for (let r = 0; r < 3; r++) {
+    if (!M[r] || M[r].length < 3 || !Number.isFinite(b[r])) {
+      return null;
+    }
+    for (let c = 0; c < 3; c++) {
+      if (!Number.isFinite(M[r][c])) {
+        return null;
+      }
+    }
+  }
+
   const det =
     M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) -
     M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
@@ -202,21 +229,78 @@ export function getCameraCenterFromDLT(dlt: DLT11): [number, number, number] | n
 }
 
 /**
- * Compute ray intersection angle in degrees between two camera views for a 3D target point.
- * Essential conditioning check: angles < 2.0 degrees indicate weak depth resolution.
+ * Row-normalizes a 4x3 linear system A * X = B by each row's Euclidean norm ||a_i||_2.
+ * Eliminates close-vs-wide camera pixel-scale weighting bias (e.g., 600 px/m vs 150 px/m)
+ * before Householder QR factorization and condition number evaluation.
  */
-export function calculateRayIntersectionAngleDeg(
+export function rowNormalizeLinearSystem4x3(
+  A: number[][],
+  B: number[]
+): {
+  A: number[][];
+  B: number[];
+  rowNorms: number[];
+  valid: boolean;
+} {
+  const normA: number[][] = [];
+  const normB: number[] = [];
+  const rowNorms: number[] = [];
+
+  for (let i = 0; i < 4; i++) {
+    const row = A[i];
+    if (!row || row.length < 3 || !Number.isFinite(B[i])) {
+      return { A: [], B: [], rowNorms, valid: false };
+    }
+    const a0 = row[0];
+    const a1 = row[1];
+    const a2 = row[2];
+    if (!Number.isFinite(a0) || !Number.isFinite(a1) || !Number.isFinite(a2)) {
+      return { A: [], B: [], rowNorms, valid: false };
+    }
+    const w = Math.hypot(a0, a1, a2);
+    rowNorms.push(w);
+    if (!Number.isFinite(w) || w < 1e-12) {
+      return { A: [], B: [], rowNorms, valid: false };
+    }
+    normA.push([a0 / w, a1 / w, a2 / w]);
+    normB.push(B[i] / w);
+  }
+
+  return { A: normA, B: normB, rowNorms, valid: true };
+}
+
+/**
+ * Evaluates the DLT projective depth denominator w = L9*X + L10*Y + L11*Z + 1.0.
+ */
+export function getProjectiveDepthDenominator(
+  point3D: [number, number, number],
+  dlt: DLT11
+): number {
+  return dlt[8] * point3D[0] + dlt[9] * point3D[1] + dlt[10] * point3D[2] + 1.0;
+}
+
+/**
+ * Extracts physical camera-to-point ray geometry between two DLT cameras at a 3D point.
+ * Uses physical vectors v_hat_c = normalize(X - C_c) when camera centers C_c exist (invariant
+ * to pixel-axis handedness det(K) < 0 and +-P projective scaling), falling back to optical-axis
+ * cross products for purely orthographic (affine) DLT matrices.
+ */
+export function computePhysicalRayGeometry(
   point3D: [number, number, number],
   dlt1: DLT11,
   dlt2: DLT11
-): number {
+): {
+  rayAngleDeg: number;
+  effectiveConvergenceDeg: number;
+  dotProduct: number;
+  hasCameraCenters: boolean;
+} {
   const c1 = getCameraCenterFromDLT(dlt1);
   const c2 = getCameraCenterFromDLT(dlt2);
 
-  // If camera centers cannot be extracted (e.g. purely affine orthographic DLT),
-  // infer principal viewing vectors directly from DLT row normal gradients.
   let v1x: number, v1y: number, v1z: number;
   let v2x: number, v2y: number, v2z: number;
+  const hasCameraCenters = Boolean(c1 && c2);
 
   if (c1 && c2) {
     v1x = point3D[0] - c1[0];
@@ -227,15 +311,13 @@ export function calculateRayIntersectionAngleDeg(
     v2y = point3D[1] - c2[1];
     v2z = point3D[2] - c2[2];
   } else {
-    // Optical axis is perpendicular to image planes u and v: cross(grad u, grad v)
-    // Camera 1
+    // Purely affine/orthographic DLT: optical axis perpendicular to image planes u and v
     const u1 = [dlt1[0], dlt1[1], dlt1[2]];
     const w1 = [dlt1[4], dlt1[5], dlt1[6]];
     v1x = u1[1] * w1[2] - u1[2] * w1[1];
     v1y = u1[2] * w1[0] - u1[0] * w1[2];
     v1z = u1[0] * w1[1] - u1[1] * w1[0];
 
-    // Camera 2
     const u2 = [dlt2[0], dlt2[1], dlt2[2]];
     const w2 = [dlt2[4], dlt2[5], dlt2[6]];
     v2x = u2[1] * w2[2] - u2[2] * w2[1];
@@ -247,14 +329,102 @@ export function calculateRayIntersectionAngleDeg(
   const len2 = Math.hypot(v2x, v2y, v2z);
 
   if (len1 < 1e-9 || len2 < 1e-9) {
-    return 0;
+    return {
+      rayAngleDeg: 0,
+      effectiveConvergenceDeg: 0,
+      dotProduct: 1,
+      hasCameraCenters,
+    };
   }
 
   const dot = (v1x * v2x + v1y * v2y + v1z * v2z) / (len1 * len2);
   const clampedDot = Math.max(-1.0, Math.min(1.0, dot));
-  const angleRad = Math.acos(clampedDot);
+  const rayAngleDeg = (Math.acos(clampedDot) * 180) / Math.PI;
+  const effectiveConvergenceDeg = Math.min(rayAngleDeg, 180 - rayAngleDeg);
 
-  return (angleRad * 180) / Math.PI;
+  return {
+    rayAngleDeg,
+    effectiveConvergenceDeg,
+    dotProduct: clampedDot,
+    hasCameraCenters,
+  };
+}
+
+/**
+ * Computes exact physical viewing-ray geometry directly from the two 2x3 camera row pairs
+ * when the 4x3 DLT triangulation matrix is singular (e.g. exact 180° collinear opposing cameras
+ * or exact 0° parallel cameras). Uses projective depth gradient n = [L9, L10, L11] signed by
+ * w(referencePoint3D) so ray orientation is invariant to det(K) < 0 and +-P projective scaling.
+ */
+function computeSingularViewingRayGeometry(
+  rawA: number[][],
+  dlt1: DLT11,
+  dlt2: DLT11,
+  referencePoint3D?: [number, number, number]
+): {
+  rayAngleDeg: number;
+  effectiveConvergenceDeg: number;
+  dotProduct: number;
+  hasCameraCenters: boolean;
+} {
+  const c1 = getCameraCenterFromDLT(dlt1);
+  const c2 = getCameraCenterFromDLT(dlt2);
+  const hasCameraCenters = Boolean(c1 && c2);
+
+  const cross = (a: number[], b: number[]): [number, number, number] => [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+
+  const orientRay = (
+    rawDir: [number, number, number],
+    dlt: DLT11
+  ): [number, number, number] | null => {
+    const len = Math.hypot(rawDir[0], rawDir[1], rawDir[2]);
+    if (len < 1e-12) return null;
+    let dx = rawDir[0] / len;
+    let dy = rawDir[1] / len;
+    let dz = rawDir[2] / len;
+
+    const nDotD = dlt[8] * dx + dlt[9] * dy + dlt[10] * dz;
+    const wRef = referencePoint3D ? getProjectiveDepthDenominator(referencePoint3D, dlt) : 1.0;
+    const refSign = Math.abs(wRef) > 1e-9 ? (wRef > 0 ? 1 : -1) : 1;
+    if (Math.abs(nDotD) > 1e-12 && nDotD * refSign < 0) {
+      dx = -dx;
+      dy = -dy;
+      dz = -dz;
+    }
+    return [dx, dy, dz];
+  };
+
+  const d1 = orientRay(cross(rawA[0], rawA[1]), dlt1);
+  const d2 = orientRay(cross(rawA[2], rawA[3]), dlt2);
+
+  if (d1 && d2) {
+    const dot = Math.max(-1.0, Math.min(1.0, d1[0] * d2[0] + d1[1] * d2[1] + d1[2] * d2[2]));
+    const rayAngleDeg = (Math.acos(dot) * 180) / Math.PI;
+    return {
+      rayAngleDeg,
+      effectiveConvergenceDeg: Math.min(rayAngleDeg, 180 - rayAngleDeg),
+      dotProduct: dot,
+      hasCameraCenters,
+    };
+  }
+
+  return computePhysicalRayGeometry(referencePoint3D ?? [0, 0, 1], dlt1, dlt2);
+}
+
+/**
+ * Compute ray intersection angle in degrees between two camera views for a 3D target point.
+ * Essential conditioning check: angles < 2.0 degrees (or opposing > 178 deg) indicate weak depth resolution.
+ */
+export function calculateRayIntersectionAngleDeg(
+  point3D: [number, number, number],
+  dlt1: DLT11,
+  dlt2: DLT11
+): number {
+  return computePhysicalRayGeometry(point3D, dlt1, dlt2).rayAngleDeg;
 }
 
 /**
@@ -284,8 +454,9 @@ export function project3DToDLT(
 }
 
 /**
- * Numerically Robust 3D Triangulation with Degeneracy Defense, SVD/QR Solver,
- * Ray Angle Conditioning, and Full Reprojection Statistics.
+ * Numerically Robust 3D Triangulation with Row-Normalized 4x3 Householder QR Solver,
+ * Physical Ray Geometry Conditioning (Opposing & Shallow Camera Gates), Projective Sign
+ * Principal-Plane Verification, and Structured Rejection Diagnostics.
  */
 export function triangulateDLTRobust(
   u1: number,
@@ -297,10 +468,76 @@ export function triangulateDLTRobust(
   options?: {
     minRayAngleDeg?: number;
     maxReprojectionPixelError?: number;
+    maxConditionNumber?: number;
+    profile?: MetrologyStandardsProfile;
+    /** Optional known in-front-of-camera calibration volume centroid for projective sign consistency */
+    referencePoint3D?: [number, number, number];
   }
 ): RobustTriangulationResult {
-  const minRayAngle = options?.minRayAngleDeg ?? 2.0; // Reject nearly parallel rays (< 2 deg)
-  const maxAllowedResidual = options?.maxReprojectionPixelError ?? 50.0;
+  const activeProfile = options?.profile ?? NABL141_DEFAULT_PROFILE;
+  const minRayAngle = options?.minRayAngleDeg ?? activeProfile.gates3D.minConvergenceDeg;
+  const maxAllowedResidual =
+    options?.maxReprojectionPixelError ?? activeProfile.gates3D.maxReprojRejectionPx;
+  const maxConditionNumber =
+    options?.maxConditionNumber ?? activeProfile.gates3D.maxConditionNumber;
+
+  const makeRejected = (params: {
+    status: TriangulationStatus;
+    code: DltRejectionCode;
+    message: string;
+    measuredValue?: number;
+    thresholdValue?: number;
+    unit?: string;
+    conditionMetric?: number;
+    rayAngleDeg?: number;
+    effectiveConvergenceDeg?: number;
+    rayDotProduct?: number;
+    x?: number;
+    y?: number;
+    z?: number;
+    eLeft?: number;
+    eRight?: number;
+  }): RobustTriangulationResult => {
+    const detail: DltRejectionDetail = {
+      code: params.code,
+      message: params.message,
+      ...(params.measuredValue !== undefined ? { measuredValue: params.measuredValue } : {}),
+      ...(params.thresholdValue !== undefined ? { thresholdValue: params.thresholdValue } : {}),
+      ...(params.unit !== undefined ? { unit: params.unit } : {}),
+    };
+    const hasErr =
+      params.eLeft !== undefined &&
+      params.eRight !== undefined &&
+      Number.isFinite(params.eLeft) &&
+      Number.isFinite(params.eRight);
+    const meanRes = hasErr ? (params.eLeft! + params.eRight!) * 0.5 : NaN;
+    const rmsRes = hasErr
+      ? Math.sqrt((params.eLeft! * params.eLeft! + params.eRight! * params.eRight!) * 0.5)
+      : NaN;
+    const maxRes = hasErr ? Math.max(params.eLeft!, params.eRight!) : NaN;
+
+    return {
+      x: params.x ?? NaN,
+      y: params.y ?? NaN,
+      z: params.z ?? NaN,
+      residual: meanRes,
+      reprojectionErrorLeft: hasErr ? params.eLeft! : NaN,
+      reprojectionErrorRight: hasErr ? params.eRight! : NaN,
+      reprojectionRms: rmsRes,
+      reprojectionMax: maxRes,
+      reprojectionMedian: meanRes,
+      conditionMetric: params.conditionMetric ?? Infinity,
+      rayAngleDeg: params.rayAngleDeg ?? 0,
+      effectiveConvergenceDeg: params.effectiveConvergenceDeg,
+      rayDotProduct: params.rayDotProduct,
+      valid: false,
+      status: params.status,
+      statusMessage: params.message,
+      rejectionCode: params.code,
+      rejectionReason: `${params.code} — ${params.message}`,
+      rejectionDetail: detail,
+    };
+  };
 
   // 1. Defensive input validation
   if (
@@ -309,146 +546,241 @@ export function triangulateDLTRobust(
     !Number.isFinite(u2) ||
     !Number.isFinite(v2)
   ) {
-    return {
-      x: NaN,
-      y: NaN,
-      z: NaN,
-      residual: NaN,
-      reprojectionErrorLeft: NaN,
-      reprojectionErrorRight: NaN,
-      reprojectionRms: NaN,
-      reprojectionMax: NaN,
-      reprojectionMedian: NaN,
-      conditionMetric: Infinity,
-      rayAngleDeg: 0,
-      valid: false,
+    return makeRejected({
       status: 'invalid_input',
-      statusMessage: 'Invalid or non-finite image coordinates provided',
-    };
+      code: 'UNCALIBRATED_DLT',
+      message: 'Invalid or non-finite image coordinates provided',
+    });
   }
 
-  // Verify DLT matrix validity
   for (let i = 0; i < 11; i++) {
     if (!Number.isFinite(dlt1[i]) || !Number.isFinite(dlt2[i])) {
-      return {
-        x: NaN,
-        y: NaN,
-        z: NaN,
-        residual: NaN,
-        reprojectionErrorLeft: NaN,
-        reprojectionErrorRight: NaN,
-        reprojectionRms: NaN,
-        reprojectionMax: NaN,
-        reprojectionMedian: NaN,
-        conditionMetric: Infinity,
-        rayAngleDeg: 0,
-        valid: false,
+      return makeRejected({
         status: 'invalid_input',
-        statusMessage: 'DLT camera matrices contain non-finite coefficients',
-      };
+        code: 'UNCALIBRATED_DLT',
+        message: 'DLT camera matrices contain non-finite coefficients',
+      });
     }
   }
 
-  // 2. Optical viewing axis angle check (baseline ray angle estimate)
-  const nominalRayAngle = calculateRayIntersectionAngleDeg([0, 0, 1], dlt1, dlt2);
+  // 2. Nominal baseline ray geometry check & cosine convergence threshold
+  const nominalRayGeom = computePhysicalRayGeometry(
+    options?.referencePoint3D ?? [0, 0, 1],
+    dlt1,
+    dlt2
+  );
+  const cosMinRayAngle = Math.cos((minRayAngle * Math.PI) / 180);
 
-  // 3. Construct linear system A (4x3) * X = B (4x1)
-  const A: number[][] = [
+  // 3. Construct raw 4x3 linear system A * X = B and row-normalize by ||a_i||_2
+  const rawA: number[][] = [
     [dlt1[0] - u1 * dlt1[8], dlt1[1] - u1 * dlt1[9], dlt1[2] - u1 * dlt1[10]],
     [dlt1[4] - v1 * dlt1[8], dlt1[5] - v1 * dlt1[9], dlt1[6] - v1 * dlt1[10]],
     [dlt2[0] - u2 * dlt2[8], dlt2[1] - u2 * dlt2[9], dlt2[2] - u2 * dlt2[10]],
     [dlt2[4] - v2 * dlt2[8], dlt2[5] - v2 * dlt2[9], dlt2[6] - v2 * dlt2[10]],
   ];
-
-  const B: number[] = [
+  const rawB: number[] = [
     u1 - dlt1[3],
     v1 - dlt1[7],
     u2 - dlt2[3],
     v2 - dlt2[7],
   ];
 
-  // 4. Solve via QR Householder (avoids squaring condition number)
-  const qr = solveLeastSquaresQR4x3(A, B);
+  const normalized = rowNormalizeLinearSystem4x3(rawA, rawB);
+  if (!normalized.valid) {
+    return makeRejected({
+      status: 'singular_matrix',
+      code: 'ILL_CONDITIONED',
+      message: 'Degenerate zero-norm DLT triangulation row encountered during row normalization',
+      conditionMetric: Infinity,
+      rayAngleDeg: nominalRayGeom.rayAngleDeg,
+      effectiveConvergenceDeg: nominalRayGeom.effectiveConvergenceDeg,
+      rayDotProduct: nominalRayGeom.dotProduct,
+    });
+  }
+
+  // 4. Solve row-normalized system via Householder QR (preserves scale invariance across close/wide cameras)
+  const qr = solveLeastSquaresQR4x3(normalized.A, normalized.B);
   let solution = qr.solution;
   const conditionMetric = qr.conditionEstimate;
 
   if (!solution) {
-    // Attempt normal equations fallback before declaring singular
-    solution = solveLeastSquares4x3(A, B);
+    solution = solveLeastSquares4x3(normalized.A, normalized.B);
   }
 
-  if (!solution || !Number.isFinite(solution[0]) || !Number.isFinite(solution[1]) || !Number.isFinite(solution[2])) {
-    return {
-      x: NaN,
-      y: NaN,
-      z: NaN,
-      residual: NaN,
-      reprojectionErrorLeft: NaN,
-      reprojectionErrorRight: NaN,
-      reprojectionRms: NaN,
-      reprojectionMax: NaN,
-      reprojectionMedian: NaN,
+  if (
+    !solution ||
+    !Number.isFinite(solution[0]) ||
+    !Number.isFinite(solution[1]) ||
+    !Number.isFinite(solution[2])
+  ) {
+    const singularRayGeom = computeSingularViewingRayGeometry(
+      rawA,
+      dlt1,
+      dlt2,
+      options?.referencePoint3D
+    );
+    const isOpposingSingular =
+      singularRayGeom.hasCameraCenters && singularRayGeom.dotProduct < -cosMinRayAngle;
+    const isShallowSingular =
+      singularRayGeom.rayAngleDeg < minRayAngle || singularRayGeom.dotProduct > cosMinRayAngle;
+    return makeRejected({
+      status: isOpposingSingular || isShallowSingular ? 'nearly_parallel_rays' : 'singular_matrix',
+      code: isOpposingSingular
+        ? 'ANTI_PARALLEL_OPPOSING_CAMERAS'
+        : isShallowSingular
+        ? 'SHALLOW_CONVERGENCE'
+        : 'ILL_CONDITIONED',
+      message: isOpposingSingular
+        ? `Opposing collinear cameras (ray dot = ${singularRayGeom.dotProduct.toFixed(4)}, angle = ${singularRayGeom.rayAngleDeg.toFixed(2)}°)`
+        : isShallowSingular
+        ? `Optical rays are nearly parallel (${singularRayGeom.rayAngleDeg.toFixed(2)}° < ${minRayAngle.toFixed(2)}° threshold)`
+        : 'Row-normalized triangulation system is singular or rank-deficient',
+      measuredValue: isOpposingSingular
+        ? singularRayGeom.rayAngleDeg
+        : isShallowSingular
+        ? singularRayGeom.rayAngleDeg
+        : Infinity,
+      thresholdValue: isOpposingSingular
+        ? 180 - minRayAngle
+        : isShallowSingular
+        ? minRayAngle
+        : maxConditionNumber,
+      unit: isOpposingSingular || isShallowSingular ? 'deg' : 'cond',
       conditionMetric: Infinity,
-      rayAngleDeg: nominalRayAngle,
-      valid: false,
-      status: nominalRayAngle < minRayAngle ? 'nearly_parallel_rays' : 'singular_matrix',
-      statusMessage: nominalRayAngle < minRayAngle
-        ? `Optical rays are nearly parallel (${nominalRayAngle.toFixed(2)}° < ${minRayAngle}° threshold)`
-        : 'Triangulation system is singular or rank-deficient',
-    };
+      rayAngleDeg: singularRayGeom.rayAngleDeg,
+      effectiveConvergenceDeg: singularRayGeom.effectiveConvergenceDeg,
+      rayDotProduct: singularRayGeom.dotProduct,
+    });
   }
 
   const [x, y, z] = solution;
 
-  // 5. Reprojection Residual Calculation & Statistics
+  // 5. Projective principal-plane & cheirality sign consistency check
   const p1 = project3DToDLT(x, y, z, dlt1);
   const p2 = project3DToDLT(x, y, z, dlt2);
+  const w1 = getProjectiveDepthDenominator([x, y, z], dlt1);
+  const w2 = getProjectiveDepthDenominator([x, y, z], dlt2);
+
+  const rayGeom = computePhysicalRayGeometry([x, y, z], dlt1, dlt2);
+  const rayAngleDeg = rayGeom.rayAngleDeg;
 
   if (!p1 || !p2) {
-    return {
-      x: NaN,
-      y: NaN,
-      z: NaN,
-      residual: NaN,
-      reprojectionErrorLeft: NaN,
-      reprojectionErrorRight: NaN,
-      reprojectionRms: NaN,
-      reprojectionMax: NaN,
-      reprojectionMedian: NaN,
-      conditionMetric,
-      rayAngleDeg: nominalRayAngle,
-      valid: false,
+    return makeRejected({
       status: 'degenerate_geometry',
-      statusMessage: 'Reconstructed 3D point lies on a camera principal plane (projective denominator ≈ 0)',
-    };
+      code: 'PRINCIPAL_PLANE',
+      message: 'Reconstructed 3D point lies on a camera principal plane (projective denominator ≈ 0)',
+      conditionMetric,
+      rayAngleDeg,
+      effectiveConvergenceDeg: rayGeom.effectiveConvergenceDeg,
+      rayDotProduct: rayGeom.dotProduct,
+    });
   }
 
+  if (options?.referencePoint3D) {
+    const wRef1 = getProjectiveDepthDenominator(options.referencePoint3D, dlt1);
+    const wRef2 = getProjectiveDepthDenominator(options.referencePoint3D, dlt2);
+    const invertedCam1 = Math.abs(wRef1) > 1e-9 && w1 * wRef1 <= 0;
+    const invertedCam2 = Math.abs(wRef2) > 1e-9 && w2 * wRef2 <= 0;
+    if (invertedCam1 || invertedCam2) {
+      return makeRejected({
+        status: 'degenerate_geometry',
+        code: 'PRINCIPAL_PLANE',
+        message: `Reconstructed 3D point lies behind ${invertedCam1 && invertedCam2 ? 'both cameras\'' : invertedCam1 ? 'Cam 1' : 'Cam 2'} principal plane (projective sign inverted relative to calibration volume)`,
+        conditionMetric,
+        rayAngleDeg,
+        effectiveConvergenceDeg: rayGeom.effectiveConvergenceDeg,
+        rayDotProduct: rayGeom.dotProduct,
+      });
+    }
+  }
+
+  // 6. Reprojection Residual Statistics
   const eLeft = Math.hypot(p1.u - u1, p1.v - v1);
   const eRight = Math.hypot(p2.u - u2, p2.v - v2);
   const meanResidual = (eLeft + eRight) * 0.5;
   const rmsResidual = Math.sqrt((eLeft * eLeft + eRight * eRight) * 0.5);
   const maxResidual = Math.max(eLeft, eRight);
-  const medianResidual = (eLeft + eRight) * 0.5; // For 2 points, median is mean
+  const medianResidual = meanResidual;
 
-  // 6. Ray Angle Conditioning for the specific reconstructed point
-  const rayAngleDeg = calculateRayIntersectionAngleDeg([x, y, z], dlt1, dlt2);
+  // 7. Physical Ray Geometry, Condition Number & Reprojection Gates
+  if (rayGeom.hasCameraCenters && rayGeom.dotProduct < -cosMinRayAngle) {
+    return makeRejected({
+      status: 'nearly_parallel_rays',
+      code: 'ANTI_PARALLEL_OPPOSING_CAMERAS',
+      message: `Opposing collinear cameras (ray dot = ${rayGeom.dotProduct.toFixed(4)}, angle = ${rayAngleDeg.toFixed(2)}°; acute convergence ${rayGeom.effectiveConvergenceDeg.toFixed(2)}° < ${minRayAngle.toFixed(2)}°)`,
+      measuredValue: rayAngleDeg,
+      thresholdValue: 180 - minRayAngle,
+      unit: 'deg',
+      conditionMetric,
+      rayAngleDeg,
+      effectiveConvergenceDeg: rayGeom.effectiveConvergenceDeg,
+      rayDotProduct: rayGeom.dotProduct,
+      x,
+      y,
+      z,
+      eLeft,
+      eRight,
+    });
+  }
 
-  let status: TriangulationStatus = 'valid';
-  let valid = true;
-  let statusMessage = 'Valid 3D Reconstruction';
+  if (rayAngleDeg < minRayAngle || rayGeom.dotProduct > cosMinRayAngle) {
+    return makeRejected({
+      status: 'nearly_parallel_rays',
+      code: 'SHALLOW_CONVERGENCE',
+      message: `Optical rays are nearly parallel (${rayAngleDeg.toFixed(2)}° < ${minRayAngle.toFixed(2)}° threshold)`,
+      measuredValue: rayAngleDeg,
+      thresholdValue: minRayAngle,
+      unit: 'deg',
+      conditionMetric,
+      rayAngleDeg,
+      effectiveConvergenceDeg: rayGeom.effectiveConvergenceDeg,
+      rayDotProduct: rayGeom.dotProduct,
+      x,
+      y,
+      z,
+      eLeft,
+      eRight,
+    });
+  }
 
-  if (rayAngleDeg < minRayAngle) {
-    status = 'nearly_parallel_rays';
-    valid = false;
-    statusMessage = `Optical rays are nearly parallel (${rayAngleDeg.toFixed(2)}° < ${minRayAngle}° threshold)`;
-  } else if (conditionMetric > 1e6) {
-    status = 'degenerate_geometry';
-    valid = false;
-    statusMessage = `Matrix condition estimate indicates ill-conditioned geometry (kappa = ${conditionMetric.toExponential(2)})`;
-  } else if (meanResidual > maxAllowedResidual) {
-    status = 'degenerate_geometry';
-    valid = false;
-    statusMessage = `Reprojection residual (${meanResidual.toFixed(1)} px) exceeds maximum tolerance (${maxAllowedResidual} px)`;
+  if (conditionMetric > maxConditionNumber) {
+    return makeRejected({
+      status: 'degenerate_geometry',
+      code: 'ILL_CONDITIONED',
+      message: `Row-normalized DLT condition estimate kappa = ${conditionMetric.toExponential(2)} > ${maxConditionNumber.toExponential(2)} limit`,
+      measuredValue: conditionMetric,
+      thresholdValue: maxConditionNumber,
+      unit: 'cond',
+      conditionMetric,
+      rayAngleDeg,
+      effectiveConvergenceDeg: rayGeom.effectiveConvergenceDeg,
+      rayDotProduct: rayGeom.dotProduct,
+      x,
+      y,
+      z,
+      eLeft,
+      eRight,
+    });
+  }
+
+  if (meanResidual > maxAllowedResidual) {
+    return makeRejected({
+      status: 'degenerate_geometry',
+      code: 'REPROJ_RESIDUAL',
+      message: `Reprojection residual (${meanResidual.toFixed(2)} px) exceeds maximum tolerance (${maxAllowedResidual.toFixed(1)} px)`,
+      measuredValue: meanResidual,
+      thresholdValue: maxAllowedResidual,
+      unit: 'px',
+      conditionMetric,
+      rayAngleDeg,
+      effectiveConvergenceDeg: rayGeom.effectiveConvergenceDeg,
+      rayDotProduct: rayGeom.dotProduct,
+      x,
+      y,
+      z,
+      eLeft,
+      eRight,
+    });
   }
 
   return {
@@ -463,16 +795,19 @@ export function triangulateDLTRobust(
     reprojectionMedian: medianResidual,
     conditionMetric,
     rayAngleDeg,
-    valid,
-    status,
-    statusMessage,
+    effectiveConvergenceDeg: rayGeom.effectiveConvergenceDeg,
+    rayDotProduct: rayGeom.dotProduct,
+    valid: true,
+    status: 'valid',
+    statusMessage: 'Valid 3D Reconstruction',
   };
 }
 
 /**
  * Triangulate a 3D point (X, Y, Z) in meters from 2 camera image coordinates (u1, v1) and (u2, v2).
- * Strictly rejects degenerate triangulations (nearly parallel rays < 2 deg, kappa > 1e6,
- * residual > maxResidualPx, singular matrix, or principal-plane degeneracy) by returning null.
+ * Strictly rejects degenerate triangulations (nearly parallel or opposing collinear rays,
+ * ill-conditioned row-normalized kappa, excessive residual, singular matrix, or principal-plane
+ * degeneracy) by returning null.
  */
 export function triangulateDLT(
   u1: number,
@@ -484,6 +819,9 @@ export function triangulateDLT(
   options?: {
     minRayAngleDeg?: number;
     maxReprojectionPixelError?: number;
+    maxConditionNumber?: number;
+    profile?: MetrologyStandardsProfile;
+    referencePoint3D?: [number, number, number];
   }
 ): { x: number; y: number; z: number; residual: number } | null {
   const result = triangulateDLTRobust(u1, v1, dlt1, u2, v2, dlt2, options);
@@ -653,9 +991,11 @@ export function buildDefaultDLT(
 export function compute3DKinematics(
   steps: PointStep[],
   mass: number = 0.1,
-  gravity: number = 9.81
+  gravity: number = 9.81,
+  soundSpeedMps?: number
 ): PointStep[] {
   if (steps.length === 0) return [];
+  const localSoundSpeed = resolveSoundSpeedMps(soundSpeedMps);
 
   const hasEventTimes = steps.some((s) => s.eventTimeSec !== undefined);
   const sorted = [...steps].sort((a, b) => {
@@ -905,7 +1245,7 @@ export function compute3DKinematics(
     }
 
     if (result[i].v !== null && result[i].v !== undefined) {
-      result[i].machNumber = result[i].v! / 343.0; // standard sea-level sound speed
+      result[i].machNumber = result[i].v! / localSoundSpeed;
     }
   }
 

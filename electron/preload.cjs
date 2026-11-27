@@ -1,3 +1,12 @@
+/**
+ * @module electronPreload
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room Electron Preload Bridge Implementation
+ * @standard STQC Cyber Hygiene; Scoped Electron contextBridge IPC Allowlist
+ * @req REQ-SEC-002
+ * @determinism 100% Deterministic (Sandboxed contextBridge Only; Zero Direct Node fs/path Imports)
+ * @units IPC Transcode Payload & Progress Percentage (0-100)
+ */
 const { ipcRenderer, contextBridge } = require('electron');
 
 const bridgeApi = {
@@ -32,7 +41,8 @@ try {
   } else {
     window.electronVideoBridge = bridgeApi;
   }
-} catch {
+} catch (err) {
+  console.warn('[ELECTRON-PRELOAD-DIAG] contextBridge exposure fallback triggered:', err && err.message ? err.message : String(err));
   if (typeof window !== 'undefined') {
     window.electronVideoBridge = bridgeApi;
   }

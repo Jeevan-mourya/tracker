@@ -11,7 +11,7 @@
     "electron": "electron .",
     "electron:build": "npm run build && electron-builder --config electron-builder.json --win --x64",
     "preview": "vite preview --host 0.0.0.0 --port 3000",
-    "lint": "tsc --noEmit",
+    "lint": "tsc --noEmit && node scripts/staticComplianceAudit.mjs",
     "test": "vitest run"
   },
   "build": {
@@ -23,7 +23,13 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
-      "public/**/*"
+      "public/**/*",
+      "!java/**",
+      "!libjs/**",
+      "!tests/**",
+      "!docs/**",
+      "!*.md",
+      "!README_SWINGJS.txt"
     ],
     "asarUnpack": [
       "**/node_modules/ffmpeg-static/**"

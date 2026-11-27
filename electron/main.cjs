@@ -1,4 +1,13 @@
-const { app, BrowserWindow, Menu, shell, dialog, ipcMain } = require('electron');
+/**
+ * @module electronMain
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room Electron Host Implementation
+ * @standard STQC Cyber Hygiene; Air-Gapped Electron Process & Network Isolation Policy
+ * @req REQ-SEC-001, REQ-SEC-002, REQ-SEC-004
+ * @determinism 100% Deterministic (sandbox:true, contextIsolation:true, nodeIntegration:false, webSecurity:true, AIR_GAPPED_CSP)
+ * @units Local File Paths & Binary Video Buffers (Zero Outbound Network Calls)
+ */
+const { app, BrowserWindow, ipcMain, session } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -10,12 +19,49 @@ app.commandLine.appendSwitch('enable-zero-copy');
 app.commandLine.appendSwitch('enable-features', 'PlatformHEVCDecoderSupport');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
-app.commandLine.appendSwitch('disable-web-security');
-app.commandLine.appendSwitch('allow-file-access-from-files');
-app.commandLine.appendSwitch('disable-features', 'PreloadMediaEngagementData,BlockInsecurePrivateNetworkRequests');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+
+const AIR_GAPPED_CSP =
+  "default-src 'self' 'unsafe-inline' blob: data:; " +
+  "script-src 'self' 'unsafe-inline'; " +
+  "style-src 'self' 'unsafe-inline'; " +
+  "img-src 'self' blob: data:; " +
+  "media-src 'self' blob: data: file:; " +
+  "worker-src 'self' blob:; " +
+  "font-src 'self' data:; " +
+  "connect-src 'self' blob: data:;";
+
+function configureAirGappedSecurityPolicy() {
+  const defaultSession = session.defaultSession;
+  if (!defaultSession) return;
+
+  // Enforce strict offline Content-Security-Policy on all local responses
+  defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const responseHeaders = { ...(details.responseHeaders || {}) };
+    delete responseHeaders['Content-Security-Policy'];
+    delete responseHeaders['content-security-policy'];
+    responseHeaders['Content-Security-Policy'] = [AIR_GAPPED_CSP];
+    callback({ responseHeaders });
+  });
+
+  // Strictly block outbound http:// and https:// network requests (zero-telemetry air-gap enforcement)
+  defaultSession.webRequest.onBeforeRequest((details, callback) => {
+    const url = String(details.url || '');
+    const isHttp = /^https?:\/\//i.test(url);
+    if (isHttp) {
+      const isDevLoopback =
+        process.env.NODE_ENV === 'development' &&
+        /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(url);
+      if (!isDevLoopback) {
+        callback({ cancel: true });
+        return;
+      }
+    }
+    callback({ cancel: false });
+  });
+}
 
 let mainWindow = null;
 
@@ -41,8 +87,8 @@ function resolveBundledFfmpegPath() {
       candidates.push(ffmpegStaticPath.replace('app.asar', 'app.asar.unpacked'));
       candidates.push(ffmpegStaticPath);
     }
-  } catch {
-    // ignore if ffmpeg-static is not in node_modules
+  } catch (err) {
+    console.warn('[ELECTRON-DIAG] Optional ffmpeg-static module unavailable:', err && err.message ? err.message : String(err));
   }
 
   for (const candidate of candidates) {
@@ -160,8 +206,8 @@ ipcMain.handle('transcode-legacy-video', async (event, payload) => {
   } finally {
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup error
+    } catch (cleanupErr) {
+      console.warn('[ELECTRON-DIAG] Temporary transcode directory cleanup failed:', cleanupErr && cleanupErr.message ? cleanupErr.message : String(cleanupErr));
     }
   }
 });
@@ -196,11 +242,10 @@ function createWindow() {
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
-      nodeIntegration: true,
-      contextIsolation: false,
-      sandbox: false,
-      webSecurity: false,
-      allowRunningInsecureContent: true,
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
       backgroundThrottling: false,
     },
   });
@@ -228,6 +273,7 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
+  configureAirGappedSecurityPolicy();
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

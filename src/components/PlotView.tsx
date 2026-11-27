@@ -15,9 +15,22 @@ import {
   ChannelSignMode,
   SixDofSignMatrixConfig,
   AnalysisErrorReport,
+  AnalysisMode,
+  AmbientRangeEnvironment,
+  AuditTrailEntry,
+  Calibration,
+  MetrologicalTraceabilityRecord,
+  ProvenanceHashRecord,
+  TriangulationConfig,
 } from '../types';
+import type { MetrologyStandardsProfile } from '../config/metrologyStandardsProfile';
+import { resolveSoundSpeedMps } from '../utils/metrologicalTraceability';
 import { fitLinear, fitParabolic, fitCubic } from '../utils/physics';
-import { formatCompactAbsoluteError } from '../utils/metrologyErrorEngine';
+import {
+  formatCompactAbsoluteError,
+  formatMetrologyGradeDisplay,
+  formatNuEff,
+} from '../utils/metrologyErrorEngine';
 import { MetrologyAuditModal } from './MetrologyAuditModal';
 import {
   SIX_DOF_CHANNELS,
@@ -88,6 +101,13 @@ interface PlotViewProps {
   onUpdateGraphConfig?: (updates: Partial<GraphConfig>) => void;
   analysisMode?: '2d' | '3d_stereo' | '6dof';
   fps?: number;
+  calibration?: Calibration;
+  triangulation?: TriangulationConfig;
+  metrologyProfile?: MetrologyStandardsProfile;
+  traceability?: MetrologicalTraceabilityRecord;
+  ambientEnvironment?: AmbientRangeEnvironment;
+  provenanceHashes?: ProvenanceHashRecord;
+  auditTrail?: AuditTrailEntry[];
   onOpenMetrologyAudit?: (panel: 'panel1' | 'panel2') => void;
   onSnapToReport?: (snap: Omit<ReportSnapshotItem, 'id' | 'included' | 'layout'>) => void;
   onRegisterGraphSnapshotGetter?: (getter: () => Promise<ReportSnapshotItem[]>) => void;
@@ -122,16 +142,59 @@ export function renderPublicationPlotSVG(
   derivedPoints?: DerivedGraphPoint[],
   themeOverride?: PublicationPlotTheme,
   errorReportOverride?: AnalysisErrorReport,
-  panel2ErrorReportOverride?: AnalysisErrorReport
+  panel2ErrorReportOverride?: AnalysisErrorReport,
+  analysisModeOverride?: '2d' | '3d_stereo' | '6dof' | AnalysisMode,
+  metrologyContext?: { calibration?: Calibration; triangulation?: TriangulationConfig; fps?: number }
 ): string {
-  const effectiveConfig: GraphConfig = { ...DEFAULT_GRAPH_CONFIG, ...config };
+  const normalizeSvgMode = (
+    raw?: '2d' | '3d_stereo' | '6dof' | AnalysisMode | string
+  ): '2d' | '3d_stereo' | '6dof' | null => {
+    if (!raw) return null;
+    if (raw === '6DOF' || raw === '6dof') return '6dof';
+    if (raw === '3D' || raw === '3d_stereo') return '3d_stereo';
+    if (raw === '2D' || raw === '2d') return '2d';
+    return null;
+  };
+
+  const inferredMode: '2d' | '3d_stereo' | '6dof' =
+    normalizeSvgMode(analysisModeOverride) ||
+    normalizeSvgMode(errorReportOverride?.mode) ||
+    (activeTrack?.overallMinClearance ||
+    (activeTrack?.virtualPointsCatalog && activeTrack.virtualPointsCatalog.length > 0) ||
+    activeTrack?.steps?.some(
+      (s) =>
+        Boolean(s.relativeFrames) ||
+        Boolean(s.virtualPoints) ||
+        typeof s.rollDeg === 'number' ||
+        typeof s.pitch === 'number'
+    )
+      ? '6dof'
+      : activeTrack?.steps?.some((s) => s.z !== undefined && Number.isFinite(s.z))
+      ? '3d_stereo'
+      : '2d');
+
+  const isSvg6Dof = inferredMode === '6dof';
+  const rawConfig: GraphConfig = { ...DEFAULT_GRAPH_CONFIG, ...config };
+  const safeVarY: GraphAxisVariable =
+    !isSvg6Dof && isRotationalChannel(rawConfig.varY)
+      ? inferredMode === '3d_stereo'
+        ? 'z'
+        : 'y'
+      : rawConfig.varY || (inferredMode === '2d' ? 'y' : 'z');
+  const effectiveConfig: GraphConfig = { ...rawConfig, varY: safeVarY };
+
   const theme: PublicationPlotTheme =
     themeOverride || effectiveConfig.publicationTheme || 'publication-light';
   const isLight = theme === 'publication-light';
 
   const derivedBundle =
     activeTrack?.steps && activeTrack.steps.length > 0
-      ? deriveSixChannelSeries(activeTrack.steps, effectiveConfig, effectiveConfig.varX === 't')
+      ? deriveSixChannelSeries(activeTrack.steps, effectiveConfig, effectiveConfig.varX === 't', {
+          analysisMode: inferredMode,
+          calibration: metrologyContext?.calibration,
+          triangulation: metrologyContext?.triangulation,
+          fps: metrologyContext?.fps,
+        })
       : null;
 
   const pts = derivedPoints || (derivedBundle ? derivedBundle.points : []);
@@ -153,7 +216,7 @@ export function renderPublicationPlotSVG(
   const sigmaFill = isLight ? 'rgba(30, 58, 95, 0.14)' : 'rgba(56, 189, 248, 0.18)';
 
   const varX = effectiveConfig.varX || 't';
-  const varY = effectiveConfig.varY || 'z';
+  const varY = effectiveConfig.varY || (inferredMode === '2d' ? 'y' : 'z');
   const angleUnit = effectiveConfig.angleUnit || 'deg';
   const xLabel = getChannelLabel(
     varX,
@@ -370,11 +433,19 @@ export function renderPublicationPlotSVG(
         : '';
 
     const certBadgeText = panelReport
-      ? `Accuracy: ${panelReport.overallAccuracyPct.toFixed(2)}% | NRMSE: ${panelReport.nrmsePct.toFixed(
-          2
-        )}% (${formatCompactAbsoluteError(panelReport.absoluteRMSE, panelReport.unit)}) | 2σ: ±${panelReport.p95ErrorPct.toFixed(
-          2
-        )}% | Grade ${panelReport.metrologyGrade}`
+      ? (() => {
+          const k95 = panelReport.coverageFactorK ?? 2.0;
+          const u95Str = formatCompactAbsoluteError(
+            panelReport.expandedUncertaintyAbs ?? panelReport.absoluteRMSE * k95,
+            panelReport.unit
+          );
+          if (panelReport.isMicroDisplacementRegime) {
+            return `U_95.45: ${u95Str} (k=${k95.toFixed(2)}) | Accuracy: N/A (Micro-Displacement Regime) | Grade ${panelReport.metrologyGrade}`;
+          }
+          return `Accuracy: ${panelReport.overallAccuracyPct.toFixed(2)}% | NRMSE: ${(
+            panelReport.spanNormalizedNrmsePct ?? panelReport.nrmsePct
+          ).toFixed(2)}% | U_95.45: ${u95Str} (k=${k95.toFixed(2)}) | Grade ${panelReport.metrologyGrade}`;
+        })()
       : '';
 
     return `
@@ -458,17 +529,73 @@ export function renderPublicationPlotSVG(
         primaryErrorReport
       );
 
+  const svgBannerHeading =
+    inferredMode === '6dof'
+      ? `OPTICAL PHOTOGRAMMETRY & 6-DOF TELEMETRY REPORT — ${activeTrack?.name || 'Active Track'}`
+      : inferredMode === '3d_stereo'
+      ? `3D STEREO PHOTOGRAMMETRY TELEMETRY REPORT — ${activeTrack?.name || 'Active Track'}`
+      : `2D PLANAR OPTICAL KINEMATICS REPORT — ${activeTrack?.name || 'Active Track'}`;
+
+  const primaryMetrologySummary = primaryErrorReport
+    ? (() => {
+        const k95 = primaryErrorReport.coverageFactorK ?? 2.0;
+        const nuStr = formatNuEff(primaryErrorReport.effectiveDegreesOfFreedom ?? Infinity);
+        const u95Str = formatCompactAbsoluteError(
+          primaryErrorReport.expandedUncertaintyAbs ?? primaryErrorReport.absoluteRMSE * k95,
+          primaryErrorReport.unit
+        );
+        const gradeStr = formatMetrologyGradeDisplay(
+          primaryErrorReport.metrologyGrade,
+          primaryErrorReport.metrologyGradeLabel
+        );
+        if (primaryErrorReport.isMicroDisplacementRegime) {
+          return `NABL-141 Metrology: ${gradeStr} | U_95.45 = ${u95Str} (k=${k95.toFixed(2)}, nu_eff=${nuStr}) | Accuracy: N/A (Micro-Displacement Regime)`;
+        }
+        return `NABL-141 Metrology: ${gradeStr} | Accuracy ${primaryErrorReport.overallAccuracyPct.toFixed(
+          2
+        )}% (NRMSE ${(primaryErrorReport.spanNormalizedNrmsePct ?? primaryErrorReport.nrmsePct).toFixed(
+          2
+        )}%, U_95.45 = ${u95Str}, k=${k95.toFixed(2)}, nu_eff=${nuStr})`;
+      })()
+    : 'NABL-141 / JCGM 100 Metrology Summary Pending';
+
+  const captionLine1 = isSvg6Dof
+    ? `TELEMETRY METADATA • Track: ${activeTrack?.name || 'N/A'} • Virtual Point: ${virtPtLabel}`
+    : inferredMode === '3d_stereo'
+    ? `3D STEREO METADATA • Track: ${activeTrack?.name || 'N/A'} • Mode: 3D Stereo Photogrammetry`
+    : `2D PLANAR METADATA • Track: ${activeTrack?.name || 'N/A'} • Mode: 2D Planar Optical Kinematics`;
+
+  const captionLine2 = isSvg6Dof
+    ? `Reference Frame: ${refFrameMode} | Axes Convention: ${coordConv} (${signSummary}) | Event-Zero Tare (t0): ${t0Text}`
+    : inferredMode === '3d_stereo'
+    ? `Axes Convention: ${coordConv} | Event-Zero Tare (t0): ${t0Text} | Reproj RMS: ${
+        primaryErrorReport?.meanReprojectionErrorPx != null
+          ? `${primaryErrorReport.meanReprojectionErrorPx.toFixed(3)} px`
+          : 'N/A (Orthogonal Dual-Stick)'
+      }`
+    : `Planar Scale: ${(
+        metrologyContext?.calibration?.pixelsPerMeter ||
+        metrologyContext?.calibration?.scale ||
+        1
+      ).toFixed(2)} px/m | Event-Zero Tare (t0): ${t0Text}`;
+
+  const captionLine3 = isSvg6Dof
+    ? `Derivative Filter: ${filterDesc} | ±1σ Uncertainty Band: ${
+        effectiveConfig.showUncertaintyBand ? 'ENABLED (SE(3) Adjoint)' : 'OFF'
+      } | Min Store-to-Pylon Clearance: ${minClearanceText}`
+    : `Derivative Filter: ${filterDesc} | ±1σ Uncertainty Band: ${
+        effectiveConfig.showUncertaintyBand ? 'ENABLED (NABL-141 / JCGM 100 GUM)' : 'OFF'
+      }`;
+
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">
   <rect x="0" y="0" width="${width}" height="${height}" fill="${bg}" />
   <!-- Header Title Banner -->
   <text x="40" y="34" fill="${fg}" font-family="sans-serif" font-size="17" font-weight="bold">
-    DEFENSE RANGE-SAFETY PHOTOGRAMMETRY &amp; 6-DOF TELEMETRY REPORT — ${escapeXml(
-      activeTrack?.name || 'Active Track'
-    )}
+    ${escapeXml(svgBannerHeading)}
   </text>
   <text x="${width - 40}" y="34" fill="${subFg}" font-family="monospace" font-size="11" text-anchor="end">
-    Theme: ${theme === 'publication-light' ? 'IEEE / Defense Publication Light' : 'Tactical Workstation Dark'}
+    Theme: ${theme === 'publication-light' ? 'Publication Light' : 'Workstation Dark'}
   </text>
   <line x1="40" y1="46" x2="${width - 40}" y2="46" stroke="${borderStroke}" stroke-width="1.5" />
 
@@ -480,30 +607,16 @@ export function renderPublicationPlotSVG(
       width - 80
     }" height="96" rx="2" fill="${panelBg}" stroke="${borderStroke}" stroke-width="1.2" />
     <text x="16" y="24" fill="${fg}" font-family="monospace" font-size="12" font-weight="bold">
-      TELEMETRY CERTIFICATION CAPTION • Track: ${escapeXml(
-        activeTrack?.name || 'N/A'
-      )} • Virtual Point: ${escapeXml(virtPtLabel)}
+      ${escapeXml(captionLine1)}
     </text>
     <text x="16" y="46" fill="${subFg}" font-family="monospace" font-size="11">
-      Reference Frame: ${escapeXml(refFrameMode)} | Axes Convention: ${escapeXml(
-    coordConv
-  )} (${escapeXml(signSummary)}) | Event-Zero Tare (t0): ${escapeXml(t0Text)}
+      ${escapeXml(captionLine2)}
     </text>
     <text x="16" y="66" fill="${subFg}" font-family="monospace" font-size="11">
-      Derivative Filter: ${escapeXml(filterDesc)} | ±1σ Pose Covariance Band: ${
-    effectiveConfig.showUncertaintyBand ? 'ENABLED (SE(3) Adjoint)' : 'OFF'
-  }
+      ${escapeXml(captionLine3)}
     </text>
     <text x="16" y="86" fill="${fg}" font-family="monospace" font-size="11" font-weight="bold">
-      Min Store-to-Pylon Clearance Envelope: ${escapeXml(minClearanceText)}${
-        primaryErrorReport
-          ? ` | Metrology Certification: Accuracy ${primaryErrorReport.overallAccuracyPct.toFixed(
-              2
-            )}% (NRMSE ${primaryErrorReport.nrmsePct.toFixed(2)}%, Grade ${
-              primaryErrorReport.metrologyGrade
-            })`
-          : ''
-      }
+      ${escapeXml(primaryMetrologySummary)}
     </text>
   </g>
 </svg>`;
@@ -519,10 +632,25 @@ export const PlotView: React.FC<PlotViewProps> = ({
   onUpdateGraphConfig,
   analysisMode = '2d',
   fps = 60,
+  calibration,
+  triangulation,
+  metrologyProfile,
+  traceability,
+  ambientEnvironment,
+  provenanceHashes,
+  auditTrail,
   onOpenMetrologyAudit,
   onSnapToReport,
   onRegisterGraphSnapshotGetter,
 }) => {
+  const localSoundSpeedMps = resolveSoundSpeedMps(ambientEnvironment);
+  const isSixDofMode = analysisMode === '6dof';
+  const is3DOr6DofMode = analysisMode === '3d_stereo' || analysisMode === '6dof';
+  const visibleQuickChannels: SixDofChannel[] = isSixDofMode
+    ? SIX_DOF_CHANNELS
+    : analysisMode === '3d_stereo'
+    ? ['x', 'y', 'z']
+    : ['x', 'y'];
   const [localAuditModalPanel, setLocalAuditModalPanel] = useState<'panel1' | 'panel2' | null>(null);
   // Load initial config from external prop or localStorage fallback
   const [internalConfig, setInternalConfig] = useState<GraphConfig>(() => {
@@ -671,17 +799,72 @@ export const PlotView: React.FC<PlotViewProps> = ({
 
   const activeTrack = tracks.find((t) => t.id === activeTrackId) || tracks[0];
 
-  // Derive complete 6-channel series with reference frame t0, gap preservation, and Metrological Error Reports
+  // Auto-reset stale rotational channels when switching into 2D Planar or 3D Stereo point-mass mode
+  useEffect(() => {
+    if (!isSixDofMode && isRotationalChannel(varY)) {
+      updateConfig({ varY: analysisMode === '3d_stereo' ? 'z' : 'y' });
+    }
+  }, [isSixDofMode, varY, analysisMode, updateConfig]);
+
+  // Synchronize Plot Event-Zero (t0) tare whenever the stereo anchor pair (anchorFrameCam1 <-> anchorFrameCam2) changes
+  const stereoAnchorCam1 = triangulation?.syncConfig?.anchorFrameCam1;
+  const stereoAnchorCam2 = triangulation?.syncConfig?.anchorFrameCam2;
+  const prevStereoAnchorRef = useRef<{ a1: number | undefined; a2: number | undefined } | null>(
+    null
+  );
+  useEffect(() => {
+    if (analysisMode !== '3d_stereo') {
+      prevStereoAnchorRef.current = null;
+      return;
+    }
+    if (prevStereoAnchorRef.current === null) {
+      prevStereoAnchorRef.current = { a1: stereoAnchorCam1, a2: stereoAnchorCam2 };
+      return;
+    }
+    const changed =
+      prevStereoAnchorRef.current.a1 !== stereoAnchorCam1 ||
+      prevStereoAnchorRef.current.a2 !== stereoAnchorCam2;
+    if (!changed) return;
+
+    prevStereoAnchorRef.current = { a1: stereoAnchorCam1, a2: stereoAnchorCam2 };
+    if (stereoAnchorCam1 !== undefined && Number.isFinite(stereoAnchorCam1)) {
+      const hasAnchorStep = Boolean(
+        activeTrack?.steps?.some(
+          (s) =>
+            !s.rejected &&
+            s.valid !== false &&
+            (s.frame === stereoAnchorCam1 ||
+              (s.eventTimeSec !== undefined && Math.abs(s.eventTimeSec) < 1e-6))
+        )
+      );
+      updateConfig({
+        referenceFrameT0: hasAnchorStep ? stereoAnchorCam1 : null,
+        zoomDomainX: null,
+      });
+    }
+  }, [analysisMode, stereoAnchorCam1, stereoAnchorCam2, activeTrack, updateConfig]);
+
+  // Derive complete 6-channel series with reference frame t0, gap preservation, and NABL-141 Metrological Error Reports
   const {
     points: derivedPoints,
     referenceStep,
     panel1ErrorReport,
     panel2ErrorReport,
   } = useMemo(() => {
+    const safeCfg: GraphConfig =
+      !isSixDofMode && isRotationalChannel(internalConfig.varY)
+        ? { ...internalConfig, varY: analysisMode === '3d_stereo' ? 'z' : 'y' }
+        : internalConfig;
     if (!activeTrack || !activeTrack.steps || activeTrack.steps.length === 0) {
-      const emptyDerived = deriveSixChannelSeries([], internalConfig, varX === 't', {
+      const emptyDerived = deriveSixChannelSeries([], safeCfg, varX === 't', {
         analysisMode,
         fps,
+        calibration,
+        triangulation,
+        profile: metrologyProfile,
+        traceability,
+        ambientEnvironment,
+        soundSpeedMps: localSoundSpeedMps,
       });
       return {
         points: [] as DerivedGraphPoint[],
@@ -690,11 +873,33 @@ export const PlotView: React.FC<PlotViewProps> = ({
         panel2ErrorReport: emptyDerived.panel2ErrorReport,
       };
     }
-    return deriveSixChannelSeries(activeTrack.steps, internalConfig, varX === 't', {
+    return deriveSixChannelSeries(activeTrack.steps, safeCfg, varX === 't', {
       analysisMode,
       fps,
+      calibration,
+      triangulation,
+      profile: metrologyProfile,
+      traceability,
+      ambientEnvironment,
+      soundSpeedMps: localSoundSpeedMps,
     });
-  }, [activeTrack, internalConfig, varX, analysisMode, fps]);
+  }, [
+    tracks,
+    activeTrack,
+    internalConfig,
+    varX,
+    analysisMode,
+    fps,
+    calibration,
+    triangulation,
+    triangulation?.syncConfig?.anchorFrameCam1,
+    triangulation?.syncConfig?.anchorFrameCam2,
+    isSixDofMode,
+    metrologyProfile,
+    traceability,
+    ambientEnvironment,
+    localSoundSpeedMps,
+  ]);
 
   const handleTriggerAuditModal = useCallback(
     (panel: 'panel1' | 'panel2') => {
@@ -1011,6 +1216,18 @@ export const PlotView: React.FC<PlotViewProps> = ({
           )} Y`
         : formatCompactAbsoluteError(report.absoluteRMSE, report.unit);
 
+    const isMicroDisp = Boolean(report.isMicroDisplacementRegime);
+    const k95 = report.coverageFactorK ?? 2.0;
+    const nuEffStr = formatNuEff(report.effectiveDegreesOfFreedom ?? Infinity);
+    const u95Text = formatCompactAbsoluteError(
+      report.expandedUncertaintyAbs ?? report.absoluteRMSE * k95,
+      report.unit
+    );
+    const cleanGradeLabel = formatMetrologyGradeDisplay(
+      report.metrologyGrade,
+      report.metrologyGradeLabel
+    );
+
     return (
       <div
         id={`metrology-hud-strip-${panelKey}`}
@@ -1023,24 +1240,34 @@ export const PlotView: React.FC<PlotViewProps> = ({
             <strong
               id={`hud-accuracy-pct-${panelKey}`}
               className="text-[#0F172A] font-extrabold"
+              title={
+                isMicroDisp
+                  ? 'Micro-Displacement Regime (S < 0.10 m): graded by absolute U_95.45 rather than span-normalized NRMSE'
+                  : '100% - Span-Normalized NRMSE'
+              }
             >
-              {report.overallAccuracyPct.toFixed(2)}%
+              {isMicroDisp ? 'N/A (Micro-Disp)' : `${report.overallAccuracyPct.toFixed(2)}%`}
             </strong>
           </span>
 
           <span className="px-2 border-r border-[#CBD5E1] flex items-center gap-1">
-            <span className="text-[#475569] font-semibold">RMS ERROR:</span>
+            <span className="text-[#475569] font-semibold">U_95.45:</span>
+            <strong id={`hud-u95-${panelKey}`} className="text-[#0F172A]">
+              {u95Text}
+            </strong>
+            <span className="text-[#64748B]">
+              (k={k95.toFixed(2)}, &nu;={nuEffStr})
+            </span>
+          </span>
+
+          <span className="px-2 border-r border-[#CBD5E1] flex items-center gap-1">
+            <span className="text-[#475569] font-semibold">NRMSE:</span>
             <strong id={`hud-nrmse-pct-${panelKey}`} className="text-[#0F172A]">
-              {report.nrmsePct.toFixed(2)}%
+              {isMicroDisp
+                ? 'N/A'
+                : `${(report.spanNormalizedNrmsePct ?? report.nrmsePct).toFixed(2)}%`}
             </strong>
             <span className="text-[#64748B]">({absRmseText})</span>
-          </span>
-
-          <span className="px-2 border-r border-[#CBD5E1] flex items-center gap-1">
-            <span className="text-[#475569] font-semibold">95% CONF (2σ):</span>
-            <strong id={`hud-p95-pct-${panelKey}`} className="text-[#0F172A]">
-              ±{report.p95ErrorPct.toFixed(2)}%
-            </strong>
           </span>
 
           <button
@@ -1060,7 +1287,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
           <span
             id={`hud-grade-badge-${panelKey}`}
             className={`ml-2 px-1.5 py-0.2 border font-extrabold text-[9.5px] uppercase ${gradeStyle}`}
-            title={report.gradeDescription}
+            title={cleanGradeLabel}
           >
             GRADE {report.metrologyGrade}
           </span>
@@ -1071,7 +1298,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
           type="button"
           onClick={() => handleTriggerAuditModal(panelKey)}
           className="px-2 py-0.5 bg-[#181B20] hover:bg-[#2563EB] text-white font-mono font-bold text-[9.5px] uppercase tracking-wider transition-colors shrink-0"
-          title="Open Full RCC 253 / ITTC Metrological Error Budget & Accuracy Audit (Alt+M)"
+          title="Open Full NABL-141 / JCGM 100 Metrological Uncertainty & Conformity Audit (Alt+M)"
         >
           [AUDIT]
         </button>
@@ -1149,7 +1376,9 @@ export const PlotView: React.FC<PlotViewProps> = ({
       derivedPoints,
       themeOverride || publicationTheme,
       panel1ErrorReport,
-      panel2ErrorReport
+      panel2ErrorReport,
+      analysisMode,
+      { calibration, triangulation, fps }
     );
     const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -1174,7 +1403,9 @@ export const PlotView: React.FC<PlotViewProps> = ({
       derivedPoints,
       chosenTheme,
       panel1ErrorReport,
-      panel2ErrorReport
+      panel2ErrorReport,
+      analysisMode,
+      { calibration, triangulation, fps }
     );
     const svgBlob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(svgBlob);
@@ -1211,7 +1442,9 @@ export const PlotView: React.FC<PlotViewProps> = ({
       derivedPoints,
       'publication-light',
       panel1ErrorReport,
-      panel2ErrorReport
+      panel2ErrorReport,
+      analysisMode,
+      { calibration, triangulation, fps }
     );
     const dataUrl = await new Promise<string | null>((resolve) => {
       try {
@@ -1398,40 +1631,44 @@ export const PlotView: React.FC<PlotViewProps> = ({
                 <optgroup label="Translational Channels (m)">
                   <option value="x">X Displacement (m)</option>
                   <option value="y">Y Displacement (m)</option>
-                  <option value="z">Z Displacement (m)</option>
+                  {is3DOr6DofMode && <option value="z">Z Displacement (m)</option>}
                 </optgroup>
-                <optgroup label="Rotational Channels (Attitude)">
-                  <option value="roll">Roll φ ({angleUnit === 'rad' ? 'rad' : '°'})</option>
-                  <option value="pitch">Pitch θ ({angleUnit === 'rad' ? 'rad' : '°'})</option>
-                  <option value="yaw">Yaw ψ ({angleUnit === 'rad' ? 'rad' : '°'})</option>
-                </optgroup>
-                <optgroup label="Angular Rates & Acceleration">
-                  <option value="omegaRoll">ω_Roll ({angleUnit === 'rad' ? 'rad/s' : '°/s'})</option>
-                  <option value="omegaPitch">ω_Pitch ({angleUnit === 'rad' ? 'rad/s' : '°/s'})</option>
-                  <option value="omegaYaw">ω_Yaw ({angleUnit === 'rad' ? 'rad/s' : '°/s'})</option>
-                  <option value="alphaRoll">α_Roll ({angleUnit === 'rad' ? 'rad/s²' : '°/s²'})</option>
-                  <option value="alphaPitch">α_Pitch ({angleUnit === 'rad' ? 'rad/s²' : '°/s²'})</option>
-                  <option value="alphaYaw">α_Yaw ({angleUnit === 'rad' ? 'rad/s²' : '°/s²'})</option>
-                </optgroup>
+                {isSixDofMode && (
+                  <>
+                    <optgroup label="Rotational Channels (Attitude)">
+                      <option value="roll">Roll φ ({angleUnit === 'rad' ? 'rad' : '°'})</option>
+                      <option value="pitch">Pitch θ ({angleUnit === 'rad' ? 'rad' : '°'})</option>
+                      <option value="yaw">Yaw ψ ({angleUnit === 'rad' ? 'rad' : '°'})</option>
+                    </optgroup>
+                    <optgroup label="Angular Rates & Acceleration">
+                      <option value="omegaRoll">ω_Roll ({angleUnit === 'rad' ? 'rad/s' : '°/s'})</option>
+                      <option value="omegaPitch">ω_Pitch ({angleUnit === 'rad' ? 'rad/s' : '°/s'})</option>
+                      <option value="omegaYaw">ω_Yaw ({angleUnit === 'rad' ? 'rad/s' : '°/s'})</option>
+                      <option value="alphaRoll">α_Roll ({angleUnit === 'rad' ? 'rad/s²' : '°/s²'})</option>
+                      <option value="alphaPitch">α_Pitch ({angleUnit === 'rad' ? 'rad/s²' : '°/s²'})</option>
+                      <option value="alphaYaw">α_Yaw ({angleUnit === 'rad' ? 'rad/s²' : '°/s²'})</option>
+                    </optgroup>
+                  </>
+                )}
                 <optgroup label="Derived Distance & Path Metrics (m)">
                   <option value="distX">|ΔX(t)| Distance (m)</option>
                   <option value="distY">|ΔY(t)| Distance (m)</option>
-                  <option value="distZ">|ΔZ(t)| Distance (m)</option>
-                  <option value="slantRange">D₃D(t) 3D Magnitude (m)</option>
+                  {is3DOr6DofMode && <option value="distZ">|ΔZ(t)| Distance (m)</option>}
+                  {is3DOr6DofMode && <option value="slantRange">D₃D(t) 3D Magnitude (m)</option>}
                   <option value="pathLength">L(t) Path Length (m)</option>
                 </optgroup>
                 <optgroup label="Time">
                   <option value="t">t Relative Time (s)</option>
                 </optgroup>
-                <optgroup label="3D Velocity & Acceleration">
+                <optgroup label={is3DOr6DofMode ? '3D Velocity & Acceleration' : '2D Velocity & Acceleration'}>
                   <option value="vx">vx Velocity (m/s)</option>
                   <option value="vy">vy Velocity (m/s)</option>
-                  <option value="vz">vz Velocity (m/s)</option>
-                  <option value="v">v 3D Speed (m/s)</option>
+                  {is3DOr6DofMode && <option value="vz">vz Velocity (m/s)</option>}
+                  <option value="v">{is3DOr6DofMode ? 'v 3D Speed (m/s)' : 'v Speed (m/s)'}</option>
                   <option value="ax">ax Accel (m/s²)</option>
                   <option value="ay">ay Accel (m/s²)</option>
-                  <option value="az">az Accel (m/s²)</option>
-                  <option value="a">a 3D Accel (m/s²)</option>
+                  {is3DOr6DofMode && <option value="az">az Accel (m/s²)</option>}
+                  <option value="a">{is3DOr6DofMode ? 'a 3D Accel (m/s²)' : 'a Accel (m/s²)'}</option>
                 </optgroup>
                 <optgroup label="Ballistics & Mechanical Energy">
                   <option value="mach">Mach Number (M)</option>
@@ -1443,7 +1680,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
                 <optgroup label="Metrology & Error Diagnostics">
                   <option value="errorPct">Instantaneous Error (%)</option>
                   <option value="reprojResidualPx">Reprojection Residual (px)</option>
-                  <option value="triangulationSkewMm">3D Triangulation Skew (mm)</option>
+                  {is3DOr6DofMode && <option value="triangulationSkewMm">3D Triangulation Skew (mm)</option>}
                 </optgroup>
               </select>
 
@@ -1513,37 +1750,41 @@ export const PlotView: React.FC<PlotViewProps> = ({
                 <optgroup label="Translational Channels (m)">
                   <option value="x">X Displacement (m)</option>
                   <option value="y">Y Displacement (m)</option>
-                  <option value="z">Z Displacement (m)</option>
+                  {is3DOr6DofMode && <option value="z">Z Displacement (m)</option>}
                 </optgroup>
-                <optgroup label="Rotational Channels (Attitude)">
-                  <option value="roll">Roll φ ({angleUnit === 'rad' ? 'rad' : '°'})</option>
-                  <option value="pitch">Pitch θ ({angleUnit === 'rad' ? 'rad' : '°'})</option>
-                  <option value="yaw">Yaw ψ ({angleUnit === 'rad' ? 'rad' : '°'})</option>
-                </optgroup>
-                <optgroup label="Angular Rates & Acceleration">
-                  <option value="omegaRoll">ω_Roll ({angleUnit === 'rad' ? 'rad/s' : '°/s'})</option>
-                  <option value="omegaPitch">ω_Pitch ({angleUnit === 'rad' ? 'rad/s' : '°/s'})</option>
-                  <option value="omegaYaw">ω_Yaw ({angleUnit === 'rad' ? 'rad/s' : '°/s'})</option>
-                  <option value="alphaRoll">α_Roll ({angleUnit === 'rad' ? 'rad/s²' : '°/s²'})</option>
-                  <option value="alphaPitch">α_Pitch ({angleUnit === 'rad' ? 'rad/s²' : '°/s²'})</option>
-                  <option value="alphaYaw">α_Yaw ({angleUnit === 'rad' ? 'rad/s²' : '°/s²'})</option>
-                </optgroup>
+                {isSixDofMode && (
+                  <>
+                    <optgroup label="Rotational Channels (Attitude)">
+                      <option value="roll">Roll φ ({angleUnit === 'rad' ? 'rad' : '°'})</option>
+                      <option value="pitch">Pitch θ ({angleUnit === 'rad' ? 'rad' : '°'})</option>
+                      <option value="yaw">Yaw ψ ({angleUnit === 'rad' ? 'rad' : '°'})</option>
+                    </optgroup>
+                    <optgroup label="Angular Rates & Acceleration">
+                      <option value="omegaRoll">ω_Roll ({angleUnit === 'rad' ? 'rad/s' : '°/s'})</option>
+                      <option value="omegaPitch">ω_Pitch ({angleUnit === 'rad' ? 'rad/s' : '°/s'})</option>
+                      <option value="omegaYaw">ω_Yaw ({angleUnit === 'rad' ? 'rad/s' : '°/s'})</option>
+                      <option value="alphaRoll">α_Roll ({angleUnit === 'rad' ? 'rad/s²' : '°/s²'})</option>
+                      <option value="alphaPitch">α_Pitch ({angleUnit === 'rad' ? 'rad/s²' : '°/s²'})</option>
+                      <option value="alphaYaw">α_Yaw ({angleUnit === 'rad' ? 'rad/s²' : '°/s²'})</option>
+                    </optgroup>
+                  </>
+                )}
                 <optgroup label="Derived Distance & Path Metrics (m)">
                   <option value="distX">|ΔX(t)| Distance (m)</option>
                   <option value="distY">|ΔY(t)| Distance (m)</option>
-                  <option value="distZ">|ΔZ(t)| Distance (m)</option>
-                  <option value="slantRange">D₃D(t) 3D Magnitude (m)</option>
+                  {is3DOr6DofMode && <option value="distZ">|ΔZ(t)| Distance (m)</option>}
+                  {is3DOr6DofMode && <option value="slantRange">D₃D(t) 3D Magnitude (m)</option>}
                   <option value="pathLength">L(t) Path Length (m)</option>
                 </optgroup>
-                <optgroup label="3D Velocity & Acceleration">
+                <optgroup label={is3DOr6DofMode ? '3D Velocity & Acceleration' : '2D Velocity & Acceleration'}>
                   <option value="vx">vx Velocity (m/s)</option>
                   <option value="vy">vy Velocity (m/s)</option>
-                  <option value="vz">vz Velocity (m/s)</option>
-                  <option value="v">v 3D Speed (m/s)</option>
+                  {is3DOr6DofMode && <option value="vz">vz Velocity (m/s)</option>}
+                  <option value="v">{is3DOr6DofMode ? 'v 3D Speed (m/s)' : 'v Speed (m/s)'}</option>
                   <option value="ax">ax Accel (m/s²)</option>
                   <option value="ay">ay Accel (m/s²)</option>
-                  <option value="az">az Accel (m/s²)</option>
-                  <option value="a">a 3D Accel (m/s²)</option>
+                  {is3DOr6DofMode && <option value="az">az Accel (m/s²)</option>}
+                  <option value="a">{is3DOr6DofMode ? 'a 3D Accel (m/s²)' : 'a Accel (m/s²)'}</option>
                 </optgroup>
                 <optgroup label="Ballistics & Mechanical Energy">
                   <option value="mach">Mach Number (M)</option>
@@ -1555,7 +1796,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
                 <optgroup label="Metrology & Error Diagnostics">
                   <option value="errorPct">Instantaneous Error (%)</option>
                   <option value="reprojResidualPx">Reprojection Residual (px)</option>
-                  <option value="triangulationSkewMm">3D Triangulation Skew (mm)</option>
+                  {is3DOr6DofMode && <option value="triangulationSkewMm">3D Triangulation Skew (mm)</option>}
                 </optgroup>
               </select>
 
@@ -1626,7 +1867,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
             id="six-channel-selector-bar"
             className="flex items-center border border-[#CBD5E1] rounded-[3px] bg-white p-0.5 gap-0.5 h-[24px]"
           >
-            {SIX_DOF_CHANNELS.map((ch) => {
+            {visibleQuickChannels.map((ch) => {
               const isSelected =
                 viewMode === 'multi-stack' ? selectedChannels.includes(ch) : varY === ch;
               const info = CHANNEL_DISPLAY_NAMES[ch];
@@ -1826,45 +2067,53 @@ export const PlotView: React.FC<PlotViewProps> = ({
       {/* ======================== BAR 2: ULTRA-SLIM TELEMETRY CONTEXT STRIP (22px, 11px Monospace) ======================== */}
       <div className="h-[22px] bg-[#F8FAFC] border-b border-[#DEE2E6] px-2.5 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#1E293B] shrink-0 overflow-x-auto">
         <div className="flex items-center gap-1.5 whitespace-nowrap">
+          {isSixDofMode && (
+            <>
+              <button
+                type="button"
+                onClick={() => updateConfig({ showSettingsDrawer: !showSettingsDrawer })}
+                className="hover:text-[#2563EB] transition-colors cursor-pointer"
+                title="Click to configure Reference Frame"
+              >
+                Frame: <strong className="text-[#0F172A]">{referenceFrameMode.replace(/_/g, ' ')}</strong>
+              </button>
+              <span className="text-[#CBD5E1]">|</span>
+            </>
+          )}
           <button
             type="button"
             onClick={() => updateConfig({ showSettingsDrawer: !showSettingsDrawer })}
             className="hover:text-[#2563EB] transition-colors cursor-pointer"
-            title="Click to configure Reference Frame"
-          >
-            Frame: <strong className="text-[#0F172A]">{referenceFrameMode.replace(/_/g, ' ')}</strong>
-          </button>
-          <span className="text-[#CBD5E1]">|</span>
-          <button
-            type="button"
-            onClick={() => updateConfig({ showSettingsDrawer: !showSettingsDrawer })}
-            className="hover:text-[#2563EB] transition-colors cursor-pointer"
-            title="Click to open 6-DOF Sign & Direction Matrix (Missile NED vs Cartesian ENU)"
+            title="Click to open Sign & Direction Matrix"
           >
             Axes:{' '}
             <strong className="text-[#0F172A]">
               {formatSignMatrixSummary(coordConvention, channelSignConfig, invertChannels, true)}
             </strong>
           </button>
-          <span className="text-[#CBD5E1]">|</span>
-          <button
-            type="button"
-            onClick={() => updateConfig({ showSettingsDrawer: !showSettingsDrawer })}
-            className="hover:text-[#2563EB] transition-colors cursor-pointer"
-            title="Click to select Active Virtual Critical Point"
-          >
-            VP:{' '}
-            <strong className="text-[#0F172A]">
-              {(
-                activeTrack?.virtualPointsCatalog || [
-                  { id: 'vp-cg', name: 'Missile CG' },
-                  { id: 'vp-nose', name: 'Nose Tip' },
-                  { id: 'vp-fin-upper', name: 'Aft Upper Fin Tip' },
-                  { id: 'vp-tail', name: 'Tail Boattail' },
-                ]
-              ).find((v) => v.id === (activeVirtualPointId || 'vp-cg'))?.name || 'Missile CG'}
-            </strong>
-          </button>
+          {isSixDofMode && (
+            <>
+              <span className="text-[#CBD5E1]">|</span>
+              <button
+                type="button"
+                onClick={() => updateConfig({ showSettingsDrawer: !showSettingsDrawer })}
+                className="hover:text-[#2563EB] transition-colors cursor-pointer"
+                title="Click to select Active Virtual Critical Point"
+              >
+                VP:{' '}
+                <strong className="text-[#0F172A]">
+                  {(
+                    activeTrack?.virtualPointsCatalog || [
+                      { id: 'vp-cg', name: 'Missile CG' },
+                      { id: 'vp-nose', name: 'Nose Tip' },
+                      { id: 'vp-fin-upper', name: 'Aft Upper Fin Tip' },
+                      { id: 'vp-tail', name: 'Tail Boattail' },
+                    ]
+                  ).find((v) => v.id === (activeVirtualPointId || 'vp-cg'))?.name || 'Missile CG'}
+                </strong>
+              </button>
+            </>
+          )}
           <span className="text-[#CBD5E1]">|</span>
           <span className="flex items-center gap-1">
             <span>
@@ -2241,51 +2490,55 @@ export const PlotView: React.FC<PlotViewProps> = ({
                 </select>
               </div>
 
-              <div className="flex items-center gap-1.5">
-                <span className="font-semibold text-[#475569] whitespace-nowrap">Ref Frame:</span>
-                <select
-                  id="select-relative-reference-frame"
-                  value={referenceFrameMode}
-                  onChange={(e) =>
-                    updateConfig({
-                      referenceFrameMode: e.target.value as
-                        | 'M_wrt_L'
-                        | 'M_wrt_A'
-                        | 'L_wrt_A'
-                        | 'camera_world',
-                    })
-                  }
-                  className="flex-1 bg-white border border-[#CBD5E1] rounded-[2px] px-1.5 py-0.5 font-semibold text-[#1E293B]"
-                >
-                  <option value="M_wrt_L">Missile rel. Launcher (M wrt L)</option>
-                  <option value="M_wrt_A">Missile rel. Aircraft (M wrt A)</option>
-                  <option value="L_wrt_A">Launcher rel. Aircraft (L wrt A)</option>
-                  <option value="camera_world">Camera / World Frame</option>
-                </select>
-              </div>
+              {isSixDofMode && (
+                <>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-semibold text-[#475569] whitespace-nowrap">Ref Frame:</span>
+                    <select
+                      id="select-relative-reference-frame"
+                      value={referenceFrameMode}
+                      onChange={(e) =>
+                        updateConfig({
+                          referenceFrameMode: e.target.value as
+                            | 'M_wrt_L'
+                            | 'M_wrt_A'
+                            | 'L_wrt_A'
+                            | 'camera_world',
+                        })
+                      }
+                      className="flex-1 bg-white border border-[#CBD5E1] rounded-[2px] px-1.5 py-0.5 font-semibold text-[#1E293B]"
+                    >
+                      <option value="M_wrt_L">Missile rel. Launcher (M wrt L)</option>
+                      <option value="M_wrt_A">Missile rel. Aircraft (M wrt A)</option>
+                      <option value="L_wrt_A">Launcher rel. Aircraft (L wrt A)</option>
+                      <option value="camera_world">Camera / World Frame</option>
+                    </select>
+                  </div>
 
-              <div className="flex items-center gap-1.5">
-                <span className="font-semibold text-[#475569] whitespace-nowrap">Virtual Pt:</span>
-                <select
-                  id="select-virtual-critical-point"
-                  value={activeVirtualPointId || 'vp-cg'}
-                  onChange={(e) => updateConfig({ activeVirtualPointId: e.target.value })}
-                  className="flex-1 bg-white border border-[#CBD5E1] rounded-[2px] px-1.5 py-0.5 font-semibold text-[#1E293B]"
-                >
-                  {(
-                    activeTrack?.virtualPointsCatalog || [
-                      { id: 'vp-cg', name: 'Missile CG', x: 0, y: 0, z: 0 },
-                      { id: 'vp-nose', name: 'Nose Tip', x: 1.85, y: 0, z: 0 },
-                      { id: 'vp-fin-upper', name: 'Aft Upper Fin Tip', x: -1.45, y: 0.28, z: 0 },
-                      { id: 'vp-tail', name: 'Tail Boattail', x: -1.6, y: 0, z: 0 },
-                    ]
-                  ).map((vp) => (
-                    <option key={vp.id} value={vp.id}>
-                      {vp.name} ({vp.x.toFixed(2)}, {vp.y.toFixed(2)}, {vp.z.toFixed(2)} m)
-                    </option>
-                  ))}
-                </select>
-              </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-semibold text-[#475569] whitespace-nowrap">Virtual Pt:</span>
+                    <select
+                      id="select-virtual-critical-point"
+                      value={activeVirtualPointId || 'vp-cg'}
+                      onChange={(e) => updateConfig({ activeVirtualPointId: e.target.value })}
+                      className="flex-1 bg-white border border-[#CBD5E1] rounded-[2px] px-1.5 py-0.5 font-semibold text-[#1E293B]"
+                    >
+                      {(
+                        activeTrack?.virtualPointsCatalog || [
+                          { id: 'vp-cg', name: 'Missile CG', x: 0, y: 0, z: 0 },
+                          { id: 'vp-nose', name: 'Nose Tip', x: 1.85, y: 0, z: 0 },
+                          { id: 'vp-fin-upper', name: 'Aft Upper Fin Tip', x: -1.45, y: 0.28, z: 0 },
+                          { id: 'vp-tail', name: 'Tail Boattail', x: -1.6, y: 0, z: 0 },
+                        ]
+                      ).map((vp) => (
+                        <option key={vp.id} value={vp.id}>
+                          {vp.name} ({vp.x.toFixed(2)}, {vp.y.toFixed(2)}, {vp.z.toFixed(2)} m)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </>
+              )}
             </div>
 
             {/* 6-DOF Sign & Direction Matrix Table */}
@@ -3770,6 +4023,11 @@ export const PlotView: React.FC<PlotViewProps> = ({
           onSelectFrame={handleSelectPointOrFrame}
           trackName={activeTrack?.name}
           fps={fps}
+          metrologyProfile={metrologyProfile}
+          traceability={traceability}
+          ambientEnvironment={ambientEnvironment}
+          provenanceHashes={provenanceHashes}
+          auditTrail={auditTrail}
         />
       )}
     </div>

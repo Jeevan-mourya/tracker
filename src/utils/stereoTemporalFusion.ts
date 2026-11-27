@@ -1,4 +1,12 @@
 /**
+ * @module stereoTemporalFusion
+ * @classification Non-Flight-Critical Ground Support Software
+ * @origin Indigenous Clean-Room TypeScript Implementation
+ * @standard NABL-141 Issue 04; Fritsch-Carlson Monotone Cubic Hermite (PCHIP) Multi-Rate Fusion
+ * @req REQ-SYNC-004, REQ-SYNC-005
+ * @determinism 100% Deterministic (Zero-Extrapolation PCHIP; Preserves tau < 0; Zero Math.random())
+ * @units Length: m/mm | Time: s/ms | Image: px
+ *
  * Stereo Event-Time Alignment, Irregular-Cadence Local Step-Ratio Recovery,
  * Non-Uniform Fritsch-Carlson Monotone Cubic Hermite (PCHIP) Interpolation,
  * and Independent Close/Far Metric Normalization Engine
@@ -24,6 +32,7 @@ import {
   CameraObservationStep,
   CadenceDiagnostic,
   ClipSettings,
+  DltRejectionCode,
   MetricScaleParityDiagnostic,
   PointStep,
   SharedAxisFusionMode,
@@ -32,12 +41,18 @@ import {
   TemporalInterpMethod,
   TriangulationConfig,
 } from '../types';
+import type { MetrologyStandardsProfile } from '../config/metrologyStandardsProfile';
 import {
   compute3DKinematics,
   triangulateDLT,
+  triangulateDLTRobust,
   resolveCalibratedDLTMatrices,
 } from './triangulation';
-import { mapEventTimeToCameraFrames } from './stereoSync';
+import {
+  computeEventTimeSpanInfo,
+  mapEventTimeToCameraFrames,
+  resolveEffectiveAnchorPair,
+} from './stereoSync';
 
 export interface PchipEvaluationResult {
   value: number;
@@ -583,7 +598,8 @@ export function detectIrregularCadence(
 }
 
 /**
- * Resolves unified event times tau_k >= 0 for a single camera's observation stream.
+ * Resolves unified signed event times tau_k (with tau = 0 at active anchorFrame, allowing
+ * negative pre-trigger times tau < 0 for observations preceding the anchor).
  */
 export function resolveCameraObservationTimes(
   cameraId: 'cam1' | 'cam2',
@@ -596,6 +612,9 @@ export function resolveCameraObservationTimes(
     useLocalCadenceRecovery?: boolean;
     irigSyncActive?: boolean;
     subFrameOffsetSec?: number;
+    anchorFrame?: number;
+    minSpanTauSec?: number;
+    maxSpanTauSec?: number;
   }
 ): {
   resolved: Array<
@@ -641,6 +660,10 @@ export function resolveCameraObservationTimes(
   const fps = Math.max(0.001, camClip.fps || 30);
   const startF = camClip.startFrame ?? 0;
   const endF = Math.max(startF, camClip.endFrame ?? startF);
+  const anchorF =
+    options?.anchorFrame !== undefined && Number.isFinite(options.anchorFrame)
+      ? Math.max(0, Math.round(options.anchorFrame))
+      : startF;
   const spanFrames = Math.max(1, endF - startF);
   const framePts = camClip.frameTimestampsSec;
   const subOffset = options?.subFrameOffsetSec ?? 0;
@@ -656,11 +679,15 @@ export function resolveCameraObservationTimes(
 
   const hasTruePtsForAll =
     syncMode === 'exact-fps' && deduped.every((o) => getTruePts(o) !== undefined);
+  const anchorObs = deduped.find((o) => o.frame === anchorF);
+  const anchorObsPts = anchorObs ? getTruePts(anchorObs) : undefined;
   const anchorPts =
     hasTruePtsForAll
-      ? framePts && startF >= 0 && startF < framePts.length && Number.isFinite(framePts[startF])
-        ? framePts[startF]
-        : getTruePts(deduped[0])! - (deduped[0].frame - startF) / fps
+      ? framePts && anchorF >= 0 && anchorF < framePts.length && Number.isFinite(framePts[anchorF])
+        ? framePts[anchorF]
+        : anchorObsPts !== undefined
+        ? anchorObsPts
+        : getTruePts(deduped[0])! - (deduped[0].frame - anchorF) / fps
       : 0;
 
   let timestampSource: CadenceDiagnostic['timestampSource'] =
@@ -674,15 +701,33 @@ export function resolveCameraObservationTimes(
 
   const metricCoords = deduped.map((o) => pixelToCameraMetric(o.px, o.py, camMetric));
 
+  const usePiecewiseSpanLock =
+    syncMode === 'span-lock' &&
+    options?.minSpanTauSec !== undefined &&
+    options?.maxSpanTauSec !== undefined;
+  const aIn = Math.max(startF, Math.min(endF, anchorF));
+
   let eventTimes = deduped.map((o) => {
     if (syncMode === 'span-lock') {
+      if (usePiecewiseSpanLock) {
+        if (o.frame < aIn && aIn > startF) {
+          const uPre = (aIn - o.frame) / (aIn - startF);
+          return uPre * options!.minSpanTauSec!;
+        }
+        if (o.frame > aIn && endF > aIn) {
+          const uPost = (o.frame - aIn) / (endF - aIn);
+          return uPost * options!.maxSpanTauSec!;
+        }
+        return 0;
+      }
       const u = (o.frame - startF) / spanFrames;
       return u * Math.max(1e-6, spanRefDurationSec);
     }
     if (hasTruePtsForAll) {
       return getTruePts(o)! - anchorPts + subOffset;
     }
-    return (o.frame - startF) / fps + subOffset;
+    const rawTau = (o.frame - anchorF) / fps + subOffset;
+    return Math.abs(rawTau) < 1e-12 ? 0 : rawTau;
   });
 
   // Detect cadence anomalies BEFORE optional recovery
@@ -865,6 +910,7 @@ export interface StereoFusionOptions {
   triangulation: TriangulationConfig;
   syncConfig?: StereoSyncConfig;
   massKg?: number;
+  profile?: MetrologyStandardsProfile;
 }
 
 export interface StereoFusionResult {
@@ -875,6 +921,7 @@ export interface StereoFusionResult {
   overlapWindowSec: { start: number; end: number } | null;
   calibrationWarning?: string;
   rejectedStepCount?: number;
+  rejectionCounts?: Partial<Record<DltRejectionCode, number>>;
 }
 
 /**
@@ -983,6 +1030,7 @@ export function fuseStereoCameraStreams(options: StereoFusionOptions): StereoFus
     triangulation,
     syncConfig,
     massKg = 0.1,
+    profile,
   } = options;
 
   const syncMode: StereoSyncMode = syncConfig?.syncMode || 'exact-fps';
@@ -992,8 +1040,18 @@ export function fuseStereoCameraStreams(options: StereoFusionOptions): StereoFus
 
   const fps1 = Math.max(0.001, cam1Clip.fps || triangulation.fpsCam1 || 30);
   const fps2 = Math.max(0.001, cam2Clip.fps || triangulation.fpsCam2 || 30);
+  const effectiveAnchors = resolveEffectiveAnchorPair(cam1Clip, cam2Clip, syncConfig);
+  const spanInfo = computeEventTimeSpanInfo(
+    cam1Clip,
+    cam2Clip,
+    syncMode,
+    effectiveAnchors,
+    syncConfig?.subFrameResidualSec ?? 0
+  );
   const spanRefDurationSec =
-    Math.max(1, (cam1Clip.endFrame ?? 0) - (cam1Clip.startFrame ?? 0)) / fps1;
+    spanInfo.masterDurationSec > 1e-9
+      ? spanInfo.masterDurationSec
+      : Math.max(1, (cam1Clip.endFrame ?? 0) - (cam1Clip.startFrame ?? 0)) / fps1;
 
   const cam1Resolved = resolveCameraObservationTimes(
     'cam1',
@@ -1006,6 +1064,9 @@ export function fuseStereoCameraStreams(options: StereoFusionOptions): StereoFus
       useLocalCadenceRecovery: syncConfig?.useLocalCadenceRecovery,
       irigSyncActive: syncConfig?.irigSyncActive,
       subFrameOffsetSec: 0,
+      anchorFrame: effectiveAnchors.anchorFrameCam1,
+      minSpanTauSec: spanInfo.minTauSec,
+      maxSpanTauSec: spanInfo.maxTauSec,
     }
   );
 
@@ -1020,6 +1081,9 @@ export function fuseStereoCameraStreams(options: StereoFusionOptions): StereoFus
       useLocalCadenceRecovery: syncConfig?.useLocalCadenceRecovery,
       irigSyncActive: syncConfig?.irigSyncActive,
       subFrameOffsetSec: syncConfig?.subFrameResidualSec ?? 0,
+      anchorFrame: effectiveAnchors.anchorFrameCam2,
+      minSpanTauSec: spanInfo.minTauSec,
+      maxSpanTauSec: spanInfo.maxTauSec,
     }
   );
 
@@ -1092,6 +1156,17 @@ export function fuseStereoCameraStreams(options: StereoFusionOptions): StereoFus
       ? dltResolution.error
       : undefined;
   let rejectedStepCount = 0;
+  const rejectionCounts: Partial<Record<DltRejectionCode, number>> = {};
+
+  const calCentroid =
+    triangulation.empiricalCam1?.normalization?.centroid3D ??
+    triangulation.empiricalCam2?.normalization?.centroid3D;
+  const dltOptions = {
+    ...(profile ? { profile } : {}),
+    ...(calCentroid
+      ? { referencePoint3D: [calCentroid.x, calCentroid.y, calCentroid.z] as [number, number, number] }
+      : {}),
+  };
 
   const overlapParityPairs: Array<{ q1: number; q2: number }> = [];
   const fusedRawSteps: PointStep[] = [];
@@ -1105,13 +1180,14 @@ export function fuseStereoCameraStreams(options: StereoFusionOptions): StereoFus
     if (!e1 && !e2) continue;
 
     // Derive exact representative integer frames for synchronized seek-on-click
-    // using the active sync mode ('exact-fps' or 'span-lock') so both modes match playback exactly
+    // using the active sync mode ('exact-fps' or 'span-lock') and explicit anchor pair
     const mappedFrames = mapEventTimeToCameraFrames(
       tau,
       cam1Clip,
       cam2Clip,
       syncMode,
-      syncConfig?.subFrameResidualSec ?? 0
+      syncConfig?.subFrameResidualSec ?? 0,
+      effectiveAnchors
     );
     const srcCam1Frame = e1?.isExact ? e1.closestFrame! : mappedFrames.frameCam1;
     const srcCam2Frame = e2?.isExact ? e2.closestFrame! : mappedFrames.frameCam2;
@@ -1128,6 +1204,8 @@ export function fuseStereoCameraStreams(options: StereoFusionOptions): StereoFus
     let worldZ: number | undefined = undefined;
     let residualPx: number | null = null;
     let stepRejected = false;
+    let stepRejectionCode: DltRejectionCode | undefined = undefined;
+    let stepRejectionReason: string | undefined = undefined;
 
     if (e1 && e2) {
       const m1x = e1.metricX ?? pixelToCameraMetric(e1.px, e1.py, cam1Metric).x;
@@ -1157,7 +1235,7 @@ export function fuseStereoCameraStreams(options: StereoFusionOptions): StereoFus
           residualPx = 0.5 * diffM * (cam1Metric.pxPerMeter + cam2Metric.pxPerMeter) * 0.5;
         }
       } else if (activeDlt1 && activeDlt2) {
-        const tri = triangulateDLT(e1.px, e1.py, activeDlt1, e2.px, e2.py, activeDlt2);
+        const tri = triangulateDLT(e1.px, e1.py, activeDlt1, e2.px, e2.py, activeDlt2, dltOptions);
         if (tri) {
           worldX = tri.x;
           worldY = tri.y;
@@ -1166,19 +1244,30 @@ export function fuseStereoCameraStreams(options: StereoFusionOptions): StereoFus
         } else {
           // Fix C8: Never silently fall back to orthogonal coordinates when DLT triangulation is degenerate
           stepRejected = true;
-          rejectedStepCount++;
           worldX = NaN;
           worldY = NaN;
           worldZ = NaN;
           residualPx = null;
+          const diag = triangulateDLTRobust(e1.px, e1.py, activeDlt1, e2.px, e2.py, activeDlt2, dltOptions);
+          stepRejectionCode = diag.rejectionCode ?? 'ILL_CONDITIONED';
+          stepRejectionReason =
+            diag.rejectionReason ??
+            diag.statusMessage ??
+            'Degenerate DLT triangulation (rays < 2°, opposing cameras, ill-conditioned, or excessive residual).';
+          rejectionCounts[stepRejectionCode] = (rejectionCounts[stepRejectionCode] || 0) + 1;
+          rejectedStepCount++;
           if (!calibrationWarning) {
-            calibrationWarning =
-              'One or more stereo observations were rejected due to degenerate DLT triangulation (rays < 2°, ill-conditioned geometry, or excessive residual).';
+            calibrationWarning = stepRejectionReason;
           }
         }
       } else {
         // Fix C8: Uncalibrated empirical / convergent DLT mode — reject instead of fabricating 3D coordinates
         stepRejected = true;
+        stepRejectionCode = 'UNCALIBRATED_DLT';
+        stepRejectionReason =
+          dltResolution?.error ??
+          'UNCALIBRATED_DLT — Empirical 11-parameter DLT matrices for both cameras are required.';
+        rejectionCounts.UNCALIBRATED_DLT = (rejectionCounts.UNCALIBRATED_DLT || 0) + 1;
         rejectedStepCount++;
         worldX = NaN;
         worldY = NaN;
@@ -1234,14 +1323,16 @@ export function fuseStereoCameraStreams(options: StereoFusionOptions): StereoFus
       cam1Time: tau,
       cam2Time: tau,
       cam2Frame: srcCam2Frame,
-      sourceCam1Frame: srcCam1Frame,
-      sourceCam2Frame: srcCam2Frame,
+      sourceCam1Frame: e1 || mappedFrames.inClipWindowCam1 ? srcCam1Frame : undefined,
+      sourceCam2Frame: e2 || mappedFrames.inClipWindowCam2 ? srcCam2Frame : undefined,
       isInterpolatedCam1: isInterp1,
       isInterpolatedCam2: isInterp2,
       isInterpolated: isInterpAny,
       isMonocularOnly,
       monocularCamera,
       rejected: stepRejected || undefined,
+      ...(stepRejected && stepRejectionCode ? { rejectionCode: stepRejectionCode } : {}),
+      ...(stepRejected && stepRejectionReason ? { rejectionReason: stepRejectionReason } : {}),
       temporalDeltaSeconds: temporalDelta,
       x: worldX,
       y: worldY,
@@ -1277,6 +1368,6 @@ export function fuseStereoCameraStreams(options: StereoFusionOptions): StereoFus
     metricParity,
     overlapWindowSec,
     ...(calibrationWarning ? { calibrationWarning } : {}),
-    ...(rejectedStepCount > 0 ? { rejectedStepCount } : {}),
+    ...(rejectedStepCount > 0 ? { rejectedStepCount, rejectionCounts } : {}),
   };
 }

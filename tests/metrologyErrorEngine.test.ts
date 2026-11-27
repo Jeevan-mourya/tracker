@@ -282,11 +282,12 @@ describe('Range-Safety Metrological Error Percentage & Accuracy Certification En
       's'
     );
 
-    expect(csv).toContain('# METROLOGICAL ACCURACY SUMMARY');
-    expect(csv).toContain('# Overall Analysis Accuracy:');
+    expect(csv).toContain('# METROLOGICAL UNCERTAINTY & CONFORMITY SUMMARY (NABL-141 / IS/ISO/IEC 17025:2017)');
+    expect(csv).toContain('# Overall Spatial Accuracy:');
     expect(csv).toContain('# Span-Normalized RMS Error (NRMSE):');
-    expect(csv).toContain('# 95% Confidence Bound (2-Sigma):');
-    expect(csv).toContain('# Range Safety Metrology Grade: GRADE');
+    expect(csv).toContain('# Expanded Uncertainty (U_95.45):');
+    expect(csv).toContain('# Metrology Grade: Grade');
+    expect(csv).toContain('IS/ISO/IEC 17025:2017 Cl. 7.8.6');
     expect(csv).toContain('Error_Pct,Accuracy_Pct,Residual_Abs');
 
     const svg = renderPublicationPlotSVG(track, DEFAULT_GRAPH_CONFIG);
@@ -294,4 +295,612 @@ describe('Range-Safety Metrological Error Percentage & Accuracy Certification En
     expect(svg).toContain('NRMSE:');
     expect(svg).toContain('Grade ');
   });
+
+  it('6. Exact JCGM 100 Table G.2 Knots, Clause G.4.1 Conservative Truncation & Welch-Satterthwaite nu_eff', async () => {
+    const {
+      lookupGumCoverageFactorK9545,
+      computeWelchSatterthwaiteNuEff,
+    } = await import('../src/utils/metrologyErrorEngine');
+
+    // Exact JCGM 100 Table G.2 (p = 95.45%) knots
+    expect(lookupGumCoverageFactorK9545(10)).toBeCloseTo(2.28, 3);
+    expect(lookupGumCoverageFactorK9545(12)).toBeCloseTo(2.23, 3);
+    expect(lookupGumCoverageFactorK9545(14)).toBeCloseTo(2.20, 3);
+    expect(lookupGumCoverageFactorK9545(15)).toBeCloseTo(2.18, 3);
+    expect(lookupGumCoverageFactorK9545(20)).toBeCloseTo(2.13, 3);
+    expect(lookupGumCoverageFactorK9545(50)).toBeCloseTo(2.05, 3);
+    expect(lookupGumCoverageFactorK9545(Infinity)).toBeCloseTo(2.0, 3);
+
+    // Clause G.4.1 conservative truncation (floor nu_eff so k is never underestimated)
+    expect(lookupGumCoverageFactorK9545(12.9)).toBeCloseTo(2.23, 3);
+    expect(lookupGumCoverageFactorK9545(14.99)).toBeCloseTo(2.20, 3);
+
+    // Welch-Satterthwaite effective DOF: single Type A term with nu=10 -> nu_eff = 10
+    const nuPureA = computeWelchSatterthwaiteNuEff([{ standardUncertainty: 0.002, degreesOfFreedom: 10 }]);
+    expect(nuPureA).toBeCloseTo(10, 4);
+
+    // Pure Type B terms -> nu_eff = Infinity -> k = 2.00
+    const nuPureB = computeWelchSatterthwaiteNuEff([
+      { standardUncertainty: 0.001, degreesOfFreedom: Infinity },
+      { standardUncertainty: 0.002, degreesOfFreedom: Infinity },
+    ]);
+    expect(nuPureB).toBe(Infinity);
+    expect(lookupGumCoverageFactorK9545(nuPureB)).toBe(2.0);
+  });
+
+  it('7. IS/ISO/IEC 17025:2017 Clause 7.8.6 Guard-Band Conformity States (Upper Tolerance & Lower 6-DOF Clearance)', async () => {
+    const { evaluateClause786GuardBand } = await import('../src/utils/metrologyErrorEngine');
+
+    // Upper tolerance: CONFORMING iff y + U <= T
+    const conf = evaluateClause786GuardBand({
+      id: 'gb-upper-conf',
+      label: 'Upper Tolerance Pass',
+      measuredValue: 0.0012,
+      expandedUncertainty: 0.0005,
+      toleranceLimit: 0.005,
+      boundDirection: 'upper',
+      unit: 'm',
+    });
+    expect(conf.status).toBe('CONFORMING');
+
+    // INDETERMINATE / GUARD-BAND RISK iff y <= T < y + U
+    const indet = evaluateClause786GuardBand({
+      id: 'gb-upper-indet',
+      label: 'Upper Tolerance Guard Band',
+      measuredValue: 0.0046,
+      expandedUncertainty: 0.0008,
+      toleranceLimit: 0.005,
+      boundDirection: 'upper',
+      unit: 'm',
+    });
+    expect(indet.status).toBe('INDETERMINATE / GUARD-BAND RISK');
+
+    // NON-CONFORMING iff y > T
+    const nonConf = evaluateClause786GuardBand({
+      id: 'gb-upper-fail',
+      label: 'Upper Tolerance Fail',
+      measuredValue: 0.0062,
+      expandedUncertainty: 0.0005,
+      toleranceLimit: 0.005,
+      boundDirection: 'upper',
+      unit: 'm',
+    });
+    expect(nonConf.status).toBe('NON-CONFORMING');
+
+    // Lower-bounded 6-DOF clearance: CONFORMING iff clearance - U >= SafeLimit
+    const clrIndet = evaluateClause786GuardBand({
+      id: 'gb-lower-clr',
+      label: 'Store-to-Pylon Clearance',
+      measuredValue: 0.052, // 52 mm
+      expandedUncertainty: 0.005, // 5 mm -> 47 mm < 50 mm safe limit
+      toleranceLimit: 0.05, // 50 mm
+      boundDirection: 'lower',
+      unit: 'm',
+    });
+    expect(clrIndet.status).toBe('INDETERMINATE / GUARD-BAND RISK');
+  });
+
+  it('8. Clean 3D Stereo DLT (30/30 fps, 0.15 px, 0.63 mm skew, 2.05 m span) gets Grade A, 0% sync, non-double-counted skew, ignores phantom Roll; Orthogonal Dual-Stick caps at Grade B with Res N/A', async () => {
+    const {
+      evaluateModeMetrologyReport,
+      formatMetrologyGradeDisplay,
+    } = await import('../src/utils/metrologyErrorEngine');
+    const { buildTelemetryTableSpec } = await import('../src/utils/generatePdfReport');
+    const { selectTelemetryTableRows } = await import('../src/utils/reportNarrativeBuilder');
+
+    const stereoSteps: PointStep[] = Array.from({ length: 30 }, (_, i) => {
+      const t = i / 30;
+      const x = i * (2.05 / 29);
+      const y = 1.2 - 0.5 * 9.81 * t * t * 0.12;
+      const z = 0.05 * Math.sin(i * 0.2);
+      return {
+        frame: i,
+        time: t,
+        eventTimeSec: t,
+        px: 200 + i * 25,
+        py: 300 + i * 5,
+        x,
+        y,
+        z,
+        vx: 2.1,
+        vy: -0.5,
+        vz: 0.02,
+        v: 2.16,
+        reprojErrorPx: 0.15,
+        triangulationResidual: 0.15,
+        triangulationSkewMm: 0.63,
+        reconstructionError3D: 0.00063,
+        isInterpolated: false,
+      };
+    });
+
+    const dltTri: any = {
+      method: 'convergent-stereo',
+      calibrationMode: 'empirical_measured',
+      calibrated: true,
+      pixelsPerMeterCam1: 400,
+      pixelsPerMeterCam2: 400,
+      originCam1: { x: 0, y: 0 },
+      originCam2: { x: 0, y: 0 },
+      baselineMeters: 2.0,
+      convergenceAngleDeg: 55,
+      meanResidualMeters: 0.00063,
+      fpsCam1: 30,
+      fpsCam2: 30,
+      dltCam1: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+      dltCam2: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+    };
+
+    const cal400: any = {
+      active: true,
+      pointA: { x: 0, y: 0 },
+      pointB: { x: 400, y: 0 },
+      realLength: 1.0,
+      unit: 'm',
+      scale: 400,
+      pixelsPerMeter: 400,
+      locked: true,
+      visible: true,
+    };
+
+    const reportDLT = evaluateModeMetrologyReport({
+      steps: stereoSteps,
+      context: {
+        analysisMode: '3D',
+        triangulation: dltTri,
+        calibration: cal400,
+        fps: 30,
+      },
+    });
+
+    expect(reportDLT.grade).toBe('A');
+    expect(formatMetrologyGradeDisplay(reportDLT.grade, reportDLT.gradeLabel)).toBe(
+      'Grade A (PRECISION ANALYTICAL (NABL-141 VERIFIED))'
+    );
+    expect(reportDLT.overallAccuracyPct).toBeGreaterThan(99);
+    expect(reportDLT.meanReprojResidualPx).toBeCloseTo(0.15, 2);
+
+    // Synchronous 30/30 fps pair -> temporal sync row MUST be 0.0% and NEVER say Catmull-Rom
+    const syncRow = reportDLT.budgetBreakdown.find((r) => r.category === 'temporal_sync');
+    expect(syncRow).toBeDefined();
+    expect(syncRow!.standardUncertainty).toBe(0);
+    expect(syncRow!.sharePct).toBe(0);
+    for (const row of reportDLT.budgetBreakdown) {
+      expect(row.name).not.toMatch(/Catmull-Rom/i);
+      expect(row.description).not.toMatch(/Catmull-Rom/i);
+      expect(row.standardRef).not.toMatch(/RCC 253|ITTC/i);
+    }
+
+    // Variance shares must sum strictly to ~100%
+    const shareSum = reportDLT.budgetBreakdown.reduce((s, r) => s + r.sharePct, 0);
+    expect(shareSum).toBeCloseTo(100, 0);
+
+    // Even if user's graphConfig has stale varY: 'roll', 3D Stereo MUST still certify Grade A!
+    const derivedWithStaleRoll = deriveSixChannelSeries(
+      stereoSteps,
+      { ...DEFAULT_GRAPH_CONFIG, varY: 'roll' },
+      true,
+      { analysisMode: '3D', triangulation: dltTri, calibration: cal400, fps: 30 }
+    );
+    expect(derivedWithStaleRoll.panel1ErrorReport.metrologyGrade).toBe('A');
+    expect(derivedWithStaleRoll.panel1ErrorReport.overallAccuracyPct).toBeGreaterThan(99);
+
+    // Orthogonal Dual-Stick without empirical DLT MUST cap at Grade B & emit null reproj -> 'N/A' in Table 6.1
+    const orthoTri: any = {
+      method: 'orthogonal-front-side',
+      calibrationMode: 'idealized_demo',
+      calibrated: true,
+      pixelsPerMeterCam1: 400,
+      pixelsPerMeterCam2: 400,
+      originCam1: { x: 0, y: 0 },
+      originCam2: { x: 0, y: 0 },
+      baselineMeters: 2.0,
+      convergenceAngleDeg: 90,
+      meanResidualMeters: 0.0005,
+      fpsCam1: 30,
+      fpsCam2: 30,
+    };
+    const reportOrtho = evaluateModeMetrologyReport({
+      steps: stereoSteps.map((s) => ({ ...s, reprojErrorPx: undefined, triangulationResidual: undefined })),
+      context: {
+        analysisMode: '3D',
+        triangulation: orthoTri,
+        calibration: cal400,
+        fps: 30,
+      },
+    });
+    expect(reportOrtho.grade).toBe('B');
+    expect(reportOrtho.meanReprojResidualPx).toBeNull();
+    expect(reportOrtho.isDltCalibrated).toBe(false);
+
+    const selRows = selectTelemetryTableRows({
+      steps: stereoSteps.slice(0, 5),
+      mode: 'complete',
+      analysisMode: '3D',
+    });
+    const orthoSpec = buildTelemetryTableSpec('3D', selRows, false);
+    expect(orthoSpec.rows[0][7]).toBe('N/A'); // Res (px) column
+  });
+
+  it('9. 2D Planar Mode: Type B sqrt(3) divisors, uncalibrated lens distortion 0.15% with notice vs 0 when Brown-Conrady calibrated, zero 3D terms', async () => {
+    const { evaluateModeMetrologyReport } = await import('../src/utils/metrologyErrorEngine');
+
+    const steps2D: PointStep[] = Array.from({ length: 25 }, (_, i) => ({
+      frame: i,
+      time: i / 60,
+      px: 100 + i * 24,
+      py: 400 - i * 12,
+      x: i * 0.08,
+      y: 1.0 - i * 0.04,
+      vx: 4.8,
+      vy: -2.4,
+      v: 5.36,
+    }));
+
+    const uncalReport = evaluateModeMetrologyReport({
+      steps: steps2D,
+      context: {
+        analysisMode: '2D',
+        calibration: {
+          active: true,
+          pointA: { x: 0, y: 0 },
+          pointB: { x: 300, y: 0 },
+          realLength: 1.0,
+          unit: 'm',
+          scale: 300,
+          pixelsPerMeter: 300,
+          locked: true,
+          visible: true,
+          lensDistortionCalibrated: false,
+        },
+        fps: 60,
+      },
+    });
+
+    expect(uncalReport.lensDistortionNotice).toBeTruthy();
+    const lensRow = uncalReport.budgetBreakdown.find((r) => r.category === 'distortion');
+    expect(lensRow).toBeDefined();
+    expect(lensRow!.uncertaintyType).toBe('Type B');
+    expect(lensRow!.distribution).toBe('Rectangular');
+    expect(lensRow!.divisor).toBeCloseTo(Math.sqrt(3), 4);
+    expect(lensRow!.standardUncertainty).toBeGreaterThan(0);
+
+    // Every budget row must satisfy halfWidth / divisor === standardUncertainty
+    for (const row of uncalReport.budgetBreakdown) {
+      if (row.halfWidth !== undefined && row.divisor && row.standardUncertainty !== undefined) {
+        expect(row.halfWidth / row.divisor).toBeCloseTo(row.standardUncertainty, 8);
+      }
+      // Zero 3D stereo skew or multi-camera sync terms in 2D mode
+      expect(row.category).not.toBe('temporal_sync');
+      expect(row.name).not.toMatch(/DLT|Stereo Ray|Skew/i);
+    }
+
+    // Calibrated Brown-Conrady lens sets u_dist = 0 and omits uncalibrated notice
+    const calReport = evaluateModeMetrologyReport({
+      steps: steps2D,
+      context: {
+        analysisMode: '2D',
+        calibration: {
+          active: true,
+          pointA: { x: 0, y: 0 },
+          pointB: { x: 300, y: 0 },
+          realLength: 1.0,
+          unit: 'm',
+          scale: 300,
+          pixelsPerMeter: 300,
+          locked: true,
+          visible: true,
+          lensDistortionCalibrated: true,
+          lensDistortion: { enabled: true, k1: -0.02, k2: 0.001 },
+        },
+        fps: 60,
+      },
+    });
+    expect(calReport.lensDistortionNotice).toBeNull();
+    const calLensRow = calReport.budgetBreakdown.find((r) => r.category === 'distortion');
+    expect(calLensRow!.standardUncertainty).toBe(0);
+  });
+
+  it('10. Micro-Displacement Regime (S < 0.10 m): suppresses NRMSE %, grades by absolute U_95.45, emits N/A (Micro-Displacement Regime) across CSV/SVG/Report', async () => {
+    const { evaluateModeMetrologyReport } = await import('../src/utils/metrologyErrorEngine');
+
+    const microSteps: PointStep[] = Array.from({ length: 20 }, (_, i) => ({
+      frame: i,
+      time: i / 100,
+      px: 500 + i * 2,
+      py: 500 + i * 1,
+      x: i * 0.002, // Total span ~ 0.04 m (< 0.10 m threshold)
+      y: i * 0.001,
+      vx: 0.2,
+      vy: 0.1,
+      v: 0.2236,
+    }));
+
+    const microCal: any = {
+      active: true,
+      pointA: { x: 0, y: 0 },
+      pointB: { x: 1000, y: 0 },
+      realLength: 1.0,
+      unit: 'm',
+      scale: 1000,
+      pixelsPerMeter: 1000,
+      locked: true,
+      visible: true,
+      lensDistortionCalibrated: true,
+    };
+
+    const microReport = evaluateModeMetrologyReport({
+      steps: microSteps,
+      context: {
+        analysisMode: '2D',
+        calibration: microCal,
+        fps: 100,
+      },
+    });
+
+    expect(microReport.isMicroDisplacementRegime).toBe(true);
+    expect(microReport.spanNormalizedNrmsePct).toBeNull();
+    expect(microReport.expandedU9545Meters).toBeLessThanOrEqual(0.002); // <= 2.0 mm -> Grade A
+    expect(microReport.grade).toBe('A');
+
+    const microTrack: Track = {
+      id: 'trk-micro',
+      name: 'Micro_Vib_Test',
+      color: '#2563EB',
+      mass: 0.5,
+      footprint: 'circle',
+      visible: true,
+      showVectors: false,
+      showTrails: true,
+      showLabels: true,
+      steps: microSteps,
+    };
+
+    const csv = buildCertifiedDefenseTelemetryCSV(
+      microTrack,
+      { startFrame: 0, endFrame: 19, stepSize: 1, fps: 100 },
+      '2D',
+      { ...DEFAULT_GRAPH_CONFIG, varY: 'y' },
+      'standard',
+      's',
+      undefined,
+      undefined,
+      microCal
+    );
+    expect(csv).toContain('N/A (Micro-Displacement Regime)');
+    expect(csv).not.toContain('M_wrt_L');
+    expect(csv).not.toContain('vp-cg');
+
+    const svg = renderPublicationPlotSVG(
+      microTrack,
+      { ...DEFAULT_GRAPH_CONFIG, varY: 'y' },
+      undefined,
+      'publication-light',
+      undefined,
+      undefined,
+      '2d',
+      { calibration: microCal, fps: 100 }
+    );
+    expect(svg).toContain('N/A (Micro-Displacement Regime)');
+    expect(svg).not.toContain('M_wrt_L');
+    expect(svg).not.toContain('vp-cg');
+  });
+
+  it('11. Monocular 6-DOF Split Translational (mm) & Rotational (deg) Grading and Grade C Downgrade on Occlusion > 10% or Angular 1-Sigma > 1.5 deg', async () => {
+    const { evaluateModeMetrologyReport } = await import('../src/utils/metrologyErrorEngine');
+
+    // Clean 6-DOF store separation sequence
+    const clean6Dof: PointStep[] = Array.from({ length: 20 }, (_, i) => ({
+      frame: i,
+      time: i / 500,
+      px: 400 + i * 5,
+      py: 300 + i * 8,
+      x: i * 0.08,
+      y: 0.02 * i,
+      z: i * 0.06,
+      rollDeg: i * 0.5,
+      pitch: -i * 0.8,
+      yaw: i * 0.3,
+      sigmaX: 0.0012,
+      sigmaY: 0.0012,
+      sigmaZ: 0.0015,
+      sigmaRoll: 0.12,
+      sigmaPitch: 0.1,
+      sigmaYaw: 0.12,
+      reprojectionRMSE: 0.28,
+      visibleMarkerCountM: 8,
+      valid: true,
+    }));
+
+    const cleanReport = evaluateModeMetrologyReport({
+      steps: clean6Dof,
+      context: { analysisMode: '6DOF', fps: 500 },
+    });
+    expect(cleanReport.translationalReport).toBeDefined();
+    expect(cleanReport.rotationalReport).toBeDefined();
+    expect(cleanReport.rotationalReport!.budgetBreakdown.length).toBeGreaterThanOrEqual(2);
+    expect(cleanReport.grade).toBe('A');
+
+    // Occluded / poor attitude 6-DOF sequence (> 10% invalid frames & sigmaPitch > 1.5 deg) -> MUST downgrade to Grade C
+    const degraded6Dof: PointStep[] = clean6Dof.map((s, idx) => ({
+      ...s,
+      valid: idx < 4 ? false : true, // 20% occlusion (> 10%)
+      sigmaPitch: 2.1, // > 1.5 deg
+    }));
+
+    const degradedReport = evaluateModeMetrologyReport({
+      steps: degraded6Dof,
+      context: { analysisMode: '6DOF', fps: 500 },
+    });
+    expect(degradedReport.grade).toBe('C');
+    expect(degradedReport.rotationalReport!.grade).toBe('C');
+    expect(degradedReport.gradeGateReasons.length).toBeGreaterThan(0);
+  });
+
+  it('12. Rig-Aware Gravity Axis Binding (orthogonal-front-side uses Y even under NED_Z_DOWN), Leak-Free 3D Report Narrative, & 7-Column Table 3.1 PDF Build', async () => {
+    const {
+      resolvePhysicalGravityAxis,
+      buildReportNarrativePackage,
+      createDefaultDefenseReportConfig,
+    } = await import('../src/utils/reportNarrativeBuilder');
+    const { buildDefenseTechnicalPdfBytes } = await import('../src/utils/generatePdfReport');
+
+    // Front+Side Orthogonal 3D rig MUST bind gravity strictly to Y even when global graphConfig has NED_Z_DOWN
+    const gravOrthoFrontSide = resolvePhysicalGravityAxis({
+      analysisMode: '3D',
+      triangulation: {
+        method: 'orthogonal-front-side',
+        pixelsPerMeterCam1: 400,
+        pixelsPerMeterCam2: 400,
+        originCam1: { x: 0, y: 0 },
+        originCam2: { x: 0, y: 0 },
+        baselineMeters: 2.0,
+        convergenceAngleDeg: 90,
+        calibrated: true,
+        meanResidualMeters: 0.0005,
+      },
+      coordConvention: 'NED_Z_DOWN',
+    });
+    expect(gravOrthoFrontSide.axis).toBe('Y');
+
+    // Monocular 6-DOF under NED_Z_DOWN binds gravity to Z
+    const grav6DofNed = resolvePhysicalGravityAxis({
+      analysisMode: '6DOF',
+      coordConvention: 'NED_Z_DOWN',
+    });
+    expect(grav6DofNed.axis).toBe('Z');
+
+    // Build full 3D Stereo narrative & PDF — verify 7 GUM columns, zero GRADE C - GRADE C duplication, zero M_wrt_L / RCC 253 leaks
+    const steps3D: PointStep[] = Array.from({ length: 24 }, (_, i) => {
+      const t = i / 30;
+      return {
+        frame: i,
+        time: t,
+        eventTimeSec: t,
+        px: 200 + i * 20,
+        py: 300 + i * 10,
+        x: i * 0.08,
+        y: 1.5 - 0.5 * 9.80665 * t * t * 0.2,
+        z: 0.04 * i,
+        vx: 2.4,
+        vy: -1.96 * t,
+        vz: 1.2,
+        v: Math.hypot(2.4, -1.96 * t, 1.2),
+        ax: 0,
+        ay: -9.8,
+        az: 0,
+        a: 9.8,
+        reprojErrorPx: 0.16,
+        triangulationSkewMm: 0.55,
+      };
+    });
+
+    const track3D: Track = {
+      id: 'trk-3d-clean',
+      name: 'Mass A',
+      color: '#2563EB',
+      mass: 2.5,
+      footprint: 'circle',
+      visible: true,
+      showVectors: true,
+      showTrails: true,
+      showLabels: true,
+      steps: steps3D,
+    };
+
+    const tri3D: any = {
+      method: 'convergent-stereo',
+      calibrationMode: 'empirical_measured',
+      calibrated: true,
+      pixelsPerMeterCam1: 400,
+      pixelsPerMeterCam2: 400,
+      originCam1: { x: 0, y: 0 },
+      originCam2: { x: 0, y: 0 },
+      baselineMeters: 2.2,
+      convergenceAngleDeg: 52,
+      meanResidualMeters: 0.00055,
+      fpsCam1: 30,
+      fpsCam2: 30,
+      dltCam1: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+      dltCam2: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+    };
+
+    const cal3D: any = {
+      active: true,
+      pointA: { x: 0, y: 0 },
+      pointB: { x: 400, y: 0 },
+      realLength: 1.0,
+      unit: 'm',
+      scale: 400,
+      pixelsPerMeter: 400,
+      locked: true,
+      visible: true,
+    };
+
+    const axes3D: any = {
+      origin: { x: 0, y: 0 },
+      angle: 0,
+      visible: true,
+      locked: false,
+      gridVisible: false,
+    };
+
+    const clip3D: any = {
+      startFrame: 0,
+      endFrame: 23,
+      stepSize: 1,
+      fps: 30,
+      startTime: 0,
+      frameDt: 1 / 30,
+      dt: 1 / 30,
+      totalFrames: 24,
+    };
+
+    const narrative = buildReportNarrativePackage({
+      track: track3D,
+      clip: clip3D,
+      calibration: cal3D,
+      axes: axes3D,
+      analysisMode: '3D',
+      triangulation: tri3D,
+      graphConfig: { ...DEFAULT_GRAPH_CONFIG, varY: 'roll', coordConvention: 'NED_Z_DOWN' },
+    });
+
+    expect(narrative.errorReport.metrologyGrade).toBe('A');
+    expect(narrative.section1VerdictBanner).not.toMatch(/GRADE [ABC]\s*-\s*GRADE [ABC]/i);
+    expect(narrative.section1VerdictBanner).not.toMatch(/RCC 253|ITTC/i);
+    expect(narrative.section3ErrorBudgetParagraph).toContain('NABL-141');
+    expect(narrative.section3ErrorBudgetParagraph).toContain('k_95.45');
+    expect(narrative.section3BudgetRows.length).toBeGreaterThanOrEqual(4);
+    expect(narrative.section3BudgetRows[0].length).toBe(7); // 7 NABL-141 GUM columns
+
+    // Ensure 3D narrative never leaks M_wrt_L or vp-cg
+    const joinedNarrative = [
+      ...narrative.section1Paragraphs,
+      narrative.section1VerdictBanner,
+      narrative.section2Paragraph,
+      narrative.section3CalibrationParagraph,
+      narrative.section3ErrorBudgetParagraph,
+      narrative.section4KinematicsParagraph,
+    ].join('\n');
+    expect(joinedNarrative).not.toContain('M_wrt_L');
+    expect(joinedNarrative).not.toContain('vp-cg');
+    expect(joinedNarrative).not.toContain('Catmull-Rom');
+    expect(joinedNarrative).not.toContain('RCC 253');
+
+    // Build actual PDF bytes cleanly without WinAnsi errors
+    const pdfRes = await buildDefenseTechnicalPdfBytes({
+      config: createDefaultDefenseReportConfig(track3D.name),
+      track: track3D,
+      clip: clip3D,
+      calibration: cal3D,
+      axes: axes3D,
+      analysisMode: '3D',
+      triangulation: tri3D,
+      graphConfig: { ...DEFAULT_GRAPH_CONFIG, varY: 'roll', coordConvention: 'NED_Z_DOWN' },
+    });
+    expect(pdfRes.pdfBytes.byteLength).toBeGreaterThan(2000);
+    expect(pdfRes.pageCount).toBeGreaterThanOrEqual(2);
+  });
 });
+
