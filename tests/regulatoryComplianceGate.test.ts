@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import ts from 'typescript';
@@ -637,11 +638,34 @@ describe('Batch IV Regulatory, Security, ISO 17025 & Bidirectional RTM Gate', ()
       expect(eb.files, `electron-builder.json files missing ${exclusion}`).toContain(exclusion);
     }
 
-    // Windows CI workflow gates, docs copy, relative-path SHA256SUMS.txt, and upload artifact
-    const ciYml = fs.readFileSync(
-      path.join(ROOT_DIR, '.github/workflows/build-windows-exe.yml'),
-      'utf8'
-    );
+    // Windows CI workflow gates, strict YAML syntax validation, docs copy, relative-path SHA256SUMS.txt, and upload artifact
+    const ciYmlPath = path.join(ROOT_DIR, '.github/workflows/build-windows-exe.yml');
+    const ciYml = fs.readFileSync(ciYmlPath, 'utf8');
+
+    // Guard against YAML-breaking tabs and column-0 PowerShell here-strings inside `run: |`
+    expect(ciYml).not.toContain('\t');
+    expect(ciYml).not.toMatch(/^\s*["']@\s*$/m);
+
+    // Strictly parse with js-yaml so invalid GitHub Actions YAML syntax fails locally before push
+    const require = createRequire(import.meta.url);
+    const jsYaml = require('js-yaml') as { load: (content: string) => unknown };
+    const parsedWorkflow = jsYaml.load(ciYml) as {
+      name?: string;
+      jobs?: { build?: { 'runs-on'?: string; steps?: Array<{ name?: string; run?: string; uses?: string; with?: Record<string, unknown> }> } };
+    };
+    expect(parsedWorkflow).toBeTruthy();
+    expect(parsedWorkflow.jobs?.build?.['runs-on']).toBe('windows-latest');
+    const steps = parsedWorkflow.jobs?.build?.steps ?? [];
+    expect(steps.length).toBeGreaterThanOrEqual(8);
+    expect(steps.some((s) => typeof s.run === 'string' && s.run.includes('npm run lint'))).toBe(true);
+    expect(steps.some((s) => typeof s.run === 'string' && s.run.includes('npx vitest run'))).toBe(true);
+    const uploadStep = steps.find((s) => typeof s.uses === 'string' && s.uses.startsWith('actions/upload-artifact'));
+    expect(uploadStep).toBeDefined();
+    expect(String(uploadStep?.with?.path ?? '')).toContain('release-exe/docs/*.md');
+    expect(String(uploadStep?.with?.path ?? '')).toContain('release-exe/SHA256SUMS.txt');
+    expect(String(uploadStep?.with?.path ?? '')).toContain('release-exe/SBOM.json');
+    expect(String(uploadStep?.with?.path ?? '')).toContain('release-exe/THIRD_PARTY_NOTICES.txt');
+
     expect(ciYml).toContain('npm run lint');
     expect(ciYml).toContain('npx vitest run');
     expect(ciYml).toContain('Copy-Item -Path "docs/*.md" -Destination $docsDestDir');

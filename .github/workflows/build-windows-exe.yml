@@ -152,35 +152,35 @@ jobs:
 
           # 7. Generate THIRD_PARTY_NOTICES.txt with clean-room statement and FFmpeg notice
           $noticesPath = "$outputDir/THIRD_PARTY_NOTICES.txt"
-          $noticesContent = @"
-THIRD-PARTY SOFTWARE NOTICES AND CLEAN-ROOM COMPLIANCE STATEMENT
-=================================================================
-
-Product: Tracker Video Analysis (Offline Ground-Support Optical Metrology Workstation)
-Standards Alignment: NABL-141 Issue 04 / JCGM 100 (GUM) / IS/ISO/IEC 17025:2017
-
-CLEAN-ROOM STATEMENT
---------------------
-Indigenous Clean-Room TypeScript/Electron Implementation — Zero Legacy GPL Java/SwingJS
-Source Compiled or Distributed; Air-Gapped Local Execution Only (Zero Outbound Network Calls).
-Zero legacy GPL Java or SwingJS source code (java/**, libjs/**) is compiled, bundled, or
-distributed in this executable package.
-
-BUNDLED PRODUCTION OPEN-SOURCE COMPONENTS
------------------------------------------
-- React & ReactDOM (MIT License)
-- Electron Runtime (MIT License)
-- pdf-lib (MIT License)
-- JSZip (MIT / GPLv3 dual-licensed; used under MIT License)
-- Recharts (MIT License)
-- Lucide Icons (ISC License)
-- Tailwind CSS / clsx / tailwind-merge (MIT License)
-- Motion (MIT License)
-- FFmpeg Static Binary (ffmpeg.exe via ffmpeg-static): Distributed as a separate standalone
-  unpacked executable binary in resources/ffmpeg.exe invoked via IPC subprocess for offline
-  legacy codec transcoding. FFmpeg is licensed under LGPL v2.1+ / GPL v2+ depending on build
-  flags; source and build notices are available from https://ffmpeg.org/.
-"@
+          $noticesContent = @(
+            'THIRD-PARTY SOFTWARE NOTICES AND CLEAN-ROOM COMPLIANCE STATEMENT',
+            '=================================================================',
+            '',
+            'Product: Tracker Video Analysis (Offline Ground-Support Optical Metrology Workstation)',
+            'Standards Alignment: NABL-141 Issue 04 / JCGM 100 (GUM) / IS/ISO/IEC 17025:2017',
+            '',
+            'CLEAN-ROOM STATEMENT',
+            '--------------------',
+            'Indigenous Clean-Room TypeScript/Electron Implementation - Zero Legacy GPL Java/SwingJS',
+            'Source Compiled or Distributed; Air-Gapped Local Execution Only (Zero Outbound Network Calls).',
+            'Zero legacy GPL Java or SwingJS source code (java/**, libjs/**) is compiled, bundled, or',
+            'distributed in this executable package.',
+            '',
+            'BUNDLED PRODUCTION OPEN-SOURCE COMPONENTS',
+            '-----------------------------------------',
+            '- React & ReactDOM (MIT License)',
+            '- Electron Runtime (MIT License)',
+            '- pdf-lib (MIT License)',
+            '- JSZip (MIT / GPLv3 dual-licensed; used under MIT License)',
+            '- Recharts (MIT License)',
+            '- Lucide Icons (ISC License)',
+            '- Tailwind CSS / clsx / tailwind-merge (MIT License)',
+            '- Motion (MIT License)',
+            '- FFmpeg Static Binary (ffmpeg.exe via ffmpeg-static): Distributed as a separate standalone',
+            '  unpacked executable binary in resources/ffmpeg.exe invoked via IPC subprocess for offline',
+            '  legacy codec transcoding. FFmpeg is licensed under LGPL v2.1+ / GPL v2+ depending on build',
+            '  flags; source and build notices are available from https://ffmpeg.org/.'
+          ) -join [Environment]::NewLine
           Set-Content -Path $noticesPath -Value $noticesContent -Encoding UTF8
           Write-Host "✓ Generated $noticesPath"
 
