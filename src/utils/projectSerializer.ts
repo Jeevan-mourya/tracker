@@ -36,23 +36,49 @@ import {
   CameraMetricCalibration,
   CameraObservationStep,
   ClipSettings,
+  ProjectMediaRef,
+  ReferenceSensorCsvDataset,
   SavedProjectData,
   Track,
+  TrackingDiagnostics,
   TriangulationConfig,
+  VideoTelemetryMetadata,
 } from '../types';
 import { buildCameraMetricFromLegacy } from './stereoTemporalFusion';
 import { resolveMetrologyStandardsProfile } from '../config/metrologyStandardsProfile';
+import { APP_VERSION } from '../config/appReleaseMeta';
 import {
   sanitizeAmbientEnvironment,
   sanitizeTraceabilityRecord,
 } from './metrologicalTraceability';
-import { sanitizeProvenanceHashes } from './provenanceHash';
-import { sanitizeAuditTrail } from './auditTrail';
+import { computeCanonicalObjectSha256Hex, sanitizeProvenanceHashes } from './provenanceHash';
+import { formatIstTimestamp, sanitizeAuditTrail } from './auditTrail';
 import { recordSwallowedException } from './diagnosticLog';
 
 export const PROJECT_FORMAT_ID = 'TRACKER_6DOF_PROJECT' as const;
+export const PROJECT_FORMAT_ALIASES: ReadonlyArray<string> = [
+  'TRACKER_6DOF_PROJECT',
+  'tracker-video-analysis-project',
+];
 export const PROJECT_SCHEMA_VERSION = 2 as const;
+export const TRK_CODEC_TAG = '__trkCodec' as const;
 export const MAX_TOTAL_ZIP_VIDEO_BYTES = 400 * 1024 * 1024; // 400 MB total browser RAM guard
+
+export interface SchemaValidationIssue {
+  path: string;
+  message: string;
+}
+
+export interface ProjectSchemaValidationResult {
+  valid: boolean;
+  issues: SchemaValidationIssue[];
+}
+
+export interface ProjectMigrationResult {
+  data: Record<string, unknown>;
+  migratedFromVersion: number;
+  migrationNotes: string[];
+}
 
 /**
  * Checks whether a value is a non-serializable runtime browser/loader instance that must be stripped.
@@ -198,6 +224,734 @@ export function deepSanitizeForJson<T = unknown>(
   }
 }
 
+type SupportedTypedArrayName =
+  | 'Float64Array'
+  | 'Float32Array'
+  | 'Int32Array'
+  | 'Uint32Array'
+  | 'Int16Array'
+  | 'Uint16Array'
+  | 'Int8Array'
+  | 'Uint8Array'
+  | 'Uint8ClampedArray';
+
+function isRuntimeOnlyHandle(val: unknown): boolean {
+  if (!val || typeof val !== 'object') return false;
+  if (typeof File !== 'undefined' && val instanceof File) return true;
+  if (typeof Blob !== 'undefined' && val instanceof Blob) return true;
+  if (typeof ImageBitmap !== 'undefined' && val instanceof ImageBitmap) return true;
+  if (typeof HTMLVideoElement !== 'undefined' && val instanceof HTMLVideoElement) return true;
+  if (typeof HTMLCanvasElement !== 'undefined' && val instanceof HTMLCanvasElement) return true;
+  if (typeof HTMLElement !== 'undefined' && val instanceof HTMLElement) return true;
+  if (typeof Node !== 'undefined' && val instanceof Node) return true;
+  if (val instanceof RegExp || val instanceof Error) return true;
+
+  const rec = val as Record<string, unknown>;
+  return (
+    typeof rec.getFrame === 'function' ||
+    typeof rec.getFrameImageData === 'function' ||
+    typeof rec.dispose === 'function' ||
+    typeof rec.close === 'function' ||
+    typeof rec.seek === 'function'
+  );
+}
+
+function encodeSpecialNumber(n: number): number | { [TRK_CODEC_TAG]: 'NumberSpecial'; value: 'NaN' | 'Infinity' | '-Infinity' } {
+  if (Number.isNaN(n)) return { [TRK_CODEC_TAG]: 'NumberSpecial', value: 'NaN' };
+  if (n === Number.POSITIVE_INFINITY) return { [TRK_CODEC_TAG]: 'NumberSpecial', value: 'Infinity' };
+  if (n === Number.NEGATIVE_INFINITY) return { [TRK_CODEC_TAG]: 'NumberSpecial', value: '-Infinity' };
+  return Object.is(n, -0) ? 0 : n;
+}
+
+function encodeTypedArrayNumbers(arr: ArrayLike<number>): Array<number | 'NaN' | 'Infinity' | '-Infinity'> {
+  const out: Array<number | 'NaN' | 'Infinity' | '-Infinity'> = [];
+  for (let i = 0; i < arr.length; i++) {
+    const v = arr[i];
+    if (Number.isNaN(v)) out.push('NaN');
+    else if (v === Number.POSITIVE_INFINITY) out.push('Infinity');
+    else if (v === Number.NEGATIVE_INFINITY) out.push('-Infinity');
+    else out.push(Object.is(v, -0) ? 0 : v);
+  }
+  return out;
+}
+
+function decodeTypedArrayNumbers(values: unknown[]): number[] {
+  return values.map((item) => {
+    if (item === 'NaN' || item === null) return Number.NaN;
+    if (item === 'Infinity') return Number.POSITIVE_INFINITY;
+    if (item === '-Infinity') return Number.NEGATIVE_INFINITY;
+    const n = Number(item);
+    return Number.isNaN(n) ? Number.NaN : n;
+  });
+}
+
+function identifyTypedArray(val: ArrayBufferView): { name: SupportedTypedArrayName; values: Array<number | 'NaN' | 'Infinity' | '-Infinity'> } | null {
+  if (val instanceof Float64Array) return { name: 'Float64Array', values: encodeTypedArrayNumbers(val) };
+  if (val instanceof Float32Array) return { name: 'Float32Array', values: encodeTypedArrayNumbers(val) };
+  if (val instanceof Int32Array) return { name: 'Int32Array', values: encodeTypedArrayNumbers(val) };
+  if (val instanceof Uint32Array) return { name: 'Uint32Array', values: encodeTypedArrayNumbers(val) };
+  if (val instanceof Int16Array) return { name: 'Int16Array', values: encodeTypedArrayNumbers(val) };
+  if (val instanceof Uint16Array) return { name: 'Uint16Array', values: encodeTypedArrayNumbers(val) };
+  if (val instanceof Int8Array) return { name: 'Int8Array', values: encodeTypedArrayNumbers(val) };
+  if (val instanceof Uint8Array) return { name: 'Uint8Array', values: encodeTypedArrayNumbers(val) };
+  if (val instanceof Uint8ClampedArray) return { name: 'Uint8ClampedArray', values: encodeTypedArrayNumbers(val) };
+  return null;
+}
+
+/**
+ * Lossless JSON-safe encoder for TypedArrays (`Float64Array`, `Float32Array`, etc.),
+ * `Map`, `Set`, `Date`, `BigInt`, and `NaN` / `±Infinity`.
+ * Still strips expired `blob:` URLs, DOM/frame-loader runtime handles, functions, and circular references.
+ */
+export function encodeLosslessValue(
+  value: unknown,
+  seen: WeakSet<object> = new WeakSet<object>(),
+  preserveSpecialNumbers = true
+): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (Number.isFinite(value)) return Object.is(value, -0) ? 0 : value;
+    return preserveSpecialNumbers ? encodeSpecialNumber(value) : null;
+  }
+  if (typeof value === 'string') {
+    if (/^blob:/i.test(value.trim())) return undefined;
+    return value;
+  }
+  if (typeof value === 'bigint') {
+    return { [TRK_CODEC_TAG]: 'BigInt', value: value.toString() };
+  }
+  if (typeof value === 'function' || typeof value === 'symbol') {
+    return undefined;
+  }
+  if (value instanceof Date) {
+    return {
+      [TRK_CODEC_TAG]: 'Date',
+      value: Number.isFinite(value.getTime()) ? value.toISOString() : null,
+    };
+  }
+  if (ArrayBuffer.isView(value)) {
+    const info = identifyTypedArray(value);
+    if (!info) return undefined;
+    return {
+      [TRK_CODEC_TAG]: info.name,
+      values: info.values,
+    };
+  }
+  if (value instanceof ArrayBuffer) return undefined;
+  if (isRuntimeOnlyHandle(value)) return undefined;
+  if (typeof value !== 'object') return undefined;
+
+  const obj: object = value;
+  if (seen.has(obj)) return undefined;
+  seen.add(obj);
+
+  try {
+    if (value instanceof Map) {
+      const entries: Array<[unknown, unknown]> = [];
+      for (const [k, v] of value.entries()) {
+        const encK = encodeLosslessValue(k, seen, preserveSpecialNumbers);
+        const encV = encodeLosslessValue(v, seen, preserveSpecialNumbers);
+        if (encK !== undefined) {
+          entries.push([encK, encV === undefined ? null : encV]);
+        }
+      }
+      return { [TRK_CODEC_TAG]: 'Map', entries };
+    }
+
+    if (value instanceof Set) {
+      const items: unknown[] = [];
+      for (const item of value.values()) {
+        const enc = encodeLosslessValue(item, seen, preserveSpecialNumbers);
+        if (enc !== undefined) {
+          items.push(enc);
+        }
+      }
+      return { [TRK_CODEC_TAG]: 'Set', values: items };
+    }
+
+    if (Array.isArray(value)) {
+      const out: unknown[] = [];
+      for (let i = 0; i < value.length; i++) {
+        const enc = encodeLosslessValue(value[i], seen, preserveSpecialNumbers);
+        out.push(enc === undefined ? null : enc);
+      }
+      return out;
+    }
+
+    const outObj: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined) continue;
+      if (
+        k === 'aviLoader' ||
+        k === 'aviLoaderCam2' ||
+        k === 'frameLoader' ||
+        k === 'videoFile' ||
+        k === 'videoFileCam1' ||
+        k === 'videoFileCam2' ||
+        k === 'imageBitmap'
+      ) {
+        continue;
+      }
+      const enc = encodeLosslessValue(v, seen, preserveSpecialNumbers);
+      if (enc !== undefined) {
+        outObj[k] = enc;
+      }
+    }
+    return outObj;
+  } finally {
+    seen.delete(obj);
+  }
+}
+
+/**
+ * Inverse of `encodeLosslessValue`: restores tagged `Float64Array`/`Float32Array`/TypedArrays,
+ * `Map`, `Set`, `Date`, `BigInt`, and `NaN` / `±Infinity` bit-identically.
+ */
+export function decodeLosslessValue<T = unknown>(value: unknown): T {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => decodeLosslessValue(item)) as T;
+  }
+
+  const rec = value as Record<string, unknown>;
+  const tag = rec[TRK_CODEC_TAG];
+  if (typeof tag === 'string') {
+    switch (tag) {
+      case 'NumberSpecial': {
+        if (rec.value === 'NaN') return Number.NaN as T;
+        if (rec.value === 'Infinity') return Number.POSITIVE_INFINITY as T;
+        if (rec.value === '-Infinity') return Number.NEGATIVE_INFINITY as T;
+        return Number.NaN as T;
+      }
+      case 'Date': {
+        const iso = typeof rec.value === 'string' ? rec.value : '';
+        return new Date(iso) as T;
+      }
+      case 'BigInt': {
+        if (typeof rec.value === 'string' && /^-?\d+$/.test(rec.value)) {
+          return BigInt(rec.value) as T;
+        }
+        return BigInt(0) as T;
+      }
+      case 'Map': {
+        const map = new Map<unknown, unknown>();
+        if (Array.isArray(rec.entries)) {
+          for (const pair of rec.entries) {
+            if (Array.isArray(pair) && pair.length >= 2) {
+              map.set(decodeLosslessValue(pair[0]), decodeLosslessValue(pair[1]));
+            }
+          }
+        }
+        return map as T;
+      }
+      case 'Set': {
+        const set = new Set<unknown>();
+        if (Array.isArray(rec.values)) {
+          for (const item of rec.values) {
+            set.add(decodeLosslessValue(item));
+          }
+        }
+        return set as T;
+      }
+      case 'Float64Array':
+        return new Float64Array(Array.isArray(rec.values) ? decodeTypedArrayNumbers(rec.values) : []) as T;
+      case 'Float32Array':
+        return new Float32Array(Array.isArray(rec.values) ? decodeTypedArrayNumbers(rec.values) : []) as T;
+      case 'Int32Array':
+        return new Int32Array(Array.isArray(rec.values) ? decodeTypedArrayNumbers(rec.values) : []) as T;
+      case 'Uint32Array':
+        return new Uint32Array(Array.isArray(rec.values) ? decodeTypedArrayNumbers(rec.values) : []) as T;
+      case 'Int16Array':
+        return new Int16Array(Array.isArray(rec.values) ? decodeTypedArrayNumbers(rec.values) : []) as T;
+      case 'Uint16Array':
+        return new Uint16Array(Array.isArray(rec.values) ? decodeTypedArrayNumbers(rec.values) : []) as T;
+      case 'Int8Array':
+        return new Int8Array(Array.isArray(rec.values) ? decodeTypedArrayNumbers(rec.values) : []) as T;
+      case 'Uint8Array':
+        return new Uint8Array(Array.isArray(rec.values) ? decodeTypedArrayNumbers(rec.values) : []) as T;
+      case 'Uint8ClampedArray':
+        return new Uint8ClampedArray(Array.isArray(rec.values) ? decodeTypedArrayNumbers(rec.values) : []) as T;
+      default:
+        break;
+    }
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    out[k] = decodeLosslessValue(v);
+  }
+  return out as T;
+}
+
+/**
+ * Sanitizes per-frame sub-pixel auto-tracking diagnostics so no null/NaN field can ever crash UI formatting.
+ */
+export function sanitizeTrackingDiagnostics(raw: unknown): TrackingDiagnostics | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const tr = raw as Record<string, unknown>;
+  const src = tr.source;
+  const st = tr.status;
+  const method = tr.subpixelMethod;
+  if (
+    (src !== 'auto' && src !== 'manual' && src !== 'predicted_hold') ||
+    (st !== 'ok' && st !== 'low_conf' && st !== 'occluded' && st !== 'failed') ||
+    typeof method !== 'string'
+  ) {
+    return undefined;
+  }
+  const finiteOrZero = (v: unknown): number => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+  };
+  return {
+    source: src,
+    confidence: finiteOrZero(tr.confidence),
+    zncc: finiteOrZero(tr.zncc),
+    psr: finiteOrZero(tr.psr),
+    saddleScore: finiteOrZero(tr.saddleScore),
+    angleDeg: finiteOrZero(tr.angleDeg),
+    radiusPx: finiteOrZero(tr.radiusPx),
+    status: st,
+    subpixelMethod: method as TrackingDiagnostics['subpixelMethod'],
+    ...(typeof tr.warning === 'string' && tr.warning.trim() ? { warning: tr.warning } : {}),
+  };
+}
+
+/**
+ * Sanitizes an imported Reference Sensor CSV overlay dataset cleanly for round-trip persistence.
+ */
+export function sanitizeReferenceSensorCsv(
+  raw: unknown
+): ReferenceSensorCsvDataset | null | undefined {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : 'Reference Sensor';
+  const headers = Array.isArray(rec.headers)
+    ? rec.headers.filter((h): h is string => typeof h === 'string')
+    : [];
+  const rawRows = Array.isArray(rec.rows) ? rec.rows : [];
+  const rows: Array<Record<string, number>> = [];
+  for (const r of rawRows) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
+    const cleanRow: Record<string, number> = {};
+    for (const [k, v] of Object.entries(r as Record<string, unknown>)) {
+      const n = Number(v);
+      if (Number.isFinite(n)) cleanRow[k] = n;
+    }
+    if (Object.keys(cleanRow).length > 0) rows.push(cleanRow);
+  }
+  const colMapRec =
+    rec.columnMap && typeof rec.columnMap === 'object' && !Array.isArray(rec.columnMap)
+      ? (rec.columnMap as Record<string, unknown>)
+      : {};
+  const timeCol = typeof colMapRec.timeCol === 'string' ? colMapRec.timeCol : headers[0] || 't';
+  const valueCol = typeof colMapRec.valueCol === 'string' ? colMapRec.valueCol : headers[1] || 'v';
+  const targetChannel =
+    typeof colMapRec.targetChannel === 'string' && colMapRec.targetChannel.trim()
+      ? (colMapRec.targetChannel as ReferenceSensorCsvDataset['columnMap']['targetChannel'])
+      : 'v';
+  const id =
+    typeof rec.id === 'string' && rec.id.trim()
+      ? rec.id.trim()
+      : `sensor-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+  const rawCsvText = typeof rec.rawCsvText === 'string' ? rec.rawCsvText : '';
+  const unit =
+    typeof colMapRec.unit === 'string' && colMapRec.unit.trim() ? colMapRec.unit.trim() : '';
+  const scaleFactorNum = Number(colMapRec.scaleFactor);
+  const timeOffsetNum = Number(rec.timeOffsetSec);
+
+  return {
+    id,
+    name,
+    rawCsvText,
+    headers,
+    rows,
+    columnMap: {
+      timeCol,
+      valueCol,
+      targetChannel,
+      unit,
+      scaleFactor: Number.isFinite(scaleFactorNum) && scaleFactorNum !== 0 ? scaleFactorNum : 1,
+    },
+    timeOffsetSec: Number.isFinite(timeOffsetNum) ? timeOffsetNum : 0,
+    active: rec.active !== false,
+  };
+}
+
+/**
+ * Sanitizes a ProjectMediaRef descriptor, stripping any ephemeral `blob:` URLs while preserving
+ * fileName, expectedFileSize, durationSec, frameCount, sha256Partial, relativePath, and absolutePath.
+ */
+export function sanitizeProjectMediaRef(
+  raw: unknown,
+  fallbackMeta?: VideoTelemetryMetadata,
+  fallbackName?: string
+): ProjectMediaRef | undefined {
+  const rec =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : undefined;
+
+  const cleanPath = (v: unknown): string | undefined => {
+    if (typeof v !== 'string') return undefined;
+    const trimmed = v.trim();
+    if (!trimmed || /^blob:/i.test(trimmed)) return undefined;
+    return trimmed;
+  };
+  const cleanPosNum = (v: unknown): number | undefined => {
+    if (v === null || v === undefined || v === '') return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : undefined;
+  };
+
+  const fileName =
+    cleanPath(rec?.fileName) || cleanPath(fallbackMeta?.fileName) || cleanPath(fallbackName);
+  if (!fileName) return undefined;
+
+  const ref: ProjectMediaRef = {
+    fileName,
+    expectedFileSize: cleanPosNum(rec?.expectedFileSize) ?? cleanPosNum(fallbackMeta?.fileSize),
+    durationSec: cleanPosNum(rec?.durationSec) ?? cleanPosNum(fallbackMeta?.duration),
+    frameCount: cleanPosNum(rec?.frameCount) ?? cleanPosNum(fallbackMeta?.totalFrames),
+    width: cleanPosNum(rec?.width) ?? cleanPosNum(fallbackMeta?.width),
+    height: cleanPosNum(rec?.height) ?? cleanPosNum(fallbackMeta?.height),
+    sensorFps: cleanPosNum(rec?.sensorFps) ?? cleanPosNum(fallbackMeta?.sensorFps),
+    sha256Partial:
+      typeof rec?.sha256Partial === 'string' && /^[0-9a-f]{8,64}$/i.test(rec.sha256Partial.trim())
+        ? rec.sha256Partial.trim().toLowerCase()
+        : undefined,
+    relativePath: cleanPath(rec?.relativePath),
+    absolutePath: cleanPath(rec?.absolutePath),
+  };
+
+  return ref;
+}
+
+/**
+ * Computes deterministic FIPS 180-4 SHA-256 over the canonicalized project payload,
+ * excluding the `payloadChecksumSha256` field itself.
+ */
+export function computeProjectPayloadChecksumSha256(project: Record<string, unknown>): string {
+  const withoutChecksum: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(project)) {
+    if (k === 'payloadChecksumSha256') continue;
+    withoutChecksum[k] = v;
+  }
+  return computeCanonicalObjectSha256Hex(withoutChecksum);
+}
+
+/**
+ * Migrates older v0/v1 saved project objects to canonical Schema v2 with safe, documented defaults
+ * for newly added telemetry fields (`releaseMode`, `relativeToOrigin`, `filterConfig`, `mediaRefCam1`,
+ * `referenceSensorCsv`, separated `stepsCam1`/`stepsCam2`, `cam1Metric`/`cam2Metric`).
+ */
+export function migrateProjectFile(raw: unknown): ProjectMigrationResult {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      data: {},
+      migratedFromVersion: 0,
+      migrationNotes: ['Invalid root value (expected object).'],
+    };
+  }
+
+  let working: Record<string, unknown> = { ...(raw as Record<string, unknown>) };
+  const notes: string[] = [];
+
+  // Unwrap legacy `{ data: ... }` or `{ project: ... }` envelopes
+  if (!Array.isArray(working.tracks)) {
+    if (working.data && typeof working.data === 'object' && !Array.isArray(working.data)) {
+      const inner = working.data as Record<string, unknown>;
+      if (Array.isArray(inner.tracks) || inner.clip || inner.camera1) {
+        working = { ...inner };
+        notes.push('Unwrapped legacy outer .data envelope.');
+      }
+    } else if (working.project && typeof working.project === 'object' && !Array.isArray(working.project)) {
+      const inner = working.project as Record<string, unknown>;
+      if (Array.isArray(inner.tracks) || inner.clip || inner.camera1) {
+        working = { ...inner };
+        notes.push('Unwrapped legacy outer .project envelope.');
+      }
+    }
+  }
+
+  const rawSchemaVer = Number(working.schemaVersion);
+  const migratedFromVersion =
+    Number.isFinite(rawSchemaVer) && rawSchemaVer >= 1 ? Math.floor(rawSchemaVer) : 0;
+
+  if (migratedFromVersion < PROJECT_SCHEMA_VERSION) {
+    notes.push(`Migrated project schema v${migratedFromVersion} -> v${PROJECT_SCHEMA_VERSION}.`);
+  }
+
+  // Legacy alias: `points` -> `tracks[0].steps` if a minimal v0 file omitted `tracks`
+  if (working.tracks === undefined && Array.isArray(working.points)) {
+    working.tracks = [
+      {
+        id: 'track-1',
+        name: 'Mass A',
+        color: '#2563EB',
+        mass: 0.1,
+        footprint: 'circle',
+        visible: true,
+        showVectors: true,
+        showTrails: true,
+        showLabels: true,
+        steps: working.points,
+      },
+    ];
+    notes.push('Converted legacy top-level points[] array into tracks[0].steps.');
+  }
+
+  // Normalize format header alias
+  if (
+    typeof working.format === 'string' &&
+    PROJECT_FORMAT_ALIASES.includes(working.format)
+  ) {
+    working.format = PROJECT_FORMAT_ID;
+  } else if (working.format === undefined) {
+    working.format = PROJECT_FORMAT_ID;
+  }
+
+  // Migrate legacy graphConfig fields (v0/v1 releaseFromRestAtT0 -> releaseMode) without injecting optional fields into v2 configs
+  if (working.graphConfig && typeof working.graphConfig === 'object' && !Array.isArray(working.graphConfig)) {
+    const gc = { ...(working.graphConfig as Record<string, unknown>) };
+    if (gc.releaseMode === undefined && (migratedFromVersion < 2 || gc.releaseFromRestAtT0 !== undefined)) {
+      gc.releaseMode = gc.releaseFromRestAtT0 === true ? 'rest_clamped' : 'free';
+      notes.push(`Migrated graphConfig.releaseMode to "${String(gc.releaseMode)}".`);
+    }
+    if (migratedFromVersion < 2) {
+      if (gc.relativeToOrigin === undefined) {
+        gc.relativeToOrigin = false;
+      }
+      if (gc.plotStyleMode === undefined) {
+        gc.plotStyleMode = 'sensor';
+      }
+    }
+    if (gc.accelFrameMode !== undefined && gc.accelFrameMode !== 'kinematic' && gc.accelFrameMode !== 'specific_force_imu') {
+      gc.accelFrameMode = 'kinematic';
+      notes.push('Normalized invalid graphConfig.accelFrameMode to "kinematic".');
+    }
+    if (
+      gc.testProfile !== undefined &&
+      gc.testProfile !== 'drop_test' &&
+      gc.testProfile !== 'ballistic' &&
+      gc.testProfile !== 'six_dof'
+    ) {
+      delete gc.testProfile;
+      notes.push('Removed unrecognized graphConfig.testProfile.');
+    }
+    if (gc.coordinateConvention !== undefined) {
+      if (gc.coordinateConvention && typeof gc.coordinateConvention === 'object' && !Array.isArray(gc.coordinateConvention)) {
+        const cc = gc.coordinateConvention as Record<string, unknown>;
+        const validPresets = new Set([
+          'AEROSPACE_NED',
+          'RANGE_ENU',
+          'OPTICAL_2D_Y_DOWN',
+          'OPTICAL_2D_Y_UP',
+          'CUSTOM',
+        ]);
+        const preset = typeof cc.preset === 'string' && validPresets.has(cc.preset) ? cc.preset : 'CUSTOM';
+        const signX = cc.signX === -1 ? -1 : 1;
+        const signY = cc.signY === -1 ? -1 : 1;
+        const signZ = cc.signZ === -1 ? -1 : 1;
+        const verticalAxis = cc.verticalAxis === 'Y' ? 'Y' : 'Z';
+        const positiveDown =
+          typeof cc.positiveDown === 'boolean'
+            ? cc.positiveDown
+            : verticalAxis === 'Z'
+              ? signZ === -1
+              : signY === -1;
+        gc.coordinateConvention = {
+          preset,
+          signX,
+          signY,
+          signZ,
+          verticalAxis,
+          positiveDown,
+          label: typeof cc.label === 'string' && cc.label.length > 0 ? cc.label : preset,
+          shortTag: typeof cc.shortTag === 'string' && cc.shortTag.length > 0 ? cc.shortTag : preset,
+        };
+      } else {
+        delete gc.coordinateConvention;
+        notes.push('Removed malformed graphConfig.coordinateConvention.');
+      }
+    }
+    working.graphConfig = gc;
+  }
+
+  // Default missing analysisMode cleanly
+  if (working.analysisMode === undefined) {
+    working.analysisMode = working.triangulation ? '3D' : '2D';
+    notes.push(`Inferred missing analysisMode as "${String(working.analysisMode)}".`);
+  }
+
+  // Default missing axes cleanly for minimal legacy fixtures
+  if (!working.axes || typeof working.axes !== 'object' || Array.isArray(working.axes)) {
+    working.axes = {
+      origin: { x: 320, y: 240 },
+      angle: 0,
+      visible: true,
+      locked: false,
+      gridVisible: false,
+    };
+    notes.push('Applied default CoordinateAxes origin (320, 240) for legacy project.');
+  }
+
+  if (
+    working.schemaVersion === undefined ||
+    (Number.isInteger(rawSchemaVer) && rawSchemaVer >= 1 && rawSchemaVer <= PROJECT_SCHEMA_VERSION)
+  ) {
+    working.schemaVersion = PROJECT_SCHEMA_VERSION;
+  }
+  return {
+    data: working,
+    migratedFromVersion,
+    migrationNotes: notes,
+  };
+}
+
+/**
+ * Strict schema validator reporting exact human-readable field paths for every structural defect.
+ */
+export function validateProjectSchemaStrict(raw: unknown): ProjectSchemaValidationResult {
+  const issues: SchemaValidationIssue[] = [];
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    issues.push({ path: '$', message: 'Root project payload must be a JSON object.' });
+    return { valid: false, issues };
+  }
+
+  const obj = raw as Record<string, unknown>;
+
+  if (
+    obj.format !== undefined &&
+    (typeof obj.format !== 'string' || !PROJECT_FORMAT_ALIASES.includes(obj.format))
+  ) {
+    issues.push({
+      path: 'format',
+      message: `Unsupported project format header "${String(obj.format)}". Expected "${PROJECT_FORMAT_ID}".`,
+    });
+  }
+
+  if (obj.schemaVersion !== undefined) {
+    const sv = Number(obj.schemaVersion);
+    if (!Number.isInteger(sv) || sv < 1 || sv > PROJECT_SCHEMA_VERSION) {
+      issues.push({
+        path: 'schemaVersion',
+        message: `Unsupported schemaVersion (${String(obj.schemaVersion)}). Supported versions: 1..${PROJECT_SCHEMA_VERSION}.`,
+      });
+    }
+  }
+
+  if (obj.analysisMode !== undefined) {
+    const mode = String(obj.analysisMode);
+    if (!['2D', '3D', '6DOF', '6dof', '3d_stereo'].includes(mode)) {
+      issues.push({
+        path: 'analysisMode',
+        message: `Invalid analysisMode "${mode}". Expected "2D", "3D", or "6DOF".`,
+      });
+    }
+  }
+
+  if (!Array.isArray(obj.tracks)) {
+    issues.push({
+      path: 'tracks',
+      message: 'Required field "tracks" must be an array.',
+    });
+  } else {
+    for (let i = 0; i < obj.tracks.length; i++) {
+      const trk = obj.tracks[i];
+      if (!trk || typeof trk !== 'object' || Array.isArray(trk)) {
+        issues.push({
+          path: `tracks[${i}]`,
+          message: 'Each track entry must be an object.',
+        });
+        continue;
+      }
+      const trkRec = trk as Record<string, unknown>;
+      if (!Array.isArray(trkRec.steps)) {
+        issues.push({
+          path: `tracks[${i}].steps`,
+          message: `Track "${String(trkRec.name || trkRec.id || i)}" is missing required "steps" array.`,
+        });
+      } else {
+        for (let j = 0; j < trkRec.steps.length; j++) {
+          const st = trkRec.steps[j];
+          if (!st || typeof st !== 'object' || Array.isArray(st)) {
+            issues.push({
+              path: `tracks[${i}].steps[${j}]`,
+              message: 'PointStep entry must be an object.',
+            });
+            break;
+          }
+          const stRec = st as Record<string, unknown>;
+          if (stRec.frame !== undefined && !Number.isFinite(Number(stRec.frame))) {
+            issues.push({
+              path: `tracks[${i}].steps[${j}].frame`,
+              message: `Invalid non-finite frame index (${String(stRec.frame)}).`,
+            });
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const cam1Rec =
+    obj.camera1 && typeof obj.camera1 === 'object' && !Array.isArray(obj.camera1)
+      ? (obj.camera1 as Record<string, unknown>)
+      : undefined;
+  const clipToCheck =
+    (cam1Rec?.clip && typeof cam1Rec.clip === 'object' ? (cam1Rec.clip as Record<string, unknown>) : undefined) ||
+    (obj.clip && typeof obj.clip === 'object' ? (obj.clip as Record<string, unknown>) : undefined);
+  if (clipToCheck && clipToCheck.fps !== undefined) {
+    const fps = Number(clipToCheck.fps);
+    if (!Number.isFinite(fps) || fps <= 0) {
+      issues.push({
+        path: 'clip.fps',
+        message: `Invalid clip.fps (${String(clipToCheck.fps)}); must be a finite number > 0.`,
+      });
+    }
+  }
+  if (clipToCheck && clipToCheck.containerFps !== undefined) {
+    const cFps = Number(clipToCheck.containerFps);
+    if (!Number.isFinite(cFps) || cFps <= 0) {
+      issues.push({
+        path: 'clip.containerFps',
+        message: `Invalid clip.containerFps (${String(clipToCheck.containerFps)}); must be a finite number > 0.`,
+      });
+    }
+  }
+  if (clipToCheck && clipToCheck.captureFps !== undefined) {
+    const capFps = Number(clipToCheck.captureFps);
+    if (!Number.isFinite(capFps) || capFps <= 0) {
+      issues.push({
+        path: 'clip.captureFps',
+        message: `Invalid clip.captureFps (${String(clipToCheck.captureFps)}); must be a finite number > 0.`,
+      });
+    }
+  }
+
+  if (obj.axes !== undefined) {
+    if (!obj.axes || typeof obj.axes !== 'object' || Array.isArray(obj.axes)) {
+      issues.push({ path: 'axes', message: 'Field "axes" must be an object.' });
+    } else {
+      const axesRec = obj.axes as Record<string, unknown>;
+      if (axesRec.origin !== undefined && (!axesRec.origin || typeof axesRec.origin !== 'object')) {
+        issues.push({ path: 'axes.origin', message: 'Field "axes.origin" must be a { x, y } object.' });
+      }
+    }
+  }
+
+  return {
+    valid: issues.length === 0,
+    issues,
+  };
+}
+
 /**
  * Extracts separated `stepsCam1` and `stepsCam2` from a legacy v1 track's flat `steps` array
  * if separated arrays are not yet present.
@@ -308,6 +1062,15 @@ export function sanitizeObservationSteps(raw: unknown): CameraObservationStep[] 
     ) {
       obs.confidence = Number(rec.confidence);
     }
+    if (typeof rec.valid === 'boolean') {
+      obs.valid = rec.valid;
+    }
+    if (rec.tracking && typeof rec.tracking === 'object') {
+      const sanitizedDiag = sanitizeTrackingDiagnostics(rec.tracking);
+      if (sanitizedDiag) {
+        obs.tracking = sanitizedDiag;
+      }
+    }
     out.push(obs);
   }
   return out.sort((a, b) => a.frame - b.frame);
@@ -387,8 +1150,40 @@ export function sanitizeCameraMetric(
  */
 export function upgradeProjectDataToSchemaV2(data: SavedProjectData): SavedProjectData {
   const is3D = data.analysisMode === '3D';
-  const cam1Clip: ClipSettings = {
-    ...(data.cam1Clip || data.camera1?.clip || data.clip || {
+  const normalizeClipTimingFields = (rawClip: ClipSettings): ClipSettings => {
+    const safeCapture =
+      rawClip.captureFps && Number.isFinite(rawClip.captureFps) && rawClip.captureFps > 0
+        ? rawClip.captureFps
+        : rawClip.fps && Number.isFinite(rawClip.fps) && rawClip.fps > 0
+          ? rawClip.fps
+          : 30;
+    const safeContainer =
+      rawClip.containerFps && Number.isFinite(rawClip.containerFps) && rawClip.containerFps > 0
+        ? rawClip.containerFps
+        : rawClip.playbackFps && Number.isFinite(rawClip.playbackFps) && rawClip.playbackFps > 0
+          ? rawClip.playbackFps
+          : safeCapture > 240
+            ? 30
+            : safeCapture;
+    return {
+      ...rawClip,
+      fps: safeCapture,
+      captureFps: safeCapture,
+      captureFpsManual:
+        rawClip.captureFpsManual !== undefined
+          ? Boolean(rawClip.captureFpsManual)
+          : Math.abs(safeCapture - safeContainer) > 0.05,
+      playbackFps: safeContainer,
+      containerFps: safeContainer,
+      containerFpsAuto: rawClip.containerFpsAuto !== false,
+      ...(rawClip.containerFpsSource ? { containerFpsSource: rawClip.containerFpsSource } : {}),
+      ...(rawClip.containerFpsMeta ? { containerFpsMeta: rawClip.containerFpsMeta } : {}),
+      ...(typeof rawClip.isVfr === 'boolean' ? { isVfr: rawClip.isVfr } : {}),
+    };
+  };
+
+  const cam1Clip: ClipSettings = normalizeClipTimingFields(
+    data.cam1Clip || data.camera1?.clip || data.clip || {
       startFrame: 0,
       endFrame: 100,
       stepSize: 1,
@@ -397,11 +1192,13 @@ export function upgradeProjectDataToSchemaV2(data: SavedProjectData): SavedProje
       frameDt: 1 / 30,
       dt: 1 / 30,
       totalFrames: 101,
-    }),
-  };
+    }
+  );
 
   const rawCam2Clip = data.cam2Clip || data.triangulation?.clipCam2 || data.camera2?.clip;
-  const cam2Clip: ClipSettings | undefined = rawCam2Clip ? { ...rawCam2Clip } : undefined;
+  const cam2Clip: ClipSettings | undefined = rawCam2Clip
+    ? normalizeClipTimingFields(rawCam2Clip)
+    : undefined;
 
   const cam1CalSource = is3D
     ? data.triangulation?.calibrationCam1
@@ -465,10 +1262,31 @@ export function upgradeProjectDataToSchemaV2(data: SavedProjectData): SavedProje
     migratedTracks.find((t) => t.virtualPointsCatalog && t.virtualPointsCatalog.length > 0)
       ?.virtualPointsCatalog;
 
+  const mediaRefCam1 = sanitizeProjectMediaRef(
+    data.mediaRefCam1 || data.camera1?.mediaRef,
+    data.videoMetadata || data.camera1?.videoMetadata,
+    data.camera1?.videoName
+  );
+  const mediaRefCam2 = is3D
+    ? sanitizeProjectMediaRef(
+        data.mediaRefCam2 || data.camera2?.mediaRef,
+        data.videoMetadataCam2 || data.camera2?.videoMetadata,
+        data.camera2?.videoName
+      )
+    : undefined;
+
   return {
     ...data,
     format: PROJECT_FORMAT_ID,
     schemaVersion: PROJECT_SCHEMA_VERSION,
+    appVersion: data.appVersion || APP_VERSION,
+    savedAtIST: data.savedAtIST || formatIstTimestamp(new Date(data.timestamp || Date.now())),
+    mediaRefCam1,
+    mediaRefCam2,
+    referenceSensorCsv:
+      data.referenceSensorCsv !== undefined
+        ? sanitizeReferenceSensorCsv(data.referenceSensorCsv)
+        : undefined,
     cam1Clip,
     cam2Clip,
     cam1Metric,
@@ -491,6 +1309,7 @@ export function upgradeProjectDataToSchemaV2(data: SavedProjectData): SavedProje
       clip: cam1Clip,
       metric: cam1Metric,
       origin: { ...cam1Metric.originPx },
+      mediaRef: mediaRefCam1,
     },
     camera2: data.camera2
       ? {
@@ -498,6 +1317,7 @@ export function upgradeProjectDataToSchemaV2(data: SavedProjectData): SavedProje
           clip: cam2Clip || data.camera2.clip,
           metric: cam2Metric,
           origin: cam2Metric ? { ...cam2Metric.originPx } : data.camera2.origin,
+          mediaRef: mediaRefCam2,
         }
       : undefined,
     tracks: migratedTracks,

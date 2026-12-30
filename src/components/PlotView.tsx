@@ -22,6 +22,14 @@ import {
   MetrologicalTraceabilityRecord,
   ProvenanceHashRecord,
   TriangulationConfig,
+  ReferenceSensorCsvDataset,
+  ReleaseBoundaryMode,
+  SaeCfcClass,
+  SignalFilterType,
+  AccelFrameMode,
+  CoordinateConventionConfig,
+  CoordinateConventionPreset,
+  TestProfileId,
 } from '../types';
 import type { MetrologyStandardsProfile } from '../config/metrologyStandardsProfile';
 import { resolveSoundSpeedMps } from '../utils/metrologicalTraceability';
@@ -52,7 +60,22 @@ import {
   getChannelUnit,
   getChannelLabel,
   DerivedGraphPoint,
+  resolveReleaseBoundaryMode,
 } from '../utils/sixChannelGraphing';
+import {
+  buildCoordinateConventionPreset,
+  buildTelemetrySnapshot,
+  buildTestProfileGraphPatch,
+  extractSnapshotRowChannelValue,
+  parseReferenceSensorCsv,
+  resolveCoordinateConventionConfig,
+  STANDARD_GRAVITY_MPS2,
+  type TelemetryRunSnapshot,
+} from '../utils/telemetrySnapshot';
+import {
+  buildTelemetryChartModel,
+  renderTelemetryChartSVG,
+} from '../utils/telemetryChartRenderer';
 import {
   LineChart,
   Line,
@@ -88,8 +111,23 @@ import {
   GripHorizontal,
   ShieldCheck,
   Camera,
+  Upload,
+  AlertTriangle,
 } from 'lucide-react';
 import type { ReportSnapshotItem } from '../utils/reportNarrativeBuilder';
+import { PlotPlayheadOverlay } from './PlotPlayheadOverlay';
+
+/**
+ * Memoized Static Trace Layer boundary:
+ * Re-renders Recharts SVG axes, grid, curves, Peak/Min badges, and Reference Sensor overlay
+ * ONLY when `traceRevision` changes (track edits, filter, sign convention, zoom, view mode),
+ * completely bypassing Recharts reconciliation during high-frequency `currentFrame` playback ticks.
+ */
+const MemoizedStaticTraceLayer = React.memo(
+  ({ render }: { traceRevision: number; render: () => React.ReactNode }) => <>{render()}</>,
+  (prev, next) => prev.traceRevision === next.traceRevision
+);
+MemoizedStaticTraceLayer.displayName = 'MemoizedStaticTraceLayer';
 
 interface PlotViewProps {
   tracks: Track[];
@@ -111,6 +149,9 @@ interface PlotViewProps {
   onOpenMetrologyAudit?: (panel: 'panel1' | 'panel2') => void;
   onSnapToReport?: (snap: Omit<ReportSnapshotItem, 'id' | 'included' | 'layout'>) => void;
   onRegisterGraphSnapshotGetter?: (getter: () => Promise<ReportSnapshotItem[]>) => void;
+  telemetrySnapshot?: TelemetryRunSnapshot | null;
+  referenceSensor?: ReferenceSensorCsvDataset | null;
+  onChangeReferenceSensor?: (dataset: ReferenceSensorCsvDataset | null) => void;
 }
 
 const CHANNEL_DISPLAY_NAMES: Record<SixDofChannel, { short: string; full: string; axis: string }> = {
@@ -622,7 +663,7 @@ export function renderPublicationPlotSVG(
 </svg>`;
 }
 
-export const PlotView: React.FC<PlotViewProps> = ({
+export const PlotView: React.FC<PlotViewProps> = React.memo(({
   tracks,
   activeTrackId,
   currentFrame,
@@ -642,10 +683,34 @@ export const PlotView: React.FC<PlotViewProps> = ({
   onOpenMetrologyAudit,
   onSnapToReport,
   onRegisterGraphSnapshotGetter,
+  telemetrySnapshot: externalSnapshot,
+  referenceSensor: externalReferenceSensor,
+  onChangeReferenceSensor,
 }) => {
+  const [localReferenceSensor, setLocalReferenceSensor] = useState<ReferenceSensorCsvDataset | null>(null);
+  const [showSensorOverlayPanel, setShowSensorOverlayPanel] = useState<boolean>(false);
+  const [sensorPasteText, setSensorPasteText] = useState<string>('');
+  const [sensorImportError, setSensorImportError] = useState<string | null>(null);
+  const sensorFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeReferenceSensor =
+    externalReferenceSensor !== undefined ? externalReferenceSensor : localReferenceSensor;
+  const setActiveReferenceSensor = useCallback(
+    (next: ReferenceSensorCsvDataset | null) => {
+      if (onChangeReferenceSensor) {
+        onChangeReferenceSensor(next);
+      } else {
+        setLocalReferenceSensor(next);
+      }
+    },
+    [onChangeReferenceSensor]
+  );
+
   const localSoundSpeedMps = resolveSoundSpeedMps(ambientEnvironment);
   const isSixDofMode = analysisMode === '6dof';
   const is3DOr6DofMode = analysisMode === '3d_stereo' || analysisMode === '6dof';
+  const canonicalAnalysisMode: AnalysisMode =
+    analysisMode === '6dof' ? '6DOF' : analysisMode === '3d_stereo' ? '3D' : '2D';
   const visibleQuickChannels: SixDofChannel[] = isSixDofMode
     ? SIX_DOF_CHANNELS
     : analysisMode === '3d_stereo'
@@ -668,6 +733,19 @@ export const PlotView: React.FC<PlotViewProps> = ({
     }
     return { ...DEFAULT_GRAPH_CONFIG };
   });
+
+  const handleImportSensorCsvText = useCallback(
+    (csvText: string, fileName: string) => {
+      const parsed = parseReferenceSensorCsv(csvText, fileName, internalConfig.varY || 'v');
+      if (!parsed) {
+        setSensorImportError('Could not parse CSV: need at least 2 numeric columns and 2 rows.');
+        return;
+      }
+      setSensorImportError(null);
+      setActiveReferenceSensor(parsed);
+    },
+    [internalConfig.varY, setActiveReferenceSensor]
+  );
 
   // Sync when externalConfig changes (e.g. when reopening a saved project)
   useEffect(() => {
@@ -714,6 +792,11 @@ export const PlotView: React.FC<PlotViewProps> = ({
     referenceFrameT0 = null,
     relativeToOrigin = true,
     useRelativeTime = true,
+    releaseMode: rawReleaseMode,
+    releaseFromRestAtT0 = false,
+    plotStyleMode = 'sensor',
+    normalizedScaleMode = 'pct_peak',
+    showRawOverlay = false,
     angleWrapMode = 'unwrapped',
     angleUnit = 'deg',
     coordConvention = 'NED_Z_DOWN',
@@ -721,7 +804,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
     referenceFrameMode = 'M_wrt_L',
     activeVirtualPointId = 'vp-cg',
     invertChannels = {},
-    filterConfig = { type: 'raw', windowSize: 7, polyOrder: 2, cutoffHz: 45 },
+    filterConfig = { type: 'raw', windowSize: 7, polyOrder: 2, cutoffHz: 45, cfcClass: 60 },
     showUncertaintyBand = true,
     publicationTheme = 'publication-light',
     dualGraphSplitPct = 50,
@@ -732,6 +815,15 @@ export const PlotView: React.FC<PlotViewProps> = ({
     zoomDomainX = null,
     zoomDomainY = null,
   } = internalConfig;
+
+  const releaseMode: ReleaseBoundaryMode = resolveReleaseBoundaryMode({
+    ...internalConfig,
+    releaseMode: rawReleaseMode,
+    releaseFromRestAtT0,
+  });
+  const isRestClamped = releaseMode === 'rest_clamped';
+  const isNormalizedMode = plotStyleMode === 'normalized';
+  const isSensorMode = plotStyleMode === 'sensor' || plotStyleMode === 'standard';
 
   const effectiveSignMatrix: SixDofSignMatrixConfig = useMemo(() => {
     const base = getDefaultSignMatrixForConvention(coordConvention);
@@ -781,11 +873,63 @@ export const PlotView: React.FC<PlotViewProps> = ({
     });
   };
 
+  const activeCoordConv = useMemo<CoordinateConventionConfig>(
+    () => resolveCoordinateConventionConfig(internalConfig, canonicalAnalysisMode),
+    [internalConfig, canonicalAnalysisMode]
+  );
+  const activeAccelMode: AccelFrameMode = internalConfig.accelFrameMode ?? 'kinematic';
+  const activeTestProfile: TestProfileId =
+    internalConfig.testProfile ?? (isSixDofMode ? 'six_dof' : 'drop_test');
+  const showTheoreticalFreeFallRef = Boolean(internalConfig.showTheoreticalFreeFallRef);
+
   const handleApplySignConventionPreset = (convention: 'NED_Z_DOWN' | 'ENU_Z_UP') => {
+    const unifiedPreset: CoordinateConventionPreset =
+      convention === 'NED_Z_DOWN' ? 'AEROSPACE_NED' : 'RANGE_ENU';
     updateConfig({
       coordConvention: convention,
+      coordinateConvention: buildCoordinateConventionPreset(unifiedPreset),
       channelSignConfig: getDefaultSignMatrixForConvention(convention),
       invertChannels: {},
+    });
+  };
+
+  const handleSelectCoordinatePreset = (preset: CoordinateConventionPreset) => {
+    const conv = buildCoordinateConventionPreset(preset, activeCoordConv);
+    const legacyConv: 'NED_Z_DOWN' | 'ENU_Z_UP' = conv.positiveDown ? 'NED_Z_DOWN' : 'ENU_Z_UP';
+    updateConfig({
+      coordinateConvention: conv,
+      coordConvention: legacyConv,
+      channelSignConfig: getDefaultSignMatrixForConvention(legacyConv),
+      invertChannels: {},
+    });
+  };
+
+  const handleUpdateCustomCoordinateConvention = (patch: Partial<CoordinateConventionConfig>) => {
+    const next = buildCoordinateConventionPreset('CUSTOM', {
+      ...activeCoordConv,
+      ...patch,
+    });
+    updateConfig({
+      coordinateConvention: next,
+      coordConvention: next.positiveDown ? 'NED_Z_DOWN' : 'ENU_Z_UP',
+    });
+  };
+
+  const handleSelectTestProfile = (profile: TestProfileId) => {
+    const patch = buildTestProfileGraphPatch(profile, canonicalAnalysisMode);
+    updateConfig({
+      ...patch,
+      varY:
+        profile === 'drop_test'
+          ? 'dropDepth'
+          : profile === 'ballistic'
+          ? 'v'
+          : is3DOr6DofMode
+          ? 'z'
+          : 'y',
+      varX: 't',
+      zoomDomainX: null,
+      zoomDomainY: null,
     });
   };
 
@@ -935,12 +1079,160 @@ export const PlotView: React.FC<PlotViewProps> = ({
     return null;
   }, [fitType, validPlotPoints]);
 
-  // Attach fitted values to derivedPoints
+  // SINGLE SOURCE OF TRUTH: consume external TelemetryRunSnapshot or build deterministically once
+  const activeSnapshot = useMemo(() => {
+    if (externalSnapshot && externalSnapshot.trackId === activeTrack?.id) {
+      return externalSnapshot;
+    }
+    return buildTelemetrySnapshot({
+      track: activeTrack,
+      graphConfig: internalConfig,
+      analysisMode: canonicalAnalysisMode,
+      clip: fps ? { fps } : undefined,
+      calibration,
+      soundSpeedMps: localSoundSpeedMps,
+      referenceSensor: activeReferenceSensor,
+    });
+  }, [
+    externalSnapshot,
+    activeTrack,
+    internalConfig,
+    canonicalAnalysisMode,
+    fps,
+    calibration,
+    localSoundSpeedMps,
+    activeReferenceSensor,
+  ]);
+
+  // Attach fitted values, faint RAW overlay, optional Reference Sensor CSV overlay, and Normalized scale to chartData
   const chartData = useMemo(() => {
-    return derivedPoints.map((p) => {
+    const snapRowByKey = new Map<string, (typeof activeSnapshot extends null ? never : NonNullable<typeof activeSnapshot>['rows'][number])>();
+    if (activeSnapshot) {
+      for (let i = 0; i < activeSnapshot.rows.length; i++) {
+        snapRowByKey.set(activeSnapshot.rows[i].stepKey, activeSnapshot.rows[i]);
+      }
+    }
+
+    // Build sensor interpolation lookup when Reference Sensor matches varY and varX === 't'
+    const sensorPts: Array<{ t: number; v: number }> = [];
+    if (
+      varX === 't' &&
+      activeReferenceSensor &&
+      activeReferenceSensor.active &&
+      activeReferenceSensor.columnMap.targetChannel === varY
+    ) {
+      const { timeCol, valueCol, scaleFactor = 1 } = activeReferenceSensor.columnMap;
+      const offset = activeReferenceSensor.timeOffsetSec || 0;
+      for (let i = 0; i < activeReferenceSensor.rows.length; i++) {
+        const r = activeReferenceSensor.rows[i];
+        const t = r[timeCol];
+        const v = r[valueCol];
+        if (Number.isFinite(t) && Number.isFinite(v)) {
+          sensorPts.push({ t: t + offset, v: v * scaleFactor });
+        }
+      }
+      sensorPts.sort((a, b) => a.t - b.t);
+    }
+
+    const interpSensor = (t: number | null): number | null => {
+      if (t === null || sensorPts.length < 2) return null;
+      if (t < sensorPts[0].t - 1e-6 || t > sensorPts[sensorPts.length - 1].t + 1e-6) return null;
+      if (t <= sensorPts[0].t) return sensorPts[0].v;
+      if (t >= sensorPts[sensorPts.length - 1].t) return sensorPts[sensorPts.length - 1].v;
+      let lo = 0;
+      let hi = sensorPts.length - 1;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (sensorPts[mid].t <= t) lo = mid;
+        else hi = mid;
+      }
+      const p0 = sensorPts[lo];
+      const p1 = sensorPts[hi];
+      const span = p1.t - p0.t;
+      return span > 1e-12 ? p0.v + ((t - p0.t) / span) * (p1.v - p0.v) : p0.v;
+    };
+
+    // First overlay Single-Source-of-Truth values from TelemetryRunSnapshot so CoordinateConventionConfig
+    // and AccelFrameMode (Kinematic vs IMU a-g) and new channels (dropDepth, gx/gy/gz, sensorResidual, etc.)
+    // match Summary Table, CSV, and PDF 1:1 with zero sign divergence.
+    const resolvedPoints = derivedPoints.map((p) => {
+      const snapRow = snapRowByKey.get(p.stepKey);
+      if (!snapRow || !snapRow.valid) {
+        return {
+          point: p,
+          snapRow,
+          xVal: p.xVal,
+          ySigned: p.ySigned,
+          yAbs: p.yAbs,
+          yActive: p.yActive,
+          yPanel2Distance: p.yPanel2Distance,
+        };
+      }
+      const snapY = extractSnapshotRowChannelValue(snapRow, varY, false);
+      const snapX = varX === 't' ? snapRow.displayTimeSec : extractSnapshotRowChannelValue(snapRow, varX, false);
+      const xVal =
+        snapX !== null
+          ? Number(
+              ((transformModeX === 'abs' ? Math.abs(snapX) : snapX) * (invertVarX ? -1 : 1)).toFixed(5)
+            )
+          : p.xVal;
+      const ySigned = snapY !== null ? Number(snapY.toFixed(5)) : p.ySigned;
+      const yAbs = snapY !== null ? Number(Math.abs(snapY).toFixed(5)) : p.yAbs;
+      const yActive =
+        snapY !== null
+          ? Number(
+              (transformMode === 'abs'
+                ? Math.abs(snapY)
+                : transformMode === 'magnitude'
+                ? snapRow.displacementMag
+                : transformMode === 'path_length'
+                ? snapRow.pathLength
+                : snapY
+              ).toFixed(5)
+            )
+          : p.yActive;
+      const yPanel2Distance =
+        snapY !== null
+          ? Number(
+              (panel2TransformMode === 'magnitude'
+                ? snapRow.displacementMag
+                : panel2TransformMode === 'path_length'
+                ? snapRow.pathLength
+                : Math.abs(snapY)
+              ).toFixed(5)
+            )
+          : p.yPanel2Distance;
+      return { point: p, snapRow, xVal, ySigned, yAbs, yActive, yPanel2Distance };
+    });
+
+    // Normalization bounds when plotStyleMode === 'normalized'
+    let normMin = Infinity;
+    let normMax = -Infinity;
+    let normMaxAbs = 0;
+    if (isNormalizedMode) {
+      for (let i = 0; i < resolvedPoints.length; i++) {
+        const v = resolvedPoints[i].yActive;
+        if (v !== null && Number.isFinite(v)) {
+          if (v < normMin) normMin = v;
+          if (v > normMax) normMax = v;
+          if (Math.abs(v) > normMaxAbs) normMaxAbs = Math.abs(v);
+        }
+      }
+    }
+    const normalizeVal = (v: number | null): number | null => {
+      if (v === null || !Number.isFinite(v)) return null;
+      if (!isNormalizedMode) return v;
+      if (normalizedScaleMode === 'pct_peak') {
+        return normMaxAbs > 1e-12 ? Number(((v / normMaxAbs) * 100).toFixed(3)) : 0;
+      }
+      const span = normMax - normMin;
+      return span > 1e-12 ? Number(((v - normMin) / span).toFixed(4)) : 0;
+    };
+
+    return resolvedPoints.map(({ point: p, snapRow, xVal, ySigned, yAbs, yActive, yPanel2Distance }) => {
       let fitY: number | null = null;
-      if (fitResult && p.xVal !== null && Number.isFinite(p.xVal)) {
-        const x = p.xVal;
+      if (fitResult && xVal !== null && Number.isFinite(xVal)) {
+        const x = xVal;
         if (fitResult.type === 'linear' && fitResult.params.slope !== undefined) {
           fitY = fitResult.params.slope * x + fitResult.params.intercept;
         } else if (fitResult.type === 'parabolic' && fitResult.params.A !== undefined) {
@@ -953,12 +1245,40 @@ export const PlotView: React.FC<PlotViewProps> = ({
             fitResult.params.D;
         }
       }
+      const yRawExact =
+        showRawOverlay && snapRow && activeSnapshot && activeSnapshot.filter.filterType !== 'raw'
+          ? extractSnapshotRowChannelValue(snapRow, varY, true)
+          : null;
+      const ySensorExact = varX === 't' ? interpSensor(xVal) : null;
+
       return {
         ...p,
+        xVal,
+        ySigned,
+        yAbs,
+        yActive,
+        yPanel2Distance,
         fitY: fitY !== null && Number.isFinite(fitY) ? Number(fitY.toFixed(5)) : null,
+        yPlotActive: normalizeVal(yActive),
+        yPlotRaw: normalizeVal(yRawExact),
+        yPlotSensor: normalizeVal(ySensorExact),
       };
     });
-  }, [derivedPoints, fitResult]);
+  }, [
+    derivedPoints,
+    fitResult,
+    activeSnapshot,
+    activeReferenceSensor,
+    varX,
+    varY,
+    transformMode,
+    transformModeX,
+    invertVarX,
+    panel2TransformMode,
+    showRawOverlay,
+    isNormalizedMode,
+    normalizedScaleMode,
+  ]);
 
   // Active point at currentFrame (preferring exact selectedStepKey on multi-rate stereo tracks), reference t0, or hovered point
   const activePoint = useMemo(() => {
@@ -1007,7 +1327,168 @@ export const PlotView: React.FC<PlotViewProps> = ({
     [analysisMode]
   );
 
-  // Horizontal X bounds for manual zoom & pan
+  // Exact Peak / Min / Mean / Release / Terminal statistics for Sensor Trace overlays & Extrema Readout Strip
+  const computeSeriesExtrema = useCallback(
+    (key: 'ySigned' | 'yActive' | 'yPanel2Distance') => {
+      let minPt: DerivedGraphPoint | null = null;
+      let maxPt: DerivedGraphPoint | null = null;
+      let firstPt: DerivedGraphPoint | null = null;
+      let lastPt: DerivedGraphPoint | null = null;
+      let sum = 0;
+      let count = 0;
+      for (let i = 0; i < chartData.length; i++) {
+        const pt = chartData[i];
+        const v = pt[key];
+        if (v === null || v === undefined || !Number.isFinite(v) || pt.xVal === null) continue;
+        if (!firstPt) firstPt = pt;
+        lastPt = pt;
+        sum += v;
+        count += 1;
+        if (!minPt || v < (minPt[key] as number)) minPt = pt;
+        if (!maxPt || v > (maxPt[key] as number)) maxPt = pt;
+      }
+      if (count === 0) return null;
+      return {
+        firstVal: firstPt ? (firstPt[key] as number) : null,
+        lastVal: lastPt ? (lastPt[key] as number) : null,
+        mean: sum / count,
+        minPt,
+        minVal: minPt ? (minPt[key] as number) : null,
+        maxPt,
+        maxVal: maxPt ? (maxPt[key] as number) : null,
+        count,
+      };
+    },
+    [chartData]
+  );
+
+  const signedExtrema = useMemo(() => computeSeriesExtrema('ySigned'), [computeSeriesExtrema]);
+  const activeExtrema = useMemo(() => computeSeriesExtrema('yActive'), [computeSeriesExtrema]);
+  const distExtrema = useMemo(() => computeSeriesExtrema('yPanel2Distance'), [computeSeriesExtrema]);
+
+  // Synchronized 3-channel Flight-Test Sensor Recorder dataset read EXCLUSIVELY from TelemetryRunSnapshot
+  const sensorStripData = useMemo(() => {
+    if (!activeSnapshot || activeSnapshot.validRows.length === 0) {
+      return {
+        points: [] as Array<{
+          stepKey: string;
+          frame: number;
+          t: number;
+          dispVert: number | null;
+          dispMag: number | null;
+          rawDispVert: number | null;
+          speed: number | null;
+          rawSpeed: number | null;
+          accel: number | null;
+          rawAccel: number | null;
+          gForce: number | null;
+          sensorDisp: number | null;
+          sensorSpeed: number | null;
+          sensorAccel: number | null;
+          eventTimeSec?: number;
+          sourceCam1Frame?: number;
+          sourceCam2Frame?: number;
+        }>,
+        dispLabel: 'ΔY (m)',
+        peakDisp: null as { t: number; v: number; frame: number } | null,
+        peakSpeed: null as { t: number; v: number; frame: number } | null,
+        meanSpeed: null as number | null,
+        peakAccel: null as { t: number; v: number; frame: number } | null,
+        peakG: null as number | null,
+      };
+    }
+
+    const useZAxis = activeSnapshot.summary.gravityAxis === 'Z';
+    const sensorTarget = activeReferenceSensor?.active ? activeReferenceSensor.columnMap.targetChannel : null;
+    const alignedByFrame = new Map<number, number>();
+    if (activeSnapshot.sensorComparison) {
+      for (const ap of activeSnapshot.sensorComparison.alignedPoints) {
+        alignedByFrame.set(ap.frame, ap.sensorValue);
+      }
+    }
+
+    let peakDisp: { t: number; v: number; frame: number } | null = null;
+    const points = activeSnapshot.validRows.map((row) => {
+      const dispVert = useZAxis && row.zDisplay !== null ? row.zDisplay : row.yDisplay;
+      const rawDispVert =
+        showRawOverlay && activeSnapshot.filter.filterType !== 'raw'
+          ? useZAxis && row.rawZDisplay !== null
+            ? row.rawZDisplay
+            : row.rawYDisplay
+          : null;
+      const tVal = Number(row.displayTimeSec.toFixed(5));
+      if (!peakDisp || Math.abs(dispVert) > Math.abs(peakDisp.v)) {
+        peakDisp = { t: tVal, v: dispVert, frame: row.frame };
+      }
+
+      const sensVal = alignedByFrame.has(row.frame) ? alignedByFrame.get(row.frame)! : null;
+      const sensorDisp =
+        sensVal !== null && (sensorTarget === 'y' || sensorTarget === 'z' || sensorTarget === 'x' || sensorTarget === 'slantRange')
+          ? Number(sensVal.toFixed(5))
+          : null;
+      const sensorSpeed =
+        sensVal !== null && (sensorTarget === 'v' || sensorTarget === 'vy' || sensorTarget === 'vx' || sensorTarget === 'vz')
+          ? Number(sensVal.toFixed(4))
+          : null;
+      const sensorAccel =
+        sensVal !== null && (sensorTarget === 'a' || sensorTarget === 'ay' || sensorTarget === 'ax' || sensorTarget === 'az')
+          ? Number(sensVal.toFixed(3))
+          : sensVal !== null && sensorTarget === 'gForce'
+            ? Number((sensVal * STANDARD_GRAVITY_MPS2).toFixed(3))
+            : null;
+
+      return {
+        stepKey: row.stepKey,
+        frame: row.frame,
+        t: tVal,
+        dispVert: Number(dispVert.toFixed(5)),
+        dispMag: Number(row.displacementMag.toFixed(5)),
+        rawDispVert: rawDispVert !== null ? Number(rawDispVert.toFixed(5)) : null,
+        speed: row.speed !== null ? Number(row.speed.toFixed(4)) : null,
+        rawSpeed:
+          showRawOverlay && activeSnapshot.filter.filterType !== 'raw' && row.rawSpeed !== null
+            ? Number(row.rawSpeed.toFixed(4))
+            : null,
+        accel: row.accelMag !== null ? Number(row.accelMag.toFixed(3)) : null,
+        rawAccel:
+          showRawOverlay && activeSnapshot.filter.filterType !== 'raw' && row.rawAccelMag !== null
+            ? Number(row.rawAccelMag.toFixed(3))
+            : null,
+        gForce: row.gForce !== null ? Number(row.gForce.toFixed(3)) : null,
+        sensorDisp,
+        sensorSpeed,
+        sensorAccel,
+        eventTimeSec: row.activeStep.eventTimeSec,
+        sourceCam1Frame: row.activeStep.sourceCam1Frame,
+        sourceCam2Frame: row.activeStep.sourceCam2Frame ?? row.activeStep.cam2Frame,
+      };
+    });
+
+    const sum = activeSnapshot.summary;
+    return {
+      points,
+      dispLabel: useZAxis
+        ? activeSnapshot.originTareActive
+          ? 'ΔZ Vertical Drop (m)'
+          : 'Z Position (m)'
+        : activeSnapshot.originTareActive
+          ? 'ΔY Vertical Disp (m)'
+          : 'Y Position (m)',
+      peakDisp,
+      peakSpeed:
+        sum.peakSpeedTimeSec !== null && sum.peakSpeedFrame !== null
+          ? { t: sum.peakSpeedTimeSec, v: sum.peakSpeedMps, frame: sum.peakSpeedFrame }
+          : null,
+      meanSpeed: sum.meanSpeedMps,
+      peakAccel:
+        sum.peakAccelTimeSec !== null && sum.peakAccelFrame !== null
+          ? { t: sum.peakAccelTimeSec, v: sum.peakAccelMps2, frame: sum.peakAccelFrame }
+          : null,
+      peakG: sum.peakGForce,
+    };
+  }, [activeSnapshot, activeReferenceSensor, showRawOverlay]);
+
+  // Horizontal X & Y bounds for manual zoom, pan, and Lightweight Dynamic Playhead Overlay
   const dataBoundsX = useMemo((): [number, number] => {
     const xs = chartData
       .map((p) => p.xVal)
@@ -1017,6 +1498,89 @@ export const PlotView: React.FC<PlotViewProps> = ({
     const maxX = Math.max(...xs);
     return minX === maxX ? [minX - 1, maxX + 1] : [minX, maxX];
   }, [chartData]);
+
+  const effectiveDomainX = useMemo(
+    (): [number, number] => (zoomDomainX ? zoomDomainX : dataBoundsX),
+    [zoomDomainX, dataBoundsX]
+  );
+
+  const sensorTimeDomainX = useMemo((): [number, number] => {
+    if (zoomDomainX) return zoomDomainX;
+    const ts = sensorStripData.points.map((p) => p.t).filter((v) => Number.isFinite(v));
+    if (ts.length === 0) return [0, 1];
+    const minT = Math.min(...ts);
+    const maxT = Math.max(...ts);
+    return minT === maxT ? [minT - 1, maxT + 1] : [minT, maxT];
+  }, [zoomDomainX, sensorStripData.points]);
+
+  const signedDomainY = useMemo((): [number, number] | null => {
+    if (zoomDomainY) return zoomDomainY;
+    const ys = chartData
+      .map((p) => p.ySigned)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    if (ys.length === 0) return null;
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    return minY === maxY ? [minY - 1, maxY + 1] : [minY, maxY];
+  }, [zoomDomainY, chartData]);
+
+  const distDomainY = useMemo((): [number, number] | null => {
+    const ys = chartData
+      .map((p) => p.yPanel2Distance)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    if (ys.length === 0) return null;
+    const maxY = Math.max(...ys);
+    return [0, maxY > 0 ? maxY : 1];
+  }, [chartData]);
+
+  const activeDomainY = useMemo((): [number, number] | null => {
+    if (zoomDomainY) return zoomDomainY;
+    const ys = chartData
+      .map((p) => (isNormalizedMode ? p.yPlotActive : p.yActive))
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    if (ys.length === 0) return null;
+    const minY =
+      transformMode !== 'signed' && !(isRotationalChannel(varY) && transformMode !== 'abs')
+        ? 0
+        : Math.min(...ys);
+    const maxY = Math.max(...ys);
+    return minY === maxY ? [minY - 1, maxY + 1] : [minY, maxY];
+  }, [zoomDomainY, chartData, isNormalizedMode, transformMode, varY]);
+
+  // Monotonic static-trace revision: increments ONLY when chart data/config changes, NEVER on currentFrame ticks!
+  const staticTraceRevisionRef = useRef(0);
+  const staticTraceRevision = useMemo(() => {
+    staticTraceRevisionRef.current += 1;
+    return staticTraceRevisionRef.current;
+  }, [
+    chartData,
+    sensorStripData,
+    zoomDomainX,
+    zoomDomainY,
+    varX,
+    varY,
+    transformMode,
+    transformModeX,
+    panel2TransformMode,
+    viewMode,
+    isSensorMode,
+    isNormalizedMode,
+    normalizedScaleMode,
+    showLegend,
+    showUncertaintyBand,
+    showRawOverlay,
+    fitType,
+    activeReferenceSensor,
+    activeTrack?.color,
+    dualGraphSplitPct,
+    angleUnit,
+    useRelativeTime,
+    relativeToOrigin,
+    signedExtrema,
+    activeExtrema,
+    distExtrema,
+    referenceT0Point,
+  ]);
 
   const handleZoomX = (factor: number) => {
     const [curMin, curMax] = zoomDomainX || dataBoundsX;
@@ -1368,25 +1932,39 @@ export const PlotView: React.FC<PlotViewProps> = ({
   const effectiveT0Frame = referenceStep?.frame ?? (availableFrames[0]?.frame ?? 0);
   const effectiveT0Time = referenceStep?.eventTimeSec ?? referenceStep?.time ?? 0;
 
-  // Export Vector SVG
+  // Export Vector SVG (1:1 shared telemetryChartRenderer parity with PDF when plotting vs time)
   const handleExportSVG = (themeOverride?: PublicationPlotTheme) => {
-    const svgString = renderPublicationPlotSVG(
-      activeTrack,
-      internalConfig,
-      derivedPoints,
-      themeOverride || publicationTheme,
-      panel1ErrorReport,
-      panel2ErrorReport,
-      analysisMode,
-      { calibration, triangulation, fps }
-    );
+    const chosenTheme = themeOverride || publicationTheme;
+    const svgString =
+      activeSnapshot && varX === 't'
+        ? renderTelemetryChartSVG(
+            buildTelemetryChartModel(activeSnapshot, {
+              channel: varY,
+              plotStyleMode,
+              normalizedScaleMode,
+              showRawOverlay,
+              referenceSensor: activeReferenceSensor,
+              zoomDomainX,
+            }),
+            960,
+            460,
+            chosenTheme
+          )
+        : renderPublicationPlotSVG(
+            activeTrack,
+            internalConfig,
+            derivedPoints,
+            chosenTheme,
+            panel1ErrorReport,
+            panel2ErrorReport,
+            analysisMode,
+            { calibration, triangulation, fps }
+          );
     const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `${activeTrack?.name || 'telemetry'}_${varY}_vs_${varX}_${
-      themeOverride || publicationTheme
-    }.svg`;
+    link.download = `${activeTrack?.name || 'telemetry'}_${varY}_vs_${varX}_${chosenTheme}.svg`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -1397,16 +1975,31 @@ export const PlotView: React.FC<PlotViewProps> = ({
   // Export High-Resolution PNG (300 DPI rasterization from Vector SVG)
   const handleExportPNG300DPI = (themeOverride?: PublicationPlotTheme) => {
     const chosenTheme = themeOverride || publicationTheme;
-    const svgString = renderPublicationPlotSVG(
-      activeTrack,
-      internalConfig,
-      derivedPoints,
-      chosenTheme,
-      panel1ErrorReport,
-      panel2ErrorReport,
-      analysisMode,
-      { calibration, triangulation, fps }
-    );
+    const svgString =
+      activeSnapshot && varX === 't'
+        ? renderTelemetryChartSVG(
+            buildTelemetryChartModel(activeSnapshot, {
+              channel: varY,
+              plotStyleMode,
+              normalizedScaleMode,
+              showRawOverlay,
+              referenceSensor: activeReferenceSensor,
+              zoomDomainX,
+            }),
+            1200,
+            560,
+            chosenTheme
+          )
+        : renderPublicationPlotSVG(
+            activeTrack,
+            internalConfig,
+            derivedPoints,
+            chosenTheme,
+            panel1ErrorReport,
+            panel2ErrorReport,
+            analysisMode,
+            { calibration, triangulation, fps }
+          );
     const svgBlob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(svgBlob);
     const img = new Image();
@@ -1602,6 +2195,21 @@ export const PlotView: React.FC<PlotViewProps> = ({
             </button>
 
             <button
+              id="btn-layout-sensor-strip"
+              type="button"
+              onClick={() => updateConfig({ viewMode: 'sensor-strip', plotStyleMode: 'sensor' })}
+              className={`px-2 h-[20px] rounded-[2px] text-[10.5px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
+                viewMode === 'sensor-strip'
+                  ? 'bg-[#0F172A] text-white'
+                  : 'text-[#334155] hover:text-[#0F172A] hover:bg-white/60'
+              }`}
+              title="Flight-Test Onboard Sensor Strip — Synchronized Displacement, Total Velocity |v|, and Acceleration/G-Load traces"
+            >
+              <Activity className="w-3 h-3" />
+              <span>Sensor Strip</span>
+            </button>
+
+            <button
               id="btn-layout-6dof-grid"
               type="button"
               onClick={() => updateConfig({ viewMode: 'telemetry-6dof' })}
@@ -1617,6 +2225,70 @@ export const PlotView: React.FC<PlotViewProps> = ({
             </button>
           </div>
 
+          {/* Dual Plot Mode Toggle: Engineering Sensor Trace (SI) vs. Normalized Shape Comparison */}
+          <div
+            id="plot-style-mode-group"
+            className="flex items-center border border-[#CBD5E1] rounded-[3px] bg-white p-0.5 h-[24px] shrink-0"
+            title="Switch between Engineering Sensor Trace (real SI units, zero baseline, ±1g ref, peak/min callouts) and Normalized shape comparison (% of Peak or 0–1)"
+          >
+            <button
+              id="btn-plot-style-sensor"
+              type="button"
+              onClick={() => updateConfig({ plotStyleMode: 'sensor' })}
+              className={`px-1.5 h-[18px] rounded-[2px] text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                !isNormalizedMode
+                  ? 'bg-[#0F172A] text-white'
+                  : 'text-[#475569] hover:text-[#0F172A]'
+              }`}
+            >
+              Sensor Trace
+            </button>
+            <button
+              id="btn-plot-style-normalized"
+              type="button"
+              onClick={() => updateConfig({ plotStyleMode: 'normalized' })}
+              className={`px-1.5 h-[18px] rounded-[2px] text-[10px] font-semibold transition-colors whitespace-nowrap ${
+                isNormalizedMode
+                  ? 'bg-[#D97706] text-white'
+                  : 'text-[#475569] hover:text-[#0F172A]'
+              }`}
+            >
+              Normalized
+            </button>
+            {isNormalizedMode && (
+              <select
+                id="select-normalized-scale-mode"
+                value={normalizedScaleMode}
+                onChange={(e) =>
+                  updateConfig({ normalizedScaleMode: e.target.value as 'pct_peak' | 'unit_0_1' })
+                }
+                className="ml-0.5 h-[18px] bg-[#FEF3C7] text-[#92400E] text-[9.5px] font-mono font-bold rounded-[2px] px-1 focus:outline-none cursor-pointer"
+                title="Normalized scaling basis"
+              >
+                <option value="pct_peak">% Peak</option>
+                <option value="unit_0_1">0–1</option>
+              </select>
+            )}
+          </div>
+
+          {/* Reference Onboard Sensor CSV Overlay Button */}
+          <button
+            id="btn-toggle-ref-sensor-panel"
+            type="button"
+            onClick={() => setShowSensorOverlayPanel((prev) => !prev)}
+            className={`px-2 h-[24px] rounded-[3px] border text-[10px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeReferenceSensor?.active
+                ? 'bg-[#A21CAF] text-white border-[#86198F]'
+                : showSensorOverlayPanel
+                  ? 'bg-[#0F172A] text-white border-[#0F172A]'
+                  : 'bg-white text-[#334155] border-[#CBD5E1] hover:bg-[#F8FAFC]'
+            }`}
+            title="Import onboard missile/IMU Reference Sensor CSV to overlay & compute RMSE, Max Error, Peak Lag (ms), and R²"
+          >
+            <Upload className="w-3 h-3" />
+            <span>{activeReferenceSensor?.active ? 'Sensor CSV [ON]' : 'Ref Sensor CSV'}</span>
+          </button>
+
           {/* Y-Axis Select + Y ± / |q| Quick Toggles + Swap + X-Axis Select + X ± / |q| Quick Toggles + Presets */}
           <div className="flex items-center gap-1 shrink-0">
             <div className="flex items-center gap-0.5 bg-white border border-[#CBD5E1] rounded-[3px] px-1 h-[24px]">
@@ -1629,9 +2301,13 @@ export const PlotView: React.FC<PlotViewProps> = ({
                 title="Select Vertical (Y) Axis Channel"
               >
                 <optgroup label="Translational Channels (m)">
-                  <option value="x">X Displacement (m)</option>
-                  <option value="y">Y Displacement (m)</option>
-                  {is3DOr6DofMode && <option value="z">Z Displacement (m)</option>}
+                  <option value="x">ΔX Displacement (m)</option>
+                  <option value="y">ΔY Displacement (m)</option>
+                  {is3DOr6DofMode && <option value="z">ΔZ Displacement (m)</option>}
+                  <option value="dropDepth">Vertical Drop Depth (m)</option>
+                  <option value="xGlobal">Global X Position (m)</option>
+                  <option value="yGlobal">Global Y Position (m)</option>
+                  {is3DOr6DofMode && <option value="zGlobal">Global Z Position (m)</option>}
                 </optgroup>
                 {isSixDofMode && (
                   <>
@@ -1651,33 +2327,41 @@ export const PlotView: React.FC<PlotViewProps> = ({
                   </>
                 )}
                 <optgroup label="Derived Distance & Path Metrics (m)">
+                  <option value="slantRange">Net Displacement |Δr| (m)</option>
+                  <option value="pathLength">Total Path Distance s(t) (m)</option>
                   <option value="distX">|ΔX(t)| Distance (m)</option>
                   <option value="distY">|ΔY(t)| Distance (m)</option>
                   {is3DOr6DofMode && <option value="distZ">|ΔZ(t)| Distance (m)</option>}
-                  {is3DOr6DofMode && <option value="slantRange">D₃D(t) 3D Magnitude (m)</option>}
-                  <option value="pathLength">L(t) Path Length (m)</option>
                 </optgroup>
                 <optgroup label="Time">
                   <option value="t">t Relative Time (s)</option>
                 </optgroup>
                 <optgroup label={is3DOr6DofMode ? '3D Velocity & Acceleration' : '2D Velocity & Acceleration'}>
+                  <option value="v">{is3DOr6DofMode ? 'v 3D Speed (m/s)' : 'v Speed (m/s)'}</option>
                   <option value="vx">vx Velocity (m/s)</option>
                   <option value="vy">vy Velocity (m/s)</option>
                   {is3DOr6DofMode && <option value="vz">vz Velocity (m/s)</option>}
-                  <option value="v">{is3DOr6DofMode ? 'v 3D Speed (m/s)' : 'v Speed (m/s)'}</option>
+                  <option value="a">{is3DOr6DofMode ? 'a 3D Accel (m/s²)' : 'a Accel (m/s²)'}</option>
                   <option value="ax">ax Accel (m/s²)</option>
                   <option value="ay">ay Accel (m/s²)</option>
                   {is3DOr6DofMode && <option value="az">az Accel (m/s²)</option>}
-                  <option value="a">{is3DOr6DofMode ? 'a 3D Accel (m/s²)' : 'a Accel (m/s²)'}</option>
                 </optgroup>
-                <optgroup label="Ballistics & Mechanical Energy">
+                <optgroup label="G-Load, Ballistics & Energy">
+                  <option value="gForce">Resultant G-Force (g)</option>
+                  <option value="gx">Gx Load Factor (g)</option>
+                  <option value="gy">Gy Load Factor (g)</option>
+                  {is3DOr6DofMode && <option value="gz">Gz Load Factor (g)</option>}
                   <option value="mach">Mach Number (M)</option>
-                  <option value="gForce">G-Force (g)</option>
+                  <option value="flightPathAngle">Flight-Path Angle γ (°)</option>
+                  <option value="headingAngle">Heading / Drift Angle (°)</option>
                   <option value="kineticEnergy">Kinetic Energy K (J)</option>
-                  <option value="potentialEnergy">Potential Energy U (J)</option>
+                  <option value="potentialEnergy">Potential Energy ΔPE (J)</option>
                   <option value="totalEnergy">Total Energy E (J)</option>
                 </optgroup>
-                <optgroup label="Metrology & Error Diagnostics">
+                <optgroup label="Metrology & Sensor Verification">
+                  {activeReferenceSensor?.active && (
+                    <option value="sensorResidual">Sensor Residual (Optical − Sensor)</option>
+                  )}
                   <option value="errorPct">Instantaneous Error (%)</option>
                   <option value="reprojResidualPx">Reprojection Residual (px)</option>
                   {is3DOr6DofMode && <option value="triangulationSkewMm">3D Triangulation Skew (mm)</option>}
@@ -1748,9 +2432,13 @@ export const PlotView: React.FC<PlotViewProps> = ({
                   <option value="t">Time Δt (s)</option>
                 </optgroup>
                 <optgroup label="Translational Channels (m)">
-                  <option value="x">X Displacement (m)</option>
-                  <option value="y">Y Displacement (m)</option>
-                  {is3DOr6DofMode && <option value="z">Z Displacement (m)</option>}
+                  <option value="x">ΔX Displacement (m)</option>
+                  <option value="y">ΔY Displacement (m)</option>
+                  {is3DOr6DofMode && <option value="z">ΔZ Displacement (m)</option>}
+                  <option value="dropDepth">Vertical Drop Depth (m)</option>
+                  <option value="xGlobal">Global X Position (m)</option>
+                  <option value="yGlobal">Global Y Position (m)</option>
+                  {is3DOr6DofMode && <option value="zGlobal">Global Z Position (m)</option>}
                 </optgroup>
                 {isSixDofMode && (
                   <>
@@ -2064,56 +2752,73 @@ export const PlotView: React.FC<PlotViewProps> = ({
         </div>
       </div>
 
-      {/* ======================== BAR 2: ULTRA-SLIM TELEMETRY CONTEXT STRIP (22px, 11px Monospace) ======================== */}
-      <div className="h-[22px] bg-[#F8FAFC] border-b border-[#DEE2E6] px-2.5 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#1E293B] shrink-0 overflow-x-auto">
+      {/* ======================== BAR 2: ULTRA-SLIM TELEMETRY CONTEXT STRIP (24px, 11px Monospace) ======================== */}
+      <div className="h-[24px] bg-[#F8FAFC] border-b border-[#DEE2E6] px-2.5 flex items-center justify-between gap-2 text-[10.5px] font-mono tabular-nums text-[#1E293B] shrink-0 overflow-x-auto">
         <div className="flex items-center gap-1.5 whitespace-nowrap">
-          {isSixDofMode && (
-            <>
-              <button
-                type="button"
-                onClick={() => updateConfig({ showSettingsDrawer: !showSettingsDrawer })}
-                className="hover:text-[#2563EB] transition-colors cursor-pointer"
-                title="Click to configure Reference Frame"
-              >
-                Frame: <strong className="text-[#0F172A]">{referenceFrameMode.replace(/_/g, ' ')}</strong>
-              </button>
-              <span className="text-[#CBD5E1]">|</span>
-            </>
-          )}
-          <button
-            type="button"
-            onClick={() => updateConfig({ showSettingsDrawer: !showSettingsDrawer })}
-            className="hover:text-[#2563EB] transition-colors cursor-pointer"
-            title="Click to open Sign & Direction Matrix"
+          {/* One-Click Test Profile Selector */}
+          <div
+            id="plot-test-profile-group"
+            className="flex items-center border border-[#CBD5E1] rounded-[2px] bg-white p-0.5 gap-0.5"
+            title="Apply one-click Test Profile (Coordinate preset, Release boundary, Filter & default verification suite)"
           >
-            Axes:{' '}
-            <strong className="text-[#0F172A]">
-              {formatSignMatrixSummary(coordConvention, channelSignConfig, invertChannels, true)}
-            </strong>
-          </button>
-          {isSixDofMode && (
-            <>
-              <span className="text-[#CBD5E1]">|</span>
+            {(
+              [
+                { id: 'drop_test', label: 'Drop' },
+                { id: 'ballistic', label: 'Ballistic' },
+                { id: 'six_dof', label: '6-DOF' },
+              ] as const
+            ).map((prof) => (
               <button
+                key={prof.id}
+                id={`btn-test-profile-${prof.id}`}
                 type="button"
-                onClick={() => updateConfig({ showSettingsDrawer: !showSettingsDrawer })}
-                className="hover:text-[#2563EB] transition-colors cursor-pointer"
-                title="Click to select Active Virtual Critical Point"
+                onClick={() => handleSelectTestProfile(prof.id)}
+                className={`px-1.5 rounded-[2px] text-[9.5px] font-sans font-bold transition-colors cursor-pointer ${
+                  activeTestProfile === prof.id
+                    ? 'bg-[#0F172A] text-white'
+                    : 'text-[#475569] hover:bg-[#F1F5F9]'
+                }`}
               >
-                VP:{' '}
-                <strong className="text-[#0F172A]">
-                  {(
-                    activeTrack?.virtualPointsCatalog || [
-                      { id: 'vp-cg', name: 'Missile CG' },
-                      { id: 'vp-nose', name: 'Nose Tip' },
-                      { id: 'vp-fin-upper', name: 'Aft Upper Fin Tip' },
-                      { id: 'vp-tail', name: 'Tail Boattail' },
-                    ]
-                  ).find((v) => v.id === (activeVirtualPointId || 'vp-cg'))?.name || 'Missile CG'}
-                </strong>
+                {prof.label}
               </button>
-            </>
-          )}
+            ))}
+          </div>
+
+          {/* Live Coordinate & Sign Convention Preset Selector */}
+          <select
+            id="select-quick-coord-preset"
+            value={activeCoordConv.preset}
+            onChange={(e) => handleSelectCoordinatePreset(e.target.value as CoordinateConventionPreset)}
+            className="h-[19px] bg-white border border-[#CBD5E1] rounded-[2px] px-1 text-[10px] font-mono font-bold text-[#0F172A] cursor-pointer"
+            title={`Coordinate & Sign Convention: ${activeCoordConv.label} (${activeCoordConv.shortTag})`}
+          >
+            <option value="AEROSPACE_NED">NED (+Z↓)</option>
+            <option value="RANGE_ENU">ENU (+Z↑)</option>
+            <option value="OPTICAL_2D_Y_DOWN">2D Y-Down (+Y↓)</option>
+            <option value="OPTICAL_2D_Y_UP">2D Y-Up (+Y↑)</option>
+            <option value="CUSTOM">Custom ({activeCoordConv.shortTag})</option>
+          </select>
+
+          {/* Kinematic vs Onboard IMU Specific Force (a - g) Toggle */}
+          <button
+            id="btn-toggle-accel-frame-mode"
+            type="button"
+            onClick={() =>
+              updateConfig({
+                accelFrameMode:
+                  activeAccelMode === 'specific_force_imu' ? 'kinematic' : 'specific_force_imu',
+              })
+            }
+            className={`px-1.5 h-[19px] rounded-[2px] border text-[9.5px] font-bold transition-colors cursor-pointer ${
+              activeAccelMode === 'specific_force_imu'
+                ? 'bg-[#7C3AED] text-white border-[#6D28D9]'
+                : 'bg-white text-[#334155] border-[#CBD5E1] hover:bg-[#F1F5F9]'
+            }`}
+            title="Toggle Inertial Kinematic Acceleration (0g at rest, ±1g in free-fall) vs. Onboard IMU Specific Force (a − g: +1g at rest, 0g in free-fall)"
+          >
+            {activeAccelMode === 'specific_force_imu' ? 'IMU (a−g)' : 'Kinematic a'}
+          </button>
+
           <span className="text-[#CBD5E1]">|</span>
           <span className="flex items-center gap-1">
             <span>
@@ -2133,23 +2838,68 @@ export const PlotView: React.FC<PlotViewProps> = ({
             >
               [Set t0]
             </button>
+            <button
+              id="btn-toggle-drop-rest-t0"
+              type="button"
+              onClick={() => {
+                const nextMode: ReleaseBoundaryMode = isRestClamped ? 'free' : 'rest_clamped';
+                updateConfig({
+                  releaseMode: nextMode,
+                  releaseFromRestAtT0: nextMode === 'rest_clamped',
+                });
+              }}
+              className={`px-1.5 rounded-[2px] text-[10px] font-semibold transition-colors cursor-pointer ${
+                isRestClamped
+                  ? 'bg-[#0F172A] text-white'
+                  : 'bg-[#E2E8F0] hover:bg-[#CBD5E1] text-[#1E293B]'
+              }`}
+              title="Release Boundary Mode (independent of Origin Tare): Free uses 2nd-order forward difference; Rest-Clamped enforces v(t0)=0 with spike-free quadratic boundary acceleration"
+            >
+              Release: {isRestClamped ? 'Rest v(t₀)=0' : 'Free (2nd-Ord)'}
+            </button>
+            {!isRestClamped &&
+              activeSnapshot &&
+              activeSnapshot.firstStepRawSpeedMps !== null &&
+              activeSnapshot.firstStepRawSpeedMps > 0.01 && (
+                <span
+                  id="badge-free-release-v0-diag"
+                  className="px-1.5 py-0.2 bg-[#FEF3C7] border border-[#F59E0B] text-[#92400E] rounded-[2px] text-[9.5px] font-mono"
+                  title="Why v(t₀) ≠ 0 in Free mode: 2nd-order finite difference across initial frames reflects raw 1st-step motion plus sub-pixel click jitter (±σv). Switch to 'Rest v(t₀)=0' for stationary drop releases."
+                >
+                  v₀={activeSnapshot.firstStepRawSpeedMps.toFixed(2)} m/s
+                  {activeSnapshot.summary.velocityJitterUncertaintyMps != null
+                    ? ` (±σv ${activeSnapshot.summary.velocityJitterUncertaintyMps.toFixed(2)})`
+                    : ''}
+                </span>
+              )}
           </span>
           <span className="text-[#CBD5E1]">|</span>
           <button
             type="button"
             onClick={() => updateConfig({ showSettingsDrawer: !showSettingsDrawer })}
             className="hover:text-[#2563EB] transition-colors cursor-pointer"
-            title="Click to configure Savitzky-Golay or Butterworth signal filter"
+            title="Click to configure Savitzky-Golay, Zero-Phase Butterworth, or SAE J211/1 CFC signal filter"
           >
             Filter:{' '}
             <strong className="text-[#0F172A]">
-              {filterConfig?.type === 'savgol'
-                ? `SG(${filterConfig.windowSize || 7})`
-                : filterConfig?.type === 'butterworth'
-                ? `BW(${filterConfig.cutoffHz || 45}Hz)`
-                : 'Raw'}
+              {activeSnapshot?.filter.basisLabel ?? 'Raw'}
             </strong>
           </button>
+          {filterConfig?.type !== 'raw' && (
+            <button
+              id="btn-toggle-raw-overlay"
+              type="button"
+              onClick={() => updateConfig({ showRawOverlay: !showRawOverlay })}
+              className={`px-1.5 rounded-[2px] text-[10px] font-semibold transition-colors cursor-pointer ${
+                showRawOverlay
+                  ? 'bg-[#475569] text-white'
+                  : 'bg-[#E2E8F0] hover:bg-[#CBD5E1] text-[#334155]'
+              }`}
+              title="Overlay faint unfiltered RAW trace behind active filtered engineering trace"
+            >
+              Raw: {showRawOverlay ? 'ON' : 'OFF'}
+            </button>
+          )}
           <span className="text-[#CBD5E1]">|</span>
           <button
             id="btn-toggle-error-envelope"
@@ -2158,7 +2908,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
             className="hover:text-[#2563EB] transition-colors cursor-pointer"
             title="Show Error % Envelope (±1σ / %) & Parametric Uncertainty Crosshairs"
           >
-            Error Envelope (±1σ): <strong className="text-[#0F172A]">{showUncertaintyBand ? 'ON' : 'OFF'}</strong>
+            ±1σ: <strong className="text-[#0F172A]">{showUncertaintyBand ? 'ON' : 'OFF'}</strong>
           </button>
 
           {activeTrack?.overallMinClearance && (
@@ -2210,6 +2960,79 @@ export const PlotView: React.FC<PlotViewProps> = ({
             <span>Hover chart to inspect</span>
           )}
         </div>
+      </div>
+
+      {/* ======================== BAR 3: 1-CLICK TRANSLATIONAL QUICK-GRAPH BAR + LIVE KPI STRIP ======================== */}
+      <div
+        id="plot-translational-quick-bar"
+        className="min-h-[24px] bg-white border-b border-[#DEE2E6] px-2.5 py-0.5 flex items-center justify-between gap-2 text-[10px] shrink-0 overflow-x-auto"
+      >
+        <div className="flex items-center gap-1 whitespace-nowrap">
+          {(
+            [
+              { id: 'pathLength', label: 'Path s(t)', varY: 'pathLength' as PlotVariable, varX: 't' as GraphAxisVariable, mode: 'single' as GraphViewLayout },
+              { id: 'netDisp', label: 'Net |Δr|', varY: 'slantRange' as PlotVariable, varX: 't' as GraphAxisVariable, mode: 'single' as GraphViewLayout },
+              { id: 'dropDepth', label: 'Drop Depth', varY: 'dropDepth' as PlotVariable, varX: 't' as GraphAxisVariable, mode: 'single' as GraphViewLayout },
+              { id: 'speed', label: 'Speed |v|', varY: 'v' as PlotVariable, varX: 't' as GraphAxisVariable, mode: 'single' as GraphViewLayout },
+              { id: 'velComp', label: is3DOr6DofMode ? 'Vel Vz' : 'Vel Vy', varY: (is3DOr6DofMode ? 'vz' : 'vy') as PlotVariable, varX: 't' as GraphAxisVariable, mode: 'single' as GraphViewLayout },
+              { id: 'accelG', label: 'Accel / G', varY: 'gForce' as PlotVariable, varX: 't' as GraphAxisVariable, mode: 'single' as GraphViewLayout },
+              { id: 'compG', label: is3DOr6DofMode ? 'Comp Gz' : 'Comp Gy', varY: (is3DOr6DofMode ? 'gz' : 'gy') as PlotVariable, varX: 't' as GraphAxisVariable, mode: 'single' as GraphViewLayout },
+              { id: 'speedDrop', label: 'Speed vs Drop', varY: 'v' as PlotVariable, varX: 'dropDepth' as GraphAxisVariable, mode: 'single' as GraphViewLayout },
+              ...(activeReferenceSensor?.active
+                ? [{ id: 'sensorRes', label: 'Sensor Residual', varY: 'sensorResidual' as PlotVariable, varX: 't' as GraphAxisVariable, mode: 'single' as GraphViewLayout }]
+                : []),
+            ]
+          ).map((q) => {
+            const isSelected = varY === q.varY && varX === q.varX && viewMode === q.mode;
+            return (
+              <button
+                key={q.id}
+                id={`btn-quick-graph-${q.id}`}
+                type="button"
+                onClick={() =>
+                  updateConfig({
+                    varY: q.varY,
+                    varX: q.varX,
+                    viewMode: q.mode,
+                    transformMode: 'signed',
+                    zoomDomainX: null,
+                    zoomDomainY: null,
+                  })
+                }
+                className={`px-1.5 py-0.5 rounded-[2px] border font-semibold transition-colors cursor-pointer ${
+                  isSelected
+                    ? 'bg-[#2563EB] text-white border-[#1D4ED8]'
+                    : 'bg-[#F8FAFC] text-[#334155] border-[#CBD5E1] hover:bg-[#EFF6FF] hover:text-[#1D4ED8]'
+                }`}
+              >
+                {q.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {activeSnapshot && (
+          <div
+            id="plot-translational-kpi-strip"
+            className="flex items-center gap-2 font-mono tabular-nums text-[10px] text-[#334155] whitespace-nowrap"
+          >
+            <span>
+              Path s: <strong className="text-[#0F172A]">{activeSnapshot.summary.pathLengthM.toFixed(3)}m</strong>
+            </span>
+            <span className="text-[#CBD5E1]">·</span>
+            <span>
+              Net |Δr|: <strong className="text-[#1D4ED8]">{activeSnapshot.summary.netDisplacementM.toFixed(3)}m</strong>
+            </span>
+            <span className="text-[#CBD5E1]">·</span>
+            <span>
+              Drop: <strong className="text-[#047857]">{activeSnapshot.summary.dropHeightM.toFixed(3)}m</strong>
+            </span>
+            <span className="text-[#CBD5E1]">·</span>
+            <span>
+              Drift: <strong className="text-[#B45309]">{activeSnapshot.summary.horizontalDriftM.toFixed(3)}m</strong>
+            </span>
+          </div>
+        )}
       </div>
 
       {/* ======================== FLOATING PARAMETERS & FILTER POPOVER OVERLAY (MOUNTED IN DOM, z-50 max-h-[75vh]) ======================== */}
@@ -2425,6 +3248,40 @@ export const PlotView: React.FC<PlotViewProps> = ({
                 <span>Reset t₀</span>
               </button>
             </div>
+            <div className="pt-1.5 border-t border-[#E2E8F0] flex flex-col gap-1.5 text-[10.5px] text-[#1E293B]">
+              <div className="font-bold text-[#0F172A]">Release Boundary Condition (Independent of Tare):</div>
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  id="btn-release-mode-free"
+                  type="button"
+                  onClick={() => updateConfig({ releaseMode: 'free', releaseFromRestAtT0: false })}
+                  className={`py-1 px-1.5 rounded-[2px] border text-[10px] font-semibold transition-colors ${
+                    !isRestClamped
+                      ? 'bg-[#2563EB] text-white border-[#1D4ED8]'
+                      : 'bg-white text-[#1E293B] border-[#CBD5E1] hover:bg-[#F1F5F9]'
+                  }`}
+                >
+                  Free (2nd-Order Diff)
+                </button>
+                <button
+                  id="chk-release-from-rest-t0"
+                  type="button"
+                  onClick={() => updateConfig({ releaseMode: 'rest_clamped', releaseFromRestAtT0: true })}
+                  className={`py-1 px-1.5 rounded-[2px] border text-[10px] font-semibold transition-colors ${
+                    isRestClamped
+                      ? 'bg-[#0F172A] text-white border-[#0F172A]'
+                      : 'bg-white text-[#1E293B] border-[#CBD5E1] hover:bg-[#F1F5F9]'
+                  }`}
+                >
+                  Rest-Clamped v(t₀)=0
+                </button>
+              </div>
+              <span className="text-[9.5px] text-[#475569] leading-tight">
+                {isRestClamped
+                  ? 'Stationary drop-test mode: enforces v(t₀)=0 with spike-free constrained quadratic acceleration across [t₀, t₀+1, t₀+2].'
+                  : 'Moving / mid-flight mode: never clamps v(t₀); computes 2nd-order forward difference with ±σv jitter uncertainty.'}
+              </span>
+            </div>
           </div>
 
           {/* SECTION 3: AEROSPACE FRAME & 6-DOF SIGN & DIRECTION MATRIX */}
@@ -2476,22 +3333,105 @@ export const PlotView: React.FC<PlotViewProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-center pb-1">
               <div className="flex items-center gap-1.5">
-                <span className="font-semibold text-[#475569] whitespace-nowrap">Axes Conv:</span>
+                <span className="font-semibold text-[#475569] whitespace-nowrap">Sign Preset:</span>
                 <select
                   id="select-coord-convention"
-                  value={coordConvention}
+                  value={activeCoordConv.preset}
                   onChange={(e) =>
-                    handleApplySignConventionPreset(e.target.value as 'ENU_Z_UP' | 'NED_Z_DOWN')
+                    handleSelectCoordinatePreset(e.target.value as CoordinateConventionPreset)
                   }
                   className="flex-1 bg-white border border-[#CBD5E1] rounded-[2px] px-1.5 py-0.5 font-semibold text-[#1E293B]"
                 >
-                  <option value="NED_Z_DOWN">Aerospace NED (+Z Down)</option>
-                  <option value="ENU_Z_UP">Standard ENU (+Z Up)</option>
+                  <option value="AEROSPACE_NED">Aerospace NED (+X Fwd, +Z Down)</option>
+                  <option value="RANGE_ENU">Range ENU (+X Fwd, +Z Up)</option>
+                  <option value="OPTICAL_2D_Y_DOWN">Optical 2D (+X Right, +Y Down)</option>
+                  <option value="OPTICAL_2D_Y_UP">Optical 2D (+X Right, +Y Up)</option>
+                  <option value="CUSTOM">Custom Axis Sign Overrides</option>
                 </select>
               </div>
 
+              <div className="flex items-center gap-1.5">
+                <span className="font-semibold text-[#475569] whitespace-nowrap">Accel Mode:</span>
+                <select
+                  id="select-accel-frame-mode"
+                  value={activeAccelMode}
+                  onChange={(e) => updateConfig({ accelFrameMode: e.target.value as AccelFrameMode })}
+                  className="flex-1 bg-white border border-[#CBD5E1] rounded-[2px] px-1.5 py-0.5 font-semibold text-[#1E293B]"
+                >
+                  <option value="kinematic">Kinematic a (0g rest, ±1g free-fall)</option>
+                  <option value="specific_force_imu">Onboard IMU (a − g: +1g rest, 0g free-fall)</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <label className="flex items-center gap-1 cursor-pointer font-semibold text-[#1E293B] text-[10px]">
+                  <input
+                    id="chk-theoretical-freefall-ref"
+                    type="checkbox"
+                    checked={showTheoreticalFreeFallRef}
+                    onChange={(e) => updateConfig({ showTheoreticalFreeFallRef: e.target.checked })}
+                  />
+                  <span>½gt² / √(2gh) Vacuum Ref</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Custom Axis Polarity & Vertical Drop Axis Controls */}
+            <div className="flex flex-wrap items-center gap-2 bg-white border border-[#CBD5E1] rounded-[2px] px-2 py-1 text-[10px]">
+              <span className="font-bold text-[#0F172A]">Axis Polarity ({activeCoordConv.shortTag}):</span>
+              {(
+                [
+                  { key: 'signX', label: 'X' },
+                  { key: 'signY', label: 'Y' },
+                  { key: 'signZ', label: 'Z' },
+                ] as const
+              ).map((ax) => (
+                <button
+                  key={ax.key}
+                  id={`btn-custom-${ax.key}`}
+                  type="button"
+                  onClick={() =>
+                    handleUpdateCustomCoordinateConvention({
+                      [ax.key]: activeCoordConv[ax.key] === 1 ? -1 : 1,
+                    })
+                  }
+                  className={`px-1.5 py-0.5 rounded-[2px] font-mono font-bold border cursor-pointer ${
+                    activeCoordConv[ax.key] === -1
+                      ? 'bg-[#DC2626] text-white border-[#B91C1C]'
+                      : 'bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]'
+                  }`}
+                >
+                  {activeCoordConv[ax.key] === 1 ? `+${ax.label}` : `-${ax.label}`}
+                </button>
+              ))}
+              <span className="text-[#CBD5E1]">|</span>
+              <span className="font-semibold text-[#475569]">Drop Axis:</span>
+              <button
+                type="button"
+                onClick={() =>
+                  handleUpdateCustomCoordinateConvention({
+                    verticalAxis: activeCoordConv.verticalAxis === 'Y' ? 'Z' : 'Y',
+                  })
+                }
+                className="px-1.5 py-0.5 rounded-[2px] font-mono font-bold bg-[#F1F5F9] border border-[#CBD5E1] text-[#0F172A] cursor-pointer"
+              >
+                {activeCoordConv.verticalAxis} ({activeCoordConv.positiveDown ? '+Down' : '+Up'})
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  handleUpdateCustomCoordinateConvention({
+                    positiveDown: !activeCoordConv.positiveDown,
+                  })
+                }
+                className="px-1.5 py-0.5 rounded-[2px] font-semibold bg-[#F1F5F9] border border-[#CBD5E1] text-[#0F172A] cursor-pointer"
+              >
+                Flip Drop Sign
+              </button>
+            </div>
+
               {isSixDofMode && (
-                <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
                   <div className="flex items-center gap-1.5">
                     <span className="font-semibold text-[#475569] whitespace-nowrap">Ref Frame:</span>
                     <select
@@ -2537,9 +3477,8 @@ export const PlotView: React.FC<PlotViewProps> = ({
                       ))}
                     </select>
                   </div>
-                </>
+                </div>
               )}
-            </div>
 
             {/* 6-DOF Sign & Direction Matrix Table */}
             <div className="overflow-x-auto border border-[#CBD5E1] rounded-[2px] bg-white">
@@ -2648,23 +3587,24 @@ export const PlotView: React.FC<PlotViewProps> = ({
             </div>
 
             <div className="grid grid-cols-2 gap-1.5 items-center">
-              <span className="font-semibold text-[#475569]">Derivative Filter:</span>
+              <span className="font-semibold text-[#475569]">Zero-Phase Filter:</span>
               <select
                 id="select-signal-filter-type"
                 value={filterConfig?.type || 'raw'}
                 onChange={(e) =>
                   updateConfig({
                     filterConfig: {
-                      ...(filterConfig || { windowSize: 7, polyOrder: 2, cutoffHz: 45 }),
-                      type: e.target.value as 'raw' | 'savgol' | 'butterworth',
+                      ...(filterConfig || { windowSize: 7, polyOrder: 2, cutoffHz: 45, cfcClass: 60 }),
+                      type: e.target.value as SignalFilterType,
                     },
                   })
                 }
                 className="bg-white border border-[#CBD5E1] rounded-[2px] px-1.5 py-0.5 font-semibold text-[#1E293B]"
               >
-                <option value="raw">Raw (Unfiltered)</option>
-                <option value="savgol">Savitzky-Golay Polynomial Smooth</option>
-                <option value="butterworth">Zero-Phase 4th-Order Butterworth LP</option>
+                <option value="raw">Raw (Unfiltered 2nd-Ord)</option>
+                <option value="savgol">Savitzky-Golay Polynomial</option>
+                <option value="butterworth_zp">Butterworth Zero-Phase (4th-Ord)</option>
+                <option value="cfc_j211">SAE J211/1 CFC (Phaseless 4-Pole)</option>
               </select>
 
               {filterConfig?.type === 'savgol' && (
@@ -2711,7 +3651,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
                 </>
               )}
 
-              {filterConfig?.type === 'butterworth' && (
+              {(filterConfig?.type === 'butterworth' || filterConfig?.type === 'butterworth_zp') && (
                 <>
                   <span className="font-semibold text-[#475569]">Cutoff Frequency (Hz):</span>
                   <div className="flex items-center gap-1">
@@ -2719,7 +3659,7 @@ export const PlotView: React.FC<PlotViewProps> = ({
                       id="input-butterworth-cutoff"
                       type="number"
                       min={1}
-                      max={500}
+                      max={2000}
                       step={5}
                       value={filterConfig.cutoffHz || 45}
                       onChange={(e) =>
@@ -2736,10 +3676,276 @@ export const PlotView: React.FC<PlotViewProps> = ({
                   </div>
                 </>
               )}
+
+              {filterConfig?.type === 'cfc_j211' && (
+                <>
+                  <span className="font-semibold text-[#475569]">SAE J211/1 Class:</span>
+                  <select
+                    id="select-sae-cfc-class"
+                    value={filterConfig.cfcClass || 60}
+                    onChange={(e) =>
+                      updateConfig({
+                        filterConfig: {
+                          ...filterConfig,
+                          cfcClass: parseInt(e.target.value, 10) as SaeCfcClass,
+                        },
+                      })
+                    }
+                    className="bg-white border border-[#CBD5E1] rounded-[2px] px-1.5 py-0.5 font-mono font-semibold text-[#1E293B]"
+                  >
+                    <option value={60}>CFC 60 (fc = 100 Hz)</option>
+                    <option value={180}>CFC 180 (fc = 300 Hz)</option>
+                    <option value={600}>CFC 600 (fc = 1000 Hz)</option>
+                    <option value={1000}>CFC 1000 (fc = 1650 Hz)</option>
+                  </select>
+                </>
+              )}
+
+              {filterConfig?.type !== 'raw' && (
+                <>
+                  <span className="font-semibold text-[#475569]">Raw Trace Overlay:</span>
+                  <label className="flex items-center gap-1.5 cursor-pointer font-semibold text-[#1E293B]">
+                    <input
+                      type="checkbox"
+                      checked={showRawOverlay}
+                      onChange={(e) => updateConfig({ showRawOverlay: e.target.checked })}
+                    />
+                    <span>Show faint raw behind filtered</span>
+                  </label>
+                </>
+              )}
             </div>
+
+            {activeSnapshot?.filter.nyquistWarning && (
+              <div className="bg-[#FEF3C7] border border-[#F59E0B] px-2 py-1 text-[10px] font-mono text-[#92400E] flex items-start gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#D97706]" />
+                <span>{activeSnapshot.filter.nyquistWarning}</span>
+              </div>
+            )}
           </div>
         </div>
       </div>
+
+      {/* Warning Banners: Normalized Non-Absolute Notice & Nyquist Guard */}
+      {isNormalizedMode && (
+        <div
+          id="normalized-mode-warning-banner"
+          className="bg-[#FEF3C7] border-b border-[#F59E0B] px-2.5 py-1 flex items-center justify-between gap-2 text-[10.5px] font-mono font-bold text-[#92400E] shrink-0"
+        >
+          <span className="flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+            <span>
+              NORMALIZED SHAPE MODE ({normalizedScaleMode === 'pct_peak' ? '% OF PEAK' : '0–1 SCALED'}) — NOT ABSOLUTE PHYSICAL MAGNITUDES
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => updateConfig({ plotStyleMode: 'sensor' })}
+            className="px-2 py-0.5 bg-[#0F172A] text-white rounded-[2px] text-[10px] font-sans font-semibold hover:bg-[#1E293B] cursor-pointer"
+          >
+            Return to SI Sensor Trace
+          </button>
+        </div>
+      )}
+
+      {!showSettingsDrawer && activeSnapshot?.filter.nyquistWarning && (
+        <div
+          id="nyquist-warning-banner"
+          className="bg-[#FFFBEB] border-b border-[#F59E0B] px-2.5 py-1 flex items-center gap-1.5 text-[10px] font-mono text-[#92400E] shrink-0"
+        >
+          <AlertTriangle className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+          <span>{activeSnapshot.filter.nyquistWarning}</span>
+        </div>
+      )}
+
+      {/* Compact Reference Onboard Sensor CSV Overlay Importer & Live Comparison Bar */}
+      {showSensorOverlayPanel && (
+        <div
+          id="reference-sensor-csv-panel"
+          className="bg-[#FAF5FF] border-b border-[#D8B4FE] px-2.5 py-2 flex flex-col gap-1.5 text-[10.5px] shrink-0"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="font-bold text-[#6B21A8]">
+                Onboard Reference Sensor CSV Overlay (Optical vs. Sensor Validation)
+              </span>
+              <input
+                ref={sensorFileInputRef}
+                type="file"
+                accept=".csv,.tsv,.txt"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const reader = new FileReader();
+                  reader.onload = () => {
+                    if (typeof reader.result === 'string') {
+                      handleImportSensorCsvText(reader.result, file.name);
+                    }
+                  };
+                  reader.readAsText(file);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => sensorFileInputRef.current?.click()}
+                className="px-2 py-0.5 bg-[#7E22CE] hover:bg-[#6B21A8] text-white rounded-[2px] text-[10px] font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <Upload className="w-3 h-3" />
+                <span>Load CSV File</span>
+              </button>
+              {activeReferenceSensor && (
+                <button
+                  type="button"
+                  onClick={() => setActiveReferenceSensor(null)}
+                  className="px-2 py-0.5 bg-white border border-[#D8B4FE] text-[#7E22CE] hover:bg-[#F3E8FF] rounded-[2px] text-[10px] font-semibold cursor-pointer"
+                >
+                  Clear Sensor
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowSensorOverlayPanel(false)}
+              className="text-[#6B21A8] hover:text-[#3B0764] cursor-pointer"
+              title="Close Reference Sensor panel"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {!activeReferenceSensor ? (
+            <div className="flex items-center gap-2">
+              <textarea
+                id="textarea-paste-sensor-csv"
+                value={sensorPasteText}
+                onChange={(e) => setSensorPasteText(e.target.value)}
+                rows={2}
+                placeholder="Paste onboard IMU/sensor CSV here (e.g. time_s,speed_mps&#10;0.000,0.00&#10;0.010,0.098...)"
+                className="flex-1 bg-white border border-[#D8B4FE] rounded-[2px] p-1 font-mono text-[10px] text-[#0F172A]"
+              />
+              <button
+                type="button"
+                onClick={() => handleImportSensorCsvText(sensorPasteText, 'Pasted Sensor CSV')}
+                className="px-2.5 py-2 bg-[#0F172A] hover:bg-[#1E293B] text-white rounded-[2px] text-[10px] font-semibold shrink-0 cursor-pointer"
+              >
+                Parse &amp; Overlay
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 font-mono tabular-nums">
+              <label className="flex items-center gap-1 text-[#3B0764]">
+                <span className="font-sans font-semibold">Time Col:</span>
+                <select
+                  value={activeReferenceSensor.columnMap.timeCol}
+                  onChange={(e) =>
+                    setActiveReferenceSensor({
+                      ...activeReferenceSensor,
+                      columnMap: { ...activeReferenceSensor.columnMap, timeCol: e.target.value },
+                    })
+                  }
+                  className="bg-white border border-[#D8B4FE] rounded-[2px] px-1 py-0.5 text-[10px]"
+                >
+                  {activeReferenceSensor.headers.map((h) => (
+                    <option key={h} value={h}>{h}</option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="flex items-center gap-1 text-[#3B0764]">
+                <span className="font-sans font-semibold">Value Col:</span>
+                <select
+                  value={activeReferenceSensor.columnMap.valueCol}
+                  onChange={(e) =>
+                    setActiveReferenceSensor({
+                      ...activeReferenceSensor,
+                      columnMap: { ...activeReferenceSensor.columnMap, valueCol: e.target.value },
+                    })
+                  }
+                  className="bg-white border border-[#D8B4FE] rounded-[2px] px-1 py-0.5 text-[10px]"
+                >
+                  {activeReferenceSensor.headers.map((h) => (
+                    <option key={h} value={h}>{h}</option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="flex items-center gap-1 text-[#3B0764]">
+                <span className="font-sans font-semibold">Map To:</span>
+                <select
+                  value={activeReferenceSensor.columnMap.targetChannel}
+                  onChange={(e) =>
+                    setActiveReferenceSensor({
+                      ...activeReferenceSensor,
+                      columnMap: {
+                        ...activeReferenceSensor.columnMap,
+                        targetChannel: e.target.value as PlotVariable,
+                      },
+                    })
+                  }
+                  className="bg-white border border-[#D8B4FE] rounded-[2px] px-1 py-0.5 text-[10px]"
+                >
+                  <option value="y">ΔY Disp (m)</option>
+                  <option value="x">ΔX Disp (m)</option>
+                  <option value="slantRange">Net |Δr| (m)</option>
+                  <option value="v">Speed |v| (m/s)</option>
+                  <option value="vy">Vy (m/s)</option>
+                  <option value="vx">Vx (m/s)</option>
+                  <option value="a">Accel |a| (m/s²)</option>
+                  <option value="ay">Ay (m/s²)</option>
+                  <option value="gForce">Load Factor (g)</option>
+                </select>
+              </label>
+
+              <label className="flex items-center gap-1.5 text-[#3B0764]">
+                <span className="font-sans font-semibold">Δt Offset:</span>
+                <input
+                  id="slider-sensor-time-offset-ms"
+                  type="range"
+                  min={-500}
+                  max={500}
+                  step={1}
+                  value={Math.round((activeReferenceSensor.timeOffsetSec || 0) * 1000)}
+                  onChange={(e) =>
+                    setActiveReferenceSensor({
+                      ...activeReferenceSensor,
+                      timeOffsetSec: Number(e.target.value) / 1000,
+                    })
+                  }
+                  className="w-24 accent-[#9333EA]"
+                />
+                <span className="font-bold w-14">
+                  {(activeReferenceSensor.timeOffsetSec * 1000).toFixed(0)} ms
+                </span>
+              </label>
+
+              {activeSnapshot?.sensorComparison ? (
+                <div
+                  id="sensor-comparison-metrics-bar"
+                  className="flex flex-wrap items-center gap-2 bg-white border border-[#D8B4FE] px-2 py-0.5 rounded-[2px] text-[10px] text-[#0F172A]"
+                >
+                  <span>RMSE: <strong className="text-[#7E22CE]">{activeSnapshot.sensorComparison.rmse.toFixed(4)} {activeSnapshot.sensorComparison.unit}</strong></span>
+                  <span>·</span>
+                  <span>MaxErr: <strong>{activeSnapshot.sensorComparison.maxAbsError.toFixed(4)}</strong></span>
+                  <span>·</span>
+                  <span>Peak Lag: <strong>{activeSnapshot.sensorComparison.peakTimingLagMs >= 0 ? '+' : ''}{activeSnapshot.sensorComparison.peakTimingLagMs.toFixed(1)} ms</strong></span>
+                  <span>·</span>
+                  <span>R²: <strong className="text-[#059669]">{activeSnapshot.sensorComparison.rSquared.toFixed(4)}</strong></span>
+                </div>
+              ) : (
+                <span className="text-[#92400E] font-sans text-[10px]">
+                  No time overlap on mapped channel ({activeReferenceSensor.columnMap.targetChannel}) — adjust Δt offset or channel.
+                </span>
+              )}
+            </div>
+          )}
+
+          {sensorImportError && (
+            <div className="text-[#DC2626] font-semibold text-[10px]">{sensorImportError}</div>
+          )}
+        </div>
+      )}
 
       {/* Regression Fit Compact Strip (only when curve fit is active) */}
       {(viewMode === 'single' || viewMode === 'overlay') && fitResult && fitType !== 'none' && (
@@ -2846,153 +4052,252 @@ export const PlotView: React.FC<PlotViewProps> = ({
                   </div>
                 </div>
                 {renderMetrologyHudStrip(panel1ErrorReport, 'panel1')}
-
-                <div className="flex-1 min-h-0">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <LineChart
-                      data={chartData}
-                      syncId="tracker-dual-sync"
-                      margin={{ top: 6, right: 16, left: 0, bottom: 2 }}
-                      onMouseMove={(e: any) => {
-                        const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
-                        if (pt?.stepKey) {
-                          setHoveredStepKey(pt.stepKey);
-                        }
-                      }}
-                      onMouseLeave={() => setHoveredStepKey(null)}
-                      onClick={(e: any) => {
-                        const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
-                        if (pt) {
-                          handleSelectPointOrFrame(pt);
-                        }
-                      }}
+                {isSensorMode && signedExtrema && (
+                  <div
+                    id="sensor-extrema-strip-panel1"
+                    className="min-h-[20px] bg-white border-b border-[#CBD5E1] px-2 py-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] font-mono tabular-nums text-[#334155] shrink-0"
+                  >
+                    <span>
+                      t₀: <strong className="text-[#0F172A]">{signedExtrema.firstVal?.toFixed(3)} {yUnit}</strong>
+                    </span>
+                    <span className="text-[#CBD5E1]">·</span>
+                    <span>
+                      Mean: <strong className="text-[#0F172A]">{signedExtrema.mean.toFixed(3)} {yUnit}</strong>
+                    </span>
+                    <span className="text-[#CBD5E1]">·</span>
+                    <button
+                      type="button"
+                      onClick={() => signedExtrema.maxPt && handleSelectPointOrFrame(signedExtrema.maxPt)}
+                      className="text-[#B91C1C] hover:underline font-semibold cursor-pointer"
+                      title="Click to jump playhead to Peak sample"
                     >
-                      <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                      <XAxis
-                        type="number"
-                        dataKey="xVal"
-                        domain={zoomDomainX || (varX !== 't' ? ['auto', 'auto'] : ['dataMin', 'dataMax'])}
-                        allowDataOverflow={Boolean(zoomDomainX)}
-                        allowDuplicatedCategory={false}
-                        stroke="#334155"
-                        fontSize={10}
-                        tickFormatter={(v) => Number(v).toFixed(2)}
-                      />
-                      <YAxis
-                        type="number"
-                        dataKey="ySigned"
-                        domain={zoomDomainY || ['auto', 'auto']}
-                        allowDataOverflow={Boolean(zoomDomainY)}
-                        stroke="#334155"
-                        fontSize={10}
-                        tickFormatter={(v) => Number(v).toFixed(2)}
-                        label={{
-                          value: ySignedLabel,
-                          angle: -90,
-                          position: 'insideLeft',
-                          offset: 10,
-                          fill: '#0f172a',
-                          fontSize: 10,
-                        }}
-                      />
-                      <ReferenceLine y={0} stroke="#64748b" strokeDasharray="4 2" strokeWidth={1} />
-                      {varX === 't' && useRelativeTime && (
-                        <ReferenceLine x={0} stroke="#dc2626" strokeDasharray="3 3" strokeWidth={1} />
-                      )}
-                      <Tooltip
-                        content={({ active, payload }) => {
-                          if (active && payload && payload.length) {
-                            const d = payload[0].payload as DerivedGraphPoint;
-                            return (
-                              <div className="bg-white border border-[#CBD5E1] rounded-[3px] p-1.5 text-[10px] font-mono tabular-nums text-[#0F172A] shadow-md">
-                                <div className="font-bold text-[#334155]">
-                                  {formatPointTooltipHeader(d)}
-                                </div>
-                                <div className="text-[#2563EB] font-bold">
-                                  Signed {varY.toUpperCase()}: {d.ySigned ?? 'GAP'} {yUnit}
-                                </div>
-                                {varX !== 't' && d.xErrorPct != null ? (
-                                  <div className="text-[#0F172A] font-semibold">
-                                    X_err: ±{d.xErrorPct.toFixed(2)}% | Y_err: ±{(d.errorPct ?? 0).toFixed(2)}% | Combined: ±{(d.errorPct ?? 0).toFixed(2)}%
+                      Peak: {signedExtrema.maxVal?.toFixed(3)} {yUnit} @ {signedExtrema.maxPt?.xVal?.toFixed(3)}
+                      {varX === 't' ? 's' : ''}
+                    </button>
+                    <span className="text-[#CBD5E1]">·</span>
+                    <button
+                      type="button"
+                      onClick={() => signedExtrema.minPt && handleSelectPointOrFrame(signedExtrema.minPt)}
+                      className="text-[#0369A1] hover:underline font-semibold cursor-pointer"
+                      title="Click to jump playhead to Minimum sample"
+                    >
+                      Min: {signedExtrema.minVal?.toFixed(3)} {yUnit} @ {signedExtrema.minPt?.xVal?.toFixed(3)}
+                      {varX === 't' ? 's' : ''}
+                    </button>
+                    <span className="text-[#CBD5E1]">·</span>
+                    <span>
+                      End: <strong className="text-[#0F172A]">{signedExtrema.lastVal?.toFixed(3)} {yUnit}</strong>
+                    </span>
+                  </div>
+                )}
+
+                <div className="relative flex-1 min-h-0">
+                  <MemoizedStaticTraceLayer
+                    traceRevision={staticTraceRevision}
+                    render={() => (
+                      <ResponsiveContainer width="100%" height="100%">
+                        <LineChart
+                          data={chartData}
+                          syncId="tracker-dual-sync"
+                          margin={{ top: isSensorMode ? 16 : 6, right: 20, left: 0, bottom: 2 }}
+                          onMouseMove={(e: any) => {
+                            const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                            if (pt?.stepKey) {
+                              setHoveredStepKey(pt.stepKey);
+                            }
+                          }}
+                          onMouseLeave={() => setHoveredStepKey(null)}
+                          onClick={(e: any) => {
+                            const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                            if (pt) {
+                              handleSelectPointOrFrame(pt);
+                            }
+                          }}
+                        >
+                          <CartesianGrid
+                            strokeDasharray={isSensorMode ? '2 2' : '3 3'}
+                            stroke={isSensorMode ? '#CBD5E1' : '#e2e8f0'}
+                          />
+                          <XAxis
+                            type="number"
+                            dataKey="xVal"
+                            domain={zoomDomainX || (varX !== 't' ? ['auto', 'auto'] : ['dataMin', 'dataMax'])}
+                            allowDataOverflow={Boolean(zoomDomainX)}
+                            allowDuplicatedCategory={false}
+                            stroke="#334155"
+                            fontSize={10}
+                            tickFormatter={(v) => Number(v).toFixed(2)}
+                          />
+                          <YAxis
+                            type="number"
+                            dataKey="ySigned"
+                            domain={zoomDomainY || ['auto', 'auto']}
+                            allowDataOverflow={Boolean(zoomDomainY)}
+                            stroke="#334155"
+                            fontSize={10}
+                            tickFormatter={(v) => Number(v).toFixed(2)}
+                            label={{
+                              value: ySignedLabel,
+                              angle: -90,
+                              position: 'insideLeft',
+                              offset: 10,
+                              fill: '#0f172a',
+                              fontSize: 10,
+                            }}
+                          />
+                          <ReferenceLine y={0} stroke="#64748b" strokeDasharray="4 2" strokeWidth={1} />
+                          {varX === 't' && useRelativeTime && (
+                            <ReferenceLine x={0} stroke="#dc2626" strokeDasharray="3 3" strokeWidth={1} />
+                          )}
+                          <Tooltip
+                            content={({ active, payload }) => {
+                              if (active && payload && payload.length) {
+                                const d = payload[0].payload as DerivedGraphPoint;
+                                return (
+                                  <div className="bg-white border border-[#CBD5E1] rounded-[3px] p-1.5 text-[10px] font-mono tabular-nums text-[#0F172A] shadow-md">
+                                    <div className="font-bold text-[#334155]">
+                                      {formatPointTooltipHeader(d)}
+                                    </div>
+                                    <div className="text-[#2563EB] font-bold">
+                                      Signed {varY.toUpperCase()}: {d.ySigned ?? 'GAP'} {yUnit}
+                                    </div>
+                                    {varX !== 't' && d.xErrorPct != null ? (
+                                      <div className="text-[#0F172A] font-semibold">
+                                        X_err: ±{d.xErrorPct.toFixed(2)}% | Y_err: ±{(d.errorPct ?? 0).toFixed(2)}% | Combined: ±{(d.errorPct ?? 0).toFixed(2)}%
+                                      </div>
+                                    ) : (
+                                      <div className="text-[#0F172A] font-semibold">
+                                        Error: ±{(d.errorPct ?? 0).toFixed(2)}% ({formatCompactAbsoluteError(d.ySigma ?? 0, yUnit)}) | Accuracy: {(d.accuracyPct ?? 100).toFixed(2)}%
+                                      </div>
+                                    )}
+                                    <div className="text-[#64748B]">
+                                      Status: {d.observationStatus}
+                                      {d.isOutlier2Sigma ? ' • >2σ Outlier' : ''}
+                                      {d.isReferenceT0 ? ' • Reference Origin t₀' : ''}
+                                    </div>
                                   </div>
-                                ) : (
-                                  <div className="text-[#0F172A] font-semibold">
-                                    Error: ±{(d.errorPct ?? 0).toFixed(2)}% ({formatCompactAbsoluteError(d.ySigma ?? 0, yUnit)}) | Accuracy: {(d.accuracyPct ?? 100).toFixed(2)}%
-                                  </div>
-                                )}
-                                <div className="text-[#64748B]">
-                                  Status: {d.observationStatus}
-                                  {d.isOutlier2Sigma ? ' • >2σ Outlier' : ''}
-                                  {d.isReferenceT0 ? ' • Reference Origin t₀' : ''}
-                                </div>
-                              </div>
-                            );
-                          }
-                          return null;
-                        }}
-                      />
-                      {showLegend && <Legend verticalAlign="top" height={18} wrapperStyle={{ fontSize: '10px' }} />}
-                      {showUncertaintyBand && (
-                        <>
+                                );
+                              }
+                              return null;
+                            }}
+                          />
+                          {showLegend && <Legend verticalAlign="top" height={18} wrapperStyle={{ fontSize: '10px' }} />}
+                          {showUncertaintyBand && (
+                            <>
+                              <Line
+                                type="linear"
+                                dataKey="ySignedUpper"
+                                name="+1σ Bound"
+                                stroke="#94a3b8"
+                                strokeWidth={1}
+                                strokeDasharray="3 3"
+                                dot={false}
+                                connectNulls={false}
+                                isAnimationActive={false}
+                              />
+                              <Line
+                                type="linear"
+                                dataKey="ySignedLower"
+                                name="-1σ Bound"
+                                stroke="#94a3b8"
+                                strokeWidth={1}
+                                strokeDasharray="3 3"
+                                dot={false}
+                                connectNulls={false}
+                                isAnimationActive={false}
+                              />
+                            </>
+                          )}
                           <Line
                             type="linear"
-                            dataKey="ySignedUpper"
-                            name="+1σ Bound"
-                            stroke="#94a3b8"
-                            strokeWidth={1}
-                            strokeDasharray="3 3"
-                            dot={false}
-                            connectNulls={false}
-                            isAnimationActive={false}
-                          />
-                          <Line
-                            type="linear"
-                            dataKey="ySignedLower"
-                            name="-1σ Bound"
-                            stroke="#94a3b8"
-                            strokeWidth={1}
-                            strokeDasharray="3 3"
-                            dot={false}
-                            connectNulls={false}
-                            isAnimationActive={false}
-                          />
-                        </>
-                      )}
-                      <Line
-                        type="linear"
-                        dataKey="ySigned"
-                        name={`Signed ${ySignedLabel}`}
-                        stroke={CHANNEL_COLORS[varY] || '#2563EB'}
-                        strokeWidth={2}
-                        connectNulls={false}
-                        dot={renderCustomDot(CHANNEL_COLORS[varY] || '#2563EB')}
-                        activeDot={{ r: 5, stroke: '#0f172a', strokeWidth: 1.5 }}
-                        isAnimationActive={false}
-                      />
-                      {referenceT0Point &&
-                        referenceT0Point.xVal !== null &&
-                        referenceT0Point.ySigned !== null && (
-                          <ReferenceDot
-                            x={referenceT0Point.xVal}
-                            y={referenceT0Point.ySigned}
-                            r={6}
-                            fill="#ffffff"
-                            stroke="#dc2626"
+                            dataKey="ySigned"
+                            name={`Signed ${ySignedLabel}`}
+                            stroke={CHANNEL_COLORS[varY] || '#2563EB'}
                             strokeWidth={2}
+                            connectNulls={false}
+                            dot={renderCustomDot(CHANNEL_COLORS[varY] || '#2563EB')}
+                            activeDot={{ r: 5, stroke: '#0f172a', strokeWidth: 1.5 }}
+                            isAnimationActive={false}
                           />
-                        )}
-                      {activePoint && activePoint.xVal !== null && activePoint.ySigned !== null && (
-                        <ReferenceDot
-                          x={activePoint.xVal}
-                          y={activePoint.ySigned}
-                          r={5}
-                          fill="#dc2626"
-                          stroke="#ffffff"
-                          strokeWidth={1.5}
-                        />
-                      )}
-                    </LineChart>
-                  </ResponsiveContainer>
+                          {referenceT0Point &&
+                            referenceT0Point.xVal !== null &&
+                            referenceT0Point.ySigned !== null && (
+                              <ReferenceDot
+                                x={referenceT0Point.xVal}
+                                y={referenceT0Point.ySigned}
+                                r={6}
+                                fill="#ffffff"
+                                stroke="#dc2626"
+                                strokeWidth={2}
+                              />
+                            )}
+                          {isSensorMode && signedExtrema && (
+                            <>
+                              <ReferenceLine
+                                y={signedExtrema.mean}
+                                stroke="#475569"
+                                strokeDasharray="5 3"
+                                strokeWidth={1.1}
+                                label={{
+                                  value: `MEAN ${signedExtrema.mean.toFixed(2)}`,
+                                  position: 'insideTopLeft',
+                                  fill: '#334155',
+                                  fontSize: 9,
+                                }}
+                              />
+                              {signedExtrema.maxPt &&
+                                signedExtrema.maxPt.xVal !== null &&
+                                signedExtrema.maxVal !== null && (
+                                  <ReferenceDot
+                                    x={signedExtrema.maxPt.xVal}
+                                    y={signedExtrema.maxVal}
+                                    r={4.5}
+                                    fill="#B91C1C"
+                                    stroke="#FFFFFF"
+                                    strokeWidth={1.5}
+                                    label={{
+                                      value: `PEAK ${signedExtrema.maxVal.toFixed(2)}`,
+                                      position: 'top',
+                                      fill: '#B91C1C',
+                                      fontSize: 9.5,
+                                      fontWeight: 700,
+                                    }}
+                                  />
+                                )}
+                              {signedExtrema.minPt &&
+                                signedExtrema.minPt.xVal !== null &&
+                                signedExtrema.minVal !== null &&
+                                signedExtrema.maxVal !== null &&
+                                Math.abs(signedExtrema.maxVal - signedExtrema.minVal) > 1e-6 && (
+                                  <ReferenceDot
+                                    x={signedExtrema.minPt.xVal}
+                                    y={signedExtrema.minVal}
+                                    r={4}
+                                    fill="#0369A1"
+                                    stroke="#FFFFFF"
+                                    strokeWidth={1.5}
+                                    label={{
+                                      value: `MIN ${signedExtrema.minVal.toFixed(2)}`,
+                                      position: 'bottom',
+                                      fill: '#0369A1',
+                                      fontSize: 9,
+                                      fontWeight: 700,
+                                    }}
+                                  />
+                                )}
+                            </>
+                          )}
+                        </LineChart>
+                      </ResponsiveContainer>
+                    )}
+                  />
+                  <PlotPlayheadOverlay
+                    xVal={activePoint?.xVal ?? null}
+                    yVal={activePoint?.ySigned ?? null}
+                    xDomain={effectiveDomainX}
+                    yDomain={signedDomainY}
+                    layoutKey={staticTraceRevision}
+                  />
                 </div>
               </div>
             )}
@@ -3109,155 +4414,224 @@ export const PlotView: React.FC<PlotViewProps> = ({
                   </div>
                 </div>
                 {renderMetrologyHudStrip(panel2ErrorReport, 'panel2')}
-
-                <div className="flex-1 min-h-0">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart
-                    data={chartData}
-                    syncId="tracker-dual-sync"
-                    margin={{ top: 8, right: 20, left: 0, bottom: 16 }}
-                    onMouseMove={(e: any) => {
-                      const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
-                      if (pt?.stepKey) {
-                        setHoveredStepKey(pt.stepKey);
-                      }
-                    }}
-                    onMouseLeave={() => setHoveredStepKey(null)}
-                    onClick={(e: any) => {
-                      const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
-                      if (pt) {
-                        handleSelectPointOrFrame(pt);
-                      }
-                    }}
-                  >
-                    <CartesianGrid strokeDasharray="3 3" stroke="#cbd5e1" />
-                      <XAxis
-                        type="number"
-                        dataKey="xVal"
-                        domain={zoomDomainX || (varX !== 't' ? ['auto', 'auto'] : ['dataMin', 'dataMax'])}
-                        allowDataOverflow={Boolean(zoomDomainX)}
-                        allowDuplicatedCategory={false}
-                        stroke="#0f172a"
-                        fontSize={10}
-                        tickFormatter={(v) => Number(v).toFixed(2)}
-                        label={{
-                          value: xLabel,
-                          position: 'insideBottom',
-                          offset: -10,
-                          fill: '#0f172a',
-                          fontSize: 10,
-                        }}
-                      />
-                      <YAxis
-                        type="number"
-                        dataKey="yPanel2Distance"
-                        domain={[0, 'auto']}
-                        stroke="#0f172a"
-                        fontSize={10}
-                        tickFormatter={(v) => Number(v).toFixed(2)}
-                        label={{
-                          value: yDistanceLabel,
-                          angle: -90,
-                          position: 'insideLeft',
-                          offset: 10,
-                          fill: '#0f172a',
-                          fontSize: 10,
-                        }}
-                      />
-                      <ReferenceLine y={0} stroke="#047857" strokeWidth={1} />
-                      {varX === 't' && useRelativeTime && (
-                        <ReferenceLine x={0} stroke="#dc2626" strokeDasharray="3 3" strokeWidth={1} />
-                      )}
-                      <Tooltip
-                        content={({ active, payload }) => {
-                          if (active && payload && payload.length) {
-                            const d = payload[0].payload as DerivedGraphPoint;
-                            return (
-                              <div className="bg-white border border-[#808080] rounded-[2px] p-1.5 text-[10px] font-mono tabular-nums text-black shadow-xs">
-                                <div className="font-bold text-slate-700">
-                                  {formatPointTooltipHeader(d)}
-                                </div>
-                                <div className="text-[#047857] font-bold">
-                                  {yDistanceLabel}: {d.yPanel2Distance ?? 'GAP'} {yUnit}
-                                </div>
-                                <div className="text-[#0F172A] font-semibold">
-                                  Error: ±{(d.panel2ErrorPct ?? 0).toFixed(2)}% ({formatCompactAbsoluteError(d.ySigma ?? 0, yUnit)}) | Accuracy: {(d.panel2AccuracyPct ?? 100).toFixed(2)}%
-                                </div>
-                                {!isRotationalChannel(varY) && (
-                                  <div className="text-slate-600">
-                                    |Δ{varY.toUpperCase()}|: {d.yAbs ?? '—'}m · D₃D: {d.d3d ?? '—'}m · L(t): {d.pathLength ?? '—'}m
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          }
-                          return null;
-                        }}
-                      />
-                      {showLegend && <Legend verticalAlign="top" height={20} wrapperStyle={{ fontSize: '10px' }} />}
-                      {showUncertaintyBand && (
+                {isSensorMode && distExtrema && distExtrema.maxPt && distExtrema.maxVal !== null && (
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 px-2 py-0.5 bg-[#F8FAFC] border-b border-[#E2E8F0] font-mono tabular-nums text-[9.5px] text-[#334155] shrink-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-bold text-[#0F172A]">SENSOR TRACE</span>
+                      <span>·</span>
+                      <span>
+                        Peak:{' '}
+                        <strong className="text-[#047857]">
+                          {distExtrema.maxVal.toFixed(3)} {yUnit}
+                        </strong>
+                        {distExtrema.maxPt.xVal !== null && (
+                          <>
+                            {' '}@{distExtrema.maxPt.xVal.toFixed(3)}
+                            {xUnit}
+                          </>
+                        )}
+                      </span>
+                      <span>·</span>
+                      <span>
+                        Mean: <strong className="text-[#0F172A]">{distExtrema.mean.toFixed(3)} {yUnit}</strong>
+                      </span>
+                      {distExtrema.firstVal !== null && (
                         <>
-                          <Line
-                            type="linear"
-                            dataKey="yDistUpper"
-                            name="+1σ Bound"
-                            stroke="#94a3b8"
-                            strokeWidth={1}
-                            strokeDasharray="3 3"
-                            dot={false}
-                            connectNulls={false}
-                            isAnimationActive={false}
-                          />
-                          <Line
-                            type="linear"
-                            dataKey="yDistLower"
-                            name="-1σ Bound"
-                            stroke="#94a3b8"
-                            strokeWidth={1}
-                            strokeDasharray="3 3"
-                            dot={false}
-                            connectNulls={false}
-                            isAnimationActive={false}
-                          />
+                          <span>·</span>
+                          <span>
+                            Start: <strong className="text-[#0F172A]">{distExtrema.firstVal.toFixed(3)}</strong>
+                          </span>
                         </>
                       )}
-                      <Line
-                        type="linear"
-                        dataKey="yPanel2Distance"
-                        name={`Distance ${yDistanceLabel}`}
-                        stroke="#047857"
-                        strokeWidth={2}
-                        connectNulls={false}
-                        dot={renderCustomDot('#047857')}
-                        activeDot={{ r: 5, stroke: '#0f172a', strokeWidth: 1.5 }}
-                        isAnimationActive={false}
-                      />
-                      {referenceT0Point &&
-                        referenceT0Point.xVal !== null &&
-                        referenceT0Point.yPanel2Distance !== null && (
-                          <ReferenceDot
-                            x={referenceT0Point.xVal}
-                            y={referenceT0Point.yPanel2Distance}
-                            r={6}
-                            fill="#ffffff"
-                            stroke="#dc2626"
-                            strokeWidth={2}
+                      {distExtrema.lastVal !== null && (
+                        <>
+                          <span>·</span>
+                          <span>
+                            End: <strong className="text-[#0F172A]">{distExtrema.lastVal.toFixed(3)}</strong>
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="relative flex-1 min-h-0">
+                  <MemoizedStaticTraceLayer
+                    traceRevision={staticTraceRevision}
+                    render={() => (
+                      <ResponsiveContainer width="100%" height="100%">
+                        <LineChart
+                          data={chartData}
+                          syncId="tracker-dual-sync"
+                          margin={{ top: 8, right: 20, left: 0, bottom: 16 }}
+                          onMouseMove={(e: any) => {
+                            const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                            if (pt?.stepKey) {
+                              setHoveredStepKey(pt.stepKey);
+                            }
+                          }}
+                          onMouseLeave={() => setHoveredStepKey(null)}
+                          onClick={(e: any) => {
+                            const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
+                            if (pt) {
+                              handleSelectPointOrFrame(pt);
+                            }
+                          }}
+                        >
+                          <CartesianGrid strokeDasharray="3 3" stroke="#cbd5e1" />
+                          <XAxis
+                            type="number"
+                            dataKey="xVal"
+                            domain={zoomDomainX || (varX !== 't' ? ['auto', 'auto'] : ['dataMin', 'dataMax'])}
+                            allowDataOverflow={Boolean(zoomDomainX)}
+                            allowDuplicatedCategory={false}
+                            stroke="#0f172a"
+                            fontSize={10}
+                            tickFormatter={(v) => Number(v).toFixed(2)}
+                            label={{
+                              value: xLabel,
+                              position: 'insideBottom',
+                              offset: -10,
+                              fill: '#0f172a',
+                              fontSize: 10,
+                            }}
                           />
-                        )}
-                      {activePoint &&
-                        activePoint.xVal !== null &&
-                        activePoint.yPanel2Distance !== null && (
-                          <ReferenceDot
-                            x={activePoint.xVal}
-                            y={activePoint.yPanel2Distance}
-                            r={5.5}
-                            fill="#dc2626"
-                            stroke="#ffffff"
-                            strokeWidth={1.5}
+                          <YAxis
+                            type="number"
+                            dataKey="yPanel2Distance"
+                            domain={[0, 'auto']}
+                            stroke="#0f172a"
+                            fontSize={10}
+                            tickFormatter={(v) => Number(v).toFixed(2)}
+                            label={{
+                              value: yDistanceLabel,
+                              angle: -90,
+                              position: 'insideLeft',
+                              offset: 10,
+                              fill: '#0f172a',
+                              fontSize: 10,
+                            }}
                           />
-                        )}
-                    </LineChart>
-                  </ResponsiveContainer>
+                          <ReferenceLine y={0} stroke="#047857" strokeWidth={1} />
+                          {varX === 't' && useRelativeTime && (
+                            <ReferenceLine x={0} stroke="#dc2626" strokeDasharray="3 3" strokeWidth={1} />
+                          )}
+                          <Tooltip
+                            content={({ active, payload }) => {
+                              if (active && payload && payload.length) {
+                                const d = payload[0].payload as DerivedGraphPoint;
+                                return (
+                                  <div className="bg-white border border-[#808080] rounded-[2px] p-1.5 text-[10px] font-mono tabular-nums text-black shadow-xs">
+                                    <div className="font-bold text-slate-700">
+                                      {formatPointTooltipHeader(d)}
+                                    </div>
+                                    <div className="text-[#047857] font-bold">
+                                      {yDistanceLabel}: {d.yPanel2Distance ?? 'GAP'} {yUnit}
+                                    </div>
+                                    <div className="text-[#0F172A] font-semibold">
+                                      Error: ±{(d.panel2ErrorPct ?? 0).toFixed(2)}% ({formatCompactAbsoluteError(d.ySigma ?? 0, yUnit)}) | Accuracy: {(d.panel2AccuracyPct ?? 100).toFixed(2)}%
+                                    </div>
+                                    {!isRotationalChannel(varY) && (
+                                      <div className="text-slate-600">
+                                        |Δ{varY.toUpperCase()}|: {d.yAbs ?? '—'}m · D₃D: {d.d3d ?? '—'}m · L(t): {d.pathLength ?? '—'}m
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              }
+                              return null;
+                            }}
+                          />
+                          {showLegend && <Legend verticalAlign="top" height={20} wrapperStyle={{ fontSize: '10px' }} />}
+                          {showUncertaintyBand && (
+                            <>
+                              <Line
+                                type="linear"
+                                dataKey="yDistUpper"
+                                name="+1σ Bound"
+                                stroke="#94a3b8"
+                                strokeWidth={1}
+                                strokeDasharray="3 3"
+                                dot={false}
+                                connectNulls={false}
+                                isAnimationActive={false}
+                              />
+                              <Line
+                                type="linear"
+                                dataKey="yDistLower"
+                                name="-1σ Bound"
+                                stroke="#94a3b8"
+                                strokeWidth={1}
+                                strokeDasharray="3 3"
+                                dot={false}
+                                connectNulls={false}
+                                isAnimationActive={false}
+                              />
+                            </>
+                          )}
+                          <Line
+                            type="linear"
+                            dataKey="yPanel2Distance"
+                            name={`Distance ${yDistanceLabel}`}
+                            stroke="#047857"
+                            strokeWidth={isSensorMode ? 1.85 : 2}
+                            connectNulls={false}
+                            dot={isSensorMode ? false : renderCustomDot('#047857')}
+                            activeDot={{ r: 5, stroke: '#0f172a', strokeWidth: 1.5 }}
+                            isAnimationActive={false}
+                          />
+                          {isSensorMode &&
+                            distExtrema &&
+                            distExtrema.maxPt &&
+                            distExtrema.maxPt.xVal !== null &&
+                            distExtrema.maxVal !== null && (
+                              <>
+                                <ReferenceLine
+                                  y={distExtrema.mean}
+                                  stroke="#64748B"
+                                  strokeDasharray="4 4"
+                                  strokeWidth={1}
+                                />
+                                <ReferenceDot
+                                  x={distExtrema.maxPt.xVal}
+                                  y={distExtrema.maxVal}
+                                  r={4.5}
+                                  fill="#047857"
+                                  stroke="#ffffff"
+                                  strokeWidth={1.5}
+                                  label={{
+                                    value: `PEAK ${distExtrema.maxVal.toFixed(2)}${yUnit ? ` ${yUnit}` : ''}`,
+                                    position: 'top',
+                                    fill: '#047857',
+                                    fontSize: 9,
+                                    fontWeight: 700,
+                                  }}
+                                />
+                              </>
+                            )}
+                          {referenceT0Point &&
+                            referenceT0Point.xVal !== null &&
+                            referenceT0Point.yPanel2Distance !== null && (
+                              <ReferenceDot
+                                x={referenceT0Point.xVal}
+                                y={referenceT0Point.yPanel2Distance}
+                                r={6}
+                                fill="#ffffff"
+                                stroke="#dc2626"
+                                strokeWidth={2}
+                              />
+                            )}
+                        </LineChart>
+                      </ResponsiveContainer>
+                    )}
+                  />
+                  <PlotPlayheadOverlay
+                    xVal={activePoint?.xVal ?? null}
+                    yVal={activePoint?.yPanel2Distance ?? null}
+                    xDomain={effectiveDomainX}
+                    yDomain={distDomainY}
+                    layoutKey={staticTraceRevision}
+                  />
                 </div>
               </div>
             )}
@@ -3834,15 +5208,518 @@ export const PlotView: React.FC<PlotViewProps> = ({
               );
             })}
           </div>
+        ) : viewMode === 'sensor-strip' ? (
+          /* ======================== FLIGHT-TEST ONBOARD SENSOR TELEMETRY STRIP (3-CHANNEL SYNCHRONIZED RECORDER) ======================== */
+          <div id="sensor-strip-container" className="h-full flex flex-col gap-1.5 min-h-0 overflow-hidden">
+            {/* Compact Top Sensor Recorder Header */}
+            <div className="bg-[#F8FAFC] border border-[#CBD5E1] px-2.5 py-1 flex flex-wrap items-center justify-between gap-2 text-[10.5px] font-mono tabular-nums text-[#0F172A] shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-sans font-bold text-[#0F172A]">
+                  Flight-Test Sensor Strip
+                </span>
+                <span className="text-[#CBD5E1]">·</span>
+                <span className="text-[#475569]">
+                  {relativeToOrigin ? `Origin Tare t₀=F#${effectiveT0Frame} (0,0)` : 'World Coordinates'}
+                </span>
+                <span className="text-[#CBD5E1]">·</span>
+                <span className="text-[#475569]">
+                  v(t₀)=0: <strong className="text-[#0F172A]">{releaseFromRestAtT0 ? 'ON' : 'OFF'}</strong>
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                {sensorStripData.peakSpeed && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectPointOrFrame(sensorStripData.peakSpeed!.frame)}
+                    className="text-[#0F766E] hover:underline font-semibold cursor-pointer"
+                    title="Jump to Peak Velocity frame"
+                  >
+                    Peak |v|: {sensorStripData.peakSpeed.v.toFixed(3)} m/s @ {sensorStripData.peakSpeed.t.toFixed(3)}s
+                  </button>
+                )}
+                {sensorStripData.meanSpeed !== null && (
+                  <>
+                    <span className="text-[#CBD5E1]">·</span>
+                    <span>
+                      Mean |v|: <strong>{sensorStripData.meanSpeed.toFixed(3)} m/s</strong>
+                    </span>
+                  </>
+                )}
+                {sensorStripData.peakAccel && sensorStripData.peakG !== null && (
+                  <>
+                    <span className="text-[#CBD5E1]">·</span>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectPointOrFrame(sensorStripData.peakAccel!.frame)}
+                      className="text-[#B91C1C] hover:underline font-semibold cursor-pointer"
+                      title="Jump to Peak Acceleration frame"
+                    >
+                      Peak |a|: {sensorStripData.peakAccel.v.toFixed(2)} m/s² ({sensorStripData.peakG.toFixed(2)} G)
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Channel 1: Displacement Trace (m) */}
+            <div className="flex-1 min-h-[82px] flex flex-col border border-[#CBD5E1] bg-white px-1.5 py-1">
+              <div className="flex items-center justify-between text-[10px] font-mono tabular-nums border-b border-[#E2E8F0] pb-0.5 mb-0.5 shrink-0">
+                <span className="font-sans font-bold text-[#1D4ED8]">
+                  CH1 · {sensorStripData.dispLabel} &amp; Net |Δr| (m)
+                </span>
+                {sensorStripData.peakDisp && (
+                  <span className="text-[#334155]">
+                    Peak: <strong>{sensorStripData.peakDisp.v.toFixed(4)} m</strong> @ {sensorStripData.peakDisp.t.toFixed(3)}s (F#{sensorStripData.peakDisp.frame})
+                  </span>
+                )}
+              </div>
+              <div className="relative flex-1 min-h-0">
+                <MemoizedStaticTraceLayer
+                  traceRevision={staticTraceRevision}
+                  render={() => (
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart
+                    data={sensorStripData.points}
+                    syncId="tracker-sensor-strip"
+                    margin={{ top: 10, right: 18, left: 0, bottom: 2 }}
+                    onClick={(e: any) => {
+                      const pt = e?.activePayload?.[0]?.payload;
+                      if (pt && typeof pt.frame === 'number') handleSelectPointOrFrame(pt.frame);
+                    }}
+                  >
+                    <CartesianGrid strokeDasharray="2 2" stroke="#CBD5E1" />
+                    <XAxis
+                      type="number"
+                      dataKey="t"
+                      domain={zoomDomainX || ['dataMin', 'dataMax']}
+                      allowDataOverflow={Boolean(zoomDomainX)}
+                      stroke="#334155"
+                      fontSize={9}
+                      tickFormatter={(v) => Number(v).toFixed(2)}
+                    />
+                    <YAxis
+                      type="number"
+                      stroke="#334155"
+                      fontSize={9}
+                      tickFormatter={(v) => Number(v).toFixed(2)}
+                      width={48}
+                    />
+                    <ReferenceLine y={0} stroke="#64748B" strokeWidth={1} />
+                    <Tooltip
+                      content={({ active, payload }) => {
+                        if (!active || !payload?.length) return null;
+                        const d = payload[0].payload;
+                        return (
+                          <div className="bg-white border border-[#94A3B8] p-1.5 text-[10px] font-mono tabular-nums text-[#0F172A] shadow-sm">
+                            <div className="font-bold">F#{d.frame} · t = {Number(d.t).toFixed(4)} s</div>
+                            <div className="text-[#1D4ED8]">Vertical: {d.dispVert?.toFixed(4)} m</div>
+                            <div className="text-[#475569]">Net |Δr|: {d.dispMag?.toFixed(4)} m</div>
+                            {d.sensorDisp != null && (
+                              <div className="text-[#A21CAF] font-bold">Ref Sensor: {d.sensorDisp.toFixed(4)} m</div>
+                            )}
+                          </div>
+                        );
+                      }}
+                    />
+                    {showRawOverlay && (
+                      <Line
+                        type="linear"
+                        dataKey="rawDispVert"
+                        name="Raw Vertical (m)"
+                        stroke="#94A3B8"
+                        strokeWidth={1.1}
+                        dot={false}
+                        isAnimationActive={false}
+                      />
+                    )}
+                    <Line
+                      type="linear"
+                      dataKey="dispVert"
+                      name={sensorStripData.dispLabel}
+                      stroke="#1D4ED8"
+                      strokeWidth={2}
+                      dot={{ r: 2, fill: '#1D4ED8' }}
+                      isAnimationActive={false}
+                    />
+                    <Line
+                      type="linear"
+                      dataKey="dispMag"
+                      name="Net |Δr| (m)"
+                      stroke="#64748B"
+                      strokeWidth={1.3}
+                      strokeDasharray="4 3"
+                      dot={false}
+                      isAnimationActive={false}
+                    />
+                    {activeReferenceSensor?.active && (
+                      <Line
+                        type="linear"
+                        dataKey="sensorDisp"
+                        name="Ref Sensor (m)"
+                        stroke="#C026D3"
+                        strokeWidth={1.8}
+                        strokeDasharray="5 3"
+                        dot={false}
+                        isAnimationActive={false}
+                      />
+                    )}
+                    {sensorStripData.peakDisp && (
+                      <ReferenceDot
+                        x={sensorStripData.peakDisp.t}
+                        y={sensorStripData.peakDisp.v}
+                        r={4.5}
+                        fill="#1D4ED8"
+                        stroke="#FFFFFF"
+                        strokeWidth={1.5}
+                        label={{
+                          value: `PEAK ${sensorStripData.peakDisp.v.toFixed(3)}m`,
+                          position: 'top',
+                          fill: '#1D4ED8',
+                          fontSize: 9,
+                          fontWeight: 700,
+                        }}
+                      />
+                    )}
+                  </LineChart>
+                </ResponsiveContainer>
+                  )}
+                />
+                <PlotPlayheadOverlay
+                  xVal={activePoint && activePoint.relTime != null ? (useRelativeTime ? activePoint.relTime : activePoint.rawTime ?? 0) : null}
+                  xDomain={sensorTimeDomainX}
+                  layoutKey={staticTraceRevision}
+                />
+              </div>
+            </div>
+
+            {/* Channel 2: Total / Resultant Velocity |v| (m/s) */}
+            <div className="flex-1 min-h-[82px] flex flex-col border border-[#CBD5E1] bg-white px-1.5 py-1">
+              <div className="flex items-center justify-between text-[10px] font-mono tabular-nums border-b border-[#E2E8F0] pb-0.5 mb-0.5 shrink-0">
+                <span className="font-sans font-bold text-[#0F766E]">
+                  CH2 · Resultant Speed |v| (m/s)
+                </span>
+                <span className="text-[#334155]">
+                  Mean: <strong>{sensorStripData.meanSpeed?.toFixed(3) ?? '—'} m/s</strong>
+                  {sensorStripData.peakSpeed && (
+                    <>
+                      {' '}· Peak: <strong className="text-[#B91C1C]">{sensorStripData.peakSpeed.v.toFixed(3)} m/s</strong> @ {sensorStripData.peakSpeed.t.toFixed(3)}s (F#{sensorStripData.peakSpeed.frame})
+                    </>
+                  )}
+                </span>
+              </div>
+              <div className="relative flex-1 min-h-0">
+                <MemoizedStaticTraceLayer
+                  traceRevision={staticTraceRevision}
+                  render={() => (
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart
+                    data={sensorStripData.points}
+                    syncId="tracker-sensor-strip"
+                    margin={{ top: 10, right: 18, left: 0, bottom: 2 }}
+                    onClick={(e: any) => {
+                      const pt = e?.activePayload?.[0]?.payload;
+                      if (pt && typeof pt.frame === 'number') handleSelectPointOrFrame(pt.frame);
+                    }}
+                  >
+                    <CartesianGrid strokeDasharray="2 2" stroke="#CBD5E1" />
+                    <XAxis
+                      type="number"
+                      dataKey="t"
+                      domain={zoomDomainX || ['dataMin', 'dataMax']}
+                      allowDataOverflow={Boolean(zoomDomainX)}
+                      stroke="#334155"
+                      fontSize={9}
+                      tickFormatter={(v) => Number(v).toFixed(2)}
+                    />
+                    <YAxis
+                      type="number"
+                      domain={[0, 'auto']}
+                      stroke="#334155"
+                      fontSize={9}
+                      tickFormatter={(v) => Number(v).toFixed(2)}
+                      width={48}
+                    />
+                    <ReferenceLine y={0} stroke="#64748B" strokeWidth={1} />
+                    {sensorStripData.meanSpeed !== null && (
+                      <ReferenceLine
+                        y={sensorStripData.meanSpeed}
+                        stroke="#475569"
+                        strokeDasharray="5 3"
+                        strokeWidth={1.1}
+                        label={{
+                          value: `MEAN ${sensorStripData.meanSpeed.toFixed(2)} m/s`,
+                          position: 'insideTopLeft',
+                          fill: '#334155',
+                          fontSize: 9,
+                        }}
+                      />
+                    )}
+                    <Tooltip
+                      content={({ active, payload }) => {
+                        if (!active || !payload?.length) return null;
+                        const d = payload[0].payload;
+                        return (
+                          <div className="bg-white border border-[#94A3B8] p-1.5 text-[10px] font-mono tabular-nums text-[#0F172A] shadow-sm">
+                            <div className="font-bold">F#{d.frame} · t = {Number(d.t).toFixed(4)} s</div>
+                            <div className="text-[#0F766E] font-bold">Speed |v|: {d.speed !== null ? `${d.speed.toFixed(3)} m/s` : '—'}</div>
+                            {d.sensorSpeed != null && (
+                              <div className="text-[#A21CAF] font-bold">Ref Sensor: {d.sensorSpeed.toFixed(3)} m/s</div>
+                            )}
+                          </div>
+                        );
+                      }}
+                    />
+                    {showRawOverlay && (
+                      <Line
+                        type="linear"
+                        dataKey="rawSpeed"
+                        name="Raw Speed |v| (m/s)"
+                        stroke="#94A3B8"
+                        strokeWidth={1.1}
+                        dot={false}
+                        isAnimationActive={false}
+                      />
+                    )}
+                    <Line
+                      type="linear"
+                      dataKey="speed"
+                      name="Total Speed |v| (m/s)"
+                      stroke="#0F766E"
+                      strokeWidth={2}
+                      dot={{ r: 2, fill: '#0F766E' }}
+                      isAnimationActive={false}
+                    />
+                    {activeReferenceSensor?.active && (
+                      <Line
+                        type="linear"
+                        dataKey="sensorSpeed"
+                        name="Ref Sensor (m/s)"
+                        stroke="#C026D3"
+                        strokeWidth={1.8}
+                        strokeDasharray="5 3"
+                        dot={false}
+                        isAnimationActive={false}
+                      />
+                    )}
+                    {sensorStripData.peakSpeed && (
+                      <ReferenceDot
+                        x={sensorStripData.peakSpeed.t}
+                        y={sensorStripData.peakSpeed.v}
+                        r={4.5}
+                        fill="#B91C1C"
+                        stroke="#FFFFFF"
+                        strokeWidth={1.5}
+                        label={{
+                          value: `PEAK ${sensorStripData.peakSpeed.v.toFixed(2)} m/s`,
+                          position: 'top',
+                          fill: '#B91C1C',
+                          fontSize: 9.5,
+                          fontWeight: 700,
+                        }}
+                      />
+                    )}
+                  </LineChart>
+                </ResponsiveContainer>
+                  )}
+                />
+                <PlotPlayheadOverlay
+                  xVal={activePoint && activePoint.relTime != null ? (useRelativeTime ? activePoint.relTime : activePoint.rawTime ?? 0) : null}
+                  xDomain={sensorTimeDomainX}
+                  layoutKey={staticTraceRevision}
+                />
+              </div>
+            </div>
+
+            {/* Channel 3: Acceleration |a| (m/s²) & 1g Reference */}
+            <div className="flex-1 min-h-[82px] flex flex-col border border-[#CBD5E1] bg-white px-1.5 py-1">
+              <div className="flex items-center justify-between text-[10px] font-mono tabular-nums border-b border-[#E2E8F0] pb-0.5 mb-0.5 shrink-0">
+                <span className="font-sans font-bold text-[#B91C1C]">
+                  CH3 · Resultant Acceleration |a| (m/s²) · 1g Ref (9.81 m/s²)
+                </span>
+                {sensorStripData.peakAccel && sensorStripData.peakG !== null && (
+                  <span className="text-[#334155]">
+                    Peak: <strong className="text-[#B91C1C]">{sensorStripData.peakAccel.v.toFixed(2)} m/s² ({sensorStripData.peakG.toFixed(2)} G)</strong> @ {sensorStripData.peakAccel.t.toFixed(3)}s (F#{sensorStripData.peakAccel.frame})
+                  </span>
+                )}
+              </div>
+              <div className="relative flex-1 min-h-0">
+                <MemoizedStaticTraceLayer
+                  traceRevision={staticTraceRevision}
+                  render={() => (
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart
+                    data={sensorStripData.points}
+                    syncId="tracker-sensor-strip"
+                    margin={{ top: 10, right: 18, left: 0, bottom: 12 }}
+                    onClick={(e: any) => {
+                      const pt = e?.activePayload?.[0]?.payload;
+                      if (pt && typeof pt.frame === 'number') handleSelectPointOrFrame(pt.frame);
+                    }}
+                  >
+                    <CartesianGrid strokeDasharray="2 2" stroke="#CBD5E1" />
+                    <XAxis
+                      type="number"
+                      dataKey="t"
+                      domain={zoomDomainX || ['dataMin', 'dataMax']}
+                      allowDataOverflow={Boolean(zoomDomainX)}
+                      stroke="#334155"
+                      fontSize={9}
+                      tickFormatter={(v) => Number(v).toFixed(2)}
+                      label={{
+                        value: useRelativeTime ? 'Elapsed Time Δt from t₀ (s)' : 'Physical Time t (s)',
+                        position: 'insideBottom',
+                        offset: -8,
+                        fill: '#334155',
+                        fontSize: 9.5,
+                      }}
+                    />
+                    <YAxis
+                      type="number"
+                      domain={[0, 'auto']}
+                      stroke="#334155"
+                      fontSize={9}
+                      tickFormatter={(v) => Number(v).toFixed(1)}
+                      width={48}
+                    />
+                    <ReferenceLine y={0} stroke="#64748B" strokeWidth={1} />
+                    <ReferenceLine
+                      y={9.80665}
+                      stroke="#0369A1"
+                      strokeDasharray="4 3"
+                      strokeWidth={1.1}
+                      label={{
+                        value: '1g (9.81)',
+                        position: 'insideTopRight',
+                        fill: '#0369A1',
+                        fontSize: 9,
+                      }}
+                    />
+                    <Tooltip
+                      content={({ active, payload }) => {
+                        if (!active || !payload?.length) return null;
+                        const d = payload[0].payload;
+                        return (
+                          <div className="bg-white border border-[#94A3B8] p-1.5 text-[10px] font-mono tabular-nums text-[#0F172A] shadow-sm">
+                            <div className="font-bold">F#{d.frame} · t = {Number(d.t).toFixed(4)} s</div>
+                            <div className="text-[#B91C1C] font-bold">
+                              |a|: {d.accel !== null ? `${d.accel.toFixed(2)} m/s² (${d.gForce?.toFixed(2)} G)` : '—'}
+                            </div>
+                            {d.sensorAccel != null && (
+                              <div className="text-[#A21CAF] font-bold">Ref Sensor: {d.sensorAccel.toFixed(2)} m/s²</div>
+                            )}
+                          </div>
+                        );
+                      }}
+                    />
+                    {showRawOverlay && (
+                      <Line
+                        type="linear"
+                        dataKey="rawAccel"
+                        name="Raw |a| (m/s²)"
+                        stroke="#94A3B8"
+                        strokeWidth={1.1}
+                        dot={false}
+                        isAnimationActive={false}
+                      />
+                    )}
+                    <Line
+                      type="linear"
+                      dataKey="accel"
+                      name="Resultant |a| (m/s²)"
+                      stroke="#B91C1C"
+                      strokeWidth={2}
+                      dot={{ r: 2, fill: '#B91C1C' }}
+                      isAnimationActive={false}
+                    />
+                    {activeReferenceSensor?.active && (
+                      <Line
+                        type="linear"
+                        dataKey="sensorAccel"
+                        name="Ref Sensor (m/s²)"
+                        stroke="#C026D3"
+                        strokeWidth={1.8}
+                        strokeDasharray="5 3"
+                        dot={false}
+                        isAnimationActive={false}
+                      />
+                    )}
+                    {sensorStripData.peakAccel && (
+                      <ReferenceDot
+                        x={sensorStripData.peakAccel.t}
+                        y={sensorStripData.peakAccel.v}
+                        r={4.5}
+                        fill="#B91C1C"
+                        stroke="#FFFFFF"
+                        strokeWidth={1.5}
+                        label={{
+                          value: `PEAK ${sensorStripData.peakAccel.v.toFixed(1)}`,
+                          position: 'top',
+                          fill: '#B91C1C',
+                          fontSize: 9.5,
+                          fontWeight: 700,
+                        }}
+                      />
+                    )}
+                  </LineChart>
+                </ResponsiveContainer>
+                  )}
+                />
+                <PlotPlayheadOverlay
+                  xVal={activePoint && activePoint.relTime != null ? (useRelativeTime ? activePoint.relTime : activePoint.rawTime ?? 0) : null}
+                  xDomain={sensorTimeDomainX}
+                  layoutKey={staticTraceRevision}
+                />
+              </div>
+            </div>
+          </div>
         ) : (
           /* ======================== SINGLE HIGH-RESOLUTION CONFIGURABLE PLOT ======================== */
           <div id="single-panel-container" className="h-full flex flex-col border border-[#CBD5E1] rounded-[3px] bg-white overflow-hidden">
             {renderMetrologyHudStrip(panel1ErrorReport, 'panel1')}
-            <div className="flex-1 min-h-0">
+            {isSensorMode && activeExtrema && (
+              <div
+                id="sensor-extrema-strip-single"
+                className="min-h-[20px] bg-white border-b border-[#CBD5E1] px-2 py-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] font-mono tabular-nums text-[#334155] shrink-0"
+              >
+                <span>
+                  t₀: <strong className="text-[#0F172A]">{activeExtrema.firstVal?.toFixed(3)} {yUnit}</strong>
+                </span>
+                <span className="text-[#CBD5E1]">·</span>
+                <span>
+                  Mean: <strong className="text-[#0F172A]">{activeExtrema.mean.toFixed(3)} {yUnit}</strong>
+                </span>
+                <span className="text-[#CBD5E1]">·</span>
+                <button
+                  type="button"
+                  onClick={() => activeExtrema.maxPt && handleSelectPointOrFrame(activeExtrema.maxPt)}
+                  className="text-[#B91C1C] hover:underline font-semibold cursor-pointer"
+                >
+                  Peak: {activeExtrema.maxVal?.toFixed(3)} {yUnit} @ {activeExtrema.maxPt?.xVal?.toFixed(3)}
+                  {varX === 't' ? 's' : ''}
+                </button>
+                <span className="text-[#CBD5E1]">·</span>
+                <button
+                  type="button"
+                  onClick={() => activeExtrema.minPt && handleSelectPointOrFrame(activeExtrema.minPt)}
+                  className="text-[#0369A1] hover:underline font-semibold cursor-pointer"
+                >
+                  Min: {activeExtrema.minVal?.toFixed(3)} {yUnit} @ {activeExtrema.minPt?.xVal?.toFixed(3)}
+                  {varX === 't' ? 's' : ''}
+                </button>
+                <span className="text-[#CBD5E1]">·</span>
+                <span>
+                  End: <strong className="text-[#0F172A]">{activeExtrema.lastVal?.toFixed(3)} {yUnit}</strong>
+                </span>
+              </div>
+            )}
+            <div className="relative flex-1 min-h-0">
+              <MemoizedStaticTraceLayer
+                traceRevision={staticTraceRevision}
+                render={() => (
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart
                   data={chartData}
-                  margin={{ top: 12, right: 20, left: 0, bottom: 20 }}
+                  margin={{ top: isSensorMode ? 18 : 12, right: 22, left: 0, bottom: 20 }}
                   onMouseMove={(e: any) => {
                     const pt = e?.activePayload?.[0]?.payload as DerivedGraphPoint | undefined;
                     if (pt?.stepKey) {
@@ -3857,7 +5734,10 @@ export const PlotView: React.FC<PlotViewProps> = ({
                     }
                   }}
                 >
-                  <CartesianGrid strokeDasharray="3 3" stroke="#cccccc" />
+                  <CartesianGrid
+                    strokeDasharray={isSensorMode ? '2 2' : '3 3'}
+                    stroke={isSensorMode ? '#CBD5E1' : '#cccccc'}
+                  />
                   <XAxis
                     type="number"
                     dataKey="xVal"
@@ -3899,6 +5779,20 @@ export const PlotView: React.FC<PlotViewProps> = ({
                     }}
                   />
                   <ReferenceLine y={0} stroke="#64748b" strokeDasharray="4 2" />
+                  {isSensorMode && activeExtrema && (
+                    <ReferenceLine
+                      y={activeExtrema.mean}
+                      stroke="#475569"
+                      strokeDasharray="5 3"
+                      strokeWidth={1.2}
+                      label={{
+                        value: `MEAN ${activeExtrema.mean.toFixed(2)} ${yUnit}`,
+                        position: 'insideTopLeft',
+                        fill: '#334155',
+                        fontSize: 9.5,
+                      }}
+                    />
+                  )}
                   <Tooltip
                     content={({ active, payload }) => {
                       if (active && payload && payload.length) {
@@ -3972,17 +5866,112 @@ export const PlotView: React.FC<PlotViewProps> = ({
                       isAnimationActive={false}
                     />
                   )}
+                  {!isNormalizedMode && (varY === 'a' || varY === 'ax' || varY === 'ay' || varY === 'az') && (
+                    <>
+                      <ReferenceLine
+                        y={STANDARD_GRAVITY_MPS2}
+                        stroke="#0369A1"
+                        strokeDasharray="4 3"
+                        strokeWidth={1}
+                        label={{ value: '+1g', position: 'insideTopRight', fill: '#0369A1', fontSize: 9 }}
+                      />
+                      <ReferenceLine
+                        y={-STANDARD_GRAVITY_MPS2}
+                        stroke="#0369A1"
+                        strokeDasharray="4 3"
+                        strokeWidth={1}
+                        label={{ value: '-1g', position: 'insideBottomRight', fill: '#0369A1', fontSize: 9 }}
+                      />
+                    </>
+                  )}
+                  {!isNormalizedMode && varY === 'gForce' && (
+                    <ReferenceLine
+                      y={1.0}
+                      stroke="#0369A1"
+                      strokeDasharray="4 3"
+                      strokeWidth={1}
+                      label={{ value: '1.0g', position: 'insideTopRight', fill: '#0369A1', fontSize: 9 }}
+                    />
+                  )}
+                  {showRawOverlay && activeSnapshot && activeSnapshot.filter.filterType !== 'raw' && (
+                    <Line
+                      type="linear"
+                      dataKey="yPlotRaw"
+                      stroke="#94A3B8"
+                      strokeWidth={1.2}
+                      dot={false}
+                      connectNulls={false}
+                      name="Unfiltered Raw"
+                      isAnimationActive={false}
+                    />
+                  )}
+                  {activeReferenceSensor?.active && activeReferenceSensor.columnMap.targetChannel === varY && varX === 't' && (
+                    <Line
+                      type="linear"
+                      dataKey="yPlotSensor"
+                      stroke="#C026D3"
+                      strokeWidth={2}
+                      strokeDasharray="5 3"
+                      dot={false}
+                      connectNulls={false}
+                      name={`Ref Sensor (${activeReferenceSensor.name})`}
+                      isAnimationActive={false}
+                    />
+                  )}
                   <Line
                     type="linear"
-                    dataKey="yActive"
+                    dataKey={isNormalizedMode ? 'yPlotActive' : 'yActive'}
                     stroke={CHANNEL_COLORS[varY] || activeTrack?.color || '#1e3a5f'}
                     strokeWidth={2}
                     connectNulls={false}
                     dot={renderCustomDot(CHANNEL_COLORS[varY] || activeTrack?.color || '#1e3a5f')}
                     activeDot={{ r: 5.5, stroke: '#1e3a5f', strokeWidth: 2 }}
-                    name={yActiveLabel}
+                    name={
+                      isNormalizedMode
+                        ? `${yActiveLabel} (${normalizedScaleMode === 'pct_peak' ? '% peak' : '0–1'})`
+                        : yActiveLabel
+                    }
                     isAnimationActive={false}
                   />
+                  {isSensorMode && activeExtrema?.maxPt && activeExtrema.maxPt.xVal !== null && activeExtrema.maxVal !== null && (
+                    <ReferenceDot
+                      x={activeExtrema.maxPt.xVal}
+                      y={activeExtrema.maxVal}
+                      r={5}
+                      fill="#B91C1C"
+                      stroke="#FFFFFF"
+                      strokeWidth={1.5}
+                      label={{
+                        value: `PEAK ${activeExtrema.maxVal.toFixed(2)} ${yUnit}`,
+                        position: 'top',
+                        fill: '#B91C1C',
+                        fontSize: 10,
+                        fontWeight: 700,
+                      }}
+                    />
+                  )}
+                  {isSensorMode &&
+                    activeExtrema?.minPt &&
+                    activeExtrema.minPt.xVal !== null &&
+                    activeExtrema.minVal !== null &&
+                    activeExtrema.maxVal !== null &&
+                    Math.abs(activeExtrema.maxVal - activeExtrema.minVal) > 1e-6 && (
+                      <ReferenceDot
+                        x={activeExtrema.minPt.xVal}
+                        y={activeExtrema.minVal}
+                        r={4.5}
+                        fill="#0369A1"
+                        stroke="#FFFFFF"
+                        strokeWidth={1.5}
+                        label={{
+                          value: `MIN ${activeExtrema.minVal.toFixed(2)} ${yUnit}`,
+                          position: 'bottom',
+                          fill: '#0369A1',
+                          fontSize: 9.5,
+                          fontWeight: 700,
+                        }}
+                      />
+                    )}
                   {referenceT0Point &&
                     referenceT0Point.xVal !== null &&
                     referenceT0Point.yActive !== null && (
@@ -3995,18 +5984,18 @@ export const PlotView: React.FC<PlotViewProps> = ({
                         strokeWidth={2}
                       />
                     )}
-                  {activePoint && activePoint.xVal !== null && activePoint.yActive !== null && (
-                    <ReferenceDot
-                      x={activePoint.xVal}
-                      y={activePoint.yActive}
-                      r={6}
-                      fill="#b91c1c"
-                      stroke="#ffffff"
-                      strokeWidth={1.5}
-                    />
-                  )}
                 </LineChart>
               </ResponsiveContainer>
+                )}
+              />
+              <PlotPlayheadOverlay
+                xVal={activePoint?.xVal ?? null}
+                yVal={isNormalizedMode ? (activePoint?.yPlotActive ?? null) : (activePoint?.yActive ?? null)}
+                xDomain={effectiveDomainX}
+                yDomain={activeDomainY}
+                layoutKey={staticTraceRevision}
+                dotColor="#B91C1C"
+              />
             </div>
           </div>
         )}
@@ -4032,4 +6021,5 @@ export const PlotView: React.FC<PlotViewProps> = ({
       )}
     </div>
   );
-};
+});
+PlotView.displayName = 'PlotView';

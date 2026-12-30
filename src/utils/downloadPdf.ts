@@ -154,7 +154,7 @@ export async function downloadUserManualPDF(): Promise<void> {
     let curY = height - 92;
 
     // Sub-header Badges
-    page1.drawText('Open Source Physics (OSP) Standard  •  Sub-Pixel Motion Tracking  •  High-Speed Optical Ballistics', {
+    page1.drawText('Optical Range Metrology Standard  •  Sub-Pixel Motion Tracking  •  High-Speed Optical Ballistics', {
       x: 36,
       y: curY,
       size: 8,
@@ -540,7 +540,7 @@ export async function downloadUserManualPDF(): Promise<void> {
       '  sensors with nanosecond (ns) pulse exposure and sub-pixel optical contrast compensation.',
       '• NAC Memrecam & iX Cameras: High-G shock-rated defense flight line cameras for projectile and shockwave tracking.',
       '• Supported Codecs & Containers: Direct hardware-accelerated playback of MP4 (H.264/AVC, H.265/HEVC), WebM (VP8/VP9/AV1),',
-      '  AVI, MKV, QuickTime MOV, MTS AVCHD, uncompressed TIFF/BMP/PNG bursts, and Open Source Physics TRZ archives.',
+      '  AVI, MKV, QuickTime MOV, MTS AVCHD, uncompressed TIFF/BMP/PNG bursts, and standard TRZ/TRK experiment archives.',
     ];
     for (const c of p3Cameras) {
       page3.drawText(c, { x: 36, y: p3Y, size: 8, font: fontRegular, color: cDark });
@@ -627,7 +627,7 @@ export async function downloadUserManualPDF(): Promise<void> {
       { x: 48, y: p3Y - 29, size: 7.5, font: fontRegular, color: cDark }
     );
     page3.drawText(
-      'Open Source Physics (OSP) Tracker Project  •  ISO/IEC Software Quality Standards  •  Local Workstation Edition',
+      'Indigenous Optical Trajectory Workstation  •  ISO/IEC Software Quality Standards  •  Air-Gapped Desktop Edition',
       { x: 48, y: p3Y - 44, size: 7.5, font: fontBold, color: cEmerald }
     );
 

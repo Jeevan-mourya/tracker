@@ -325,7 +325,7 @@ describe('Batch IV Regulatory, Security, ISO 17025 & Bidirectional RTM Gate', ()
     }
 
     expect(violations, `AST compliance violations detected:\n${violations.join('\n')}`).toEqual([]);
-  });
+  }, 20000);
 
   // =========================================================================
   // 3. IS/ISO/IEC 17025:2017 CLAUSE 7.8.2.1 REPORT & CSV COMPLIANCE

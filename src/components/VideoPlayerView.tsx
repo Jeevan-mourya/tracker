@@ -25,6 +25,13 @@ import {
 } from 'lucide-react';
 import { ACCEPTED_VIDEO_ACCEPT_STRING, normalizeVideoUrl } from '../utils/videoFormats';
 import { formatHighSpeedTime } from '../utils/highSpeedCameras';
+import {
+  formatContainerFpsSourceBadge,
+  formatFpsDisplay,
+  resolveEffectiveCaptureFps,
+  resolveEffectiveContainerFps,
+  resolveFrameSeekTimeSec,
+} from '../utils/videoFramerateProbe';
 import type { ReportSnapshotItem } from '../utils/reportNarrativeBuilder';
 import {
   drawDetachedVideoFrameToContext,
@@ -33,6 +40,13 @@ import {
 
 import { FormatsModalTab } from './SupportedFormatsModal';
 import { mediaDiagnostics } from '../utils/mediaDiagnostics';
+import {
+  advancePlaybackTick,
+  beginPlaybackSession,
+  createPlaybackMachineState,
+  shouldPerformImperativeVideoSeek,
+  type PlaybackMachineState,
+} from '../utils/playbackEngine';
 import {
   CodecDiagnosticNotice,
   DisplayToneMapConfig,
@@ -44,6 +58,7 @@ import { createLinearToneMap } from '../video/rawToneMapper';
 import { CodecDiagnosticCard } from './CodecDiagnosticCard';
 import { RawToneMapPopover } from './RawToneMapPopover';
 import { PhotronMrawSidecarCard } from './PhotronMrawSidecarCard';
+import { TimingProofPopover } from './TimingProofPopover';
 
 interface VideoPlayerViewProps {
   videoUrl: string;
@@ -89,6 +104,7 @@ interface VideoPlayerViewProps {
   onRegisterSnapshotGetter?: (getter: () => string | null) => void;
   onRegisterBatchFrameExtractor?: (extractor: (frameIndex: number) => Promise<string | null>) => void;
   onSnapToReport?: (snap: Omit<ReportSnapshotItem, 'id' | 'included' | 'layout'>) => void;
+  onPlayingChange?: (playing: boolean) => void;
 }
 
 type DragTarget =
@@ -143,6 +159,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
   onRegisterSnapshotGetter,
   onRegisterBatchFrameExtractor,
   onSnapToReport,
+  onPlayingChange,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -155,7 +172,17 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1.0);
   const [isLooping, setIsLooping] = useState<boolean>(true);
+  const isPlayingRef = useRef<boolean>(false);
+  const currentFrameRef = useRef<number>(currentFrame);
+  currentFrameRef.current = currentFrame;
   const lastReportedFrameRef = useRef<number>(currentFrame);
+  const lastPlaybackTimeRef = useRef<number>(0);
+  const seekNonceRef = useRef<number>(0);
+  const lastHandledSeekNonceRef = useRef<number>(0);
+  const playAttemptIdRef = useRef<number>(0);
+  const spaceUsedForPanRef = useRef<boolean>(false);
+  const handleTogglePlayRef = useRef<() => void>(() => {});
+  const playbackMachineRef = useRef<PlaybackMachineState>(createPlaybackMachineState(currentFrame));
   const [mouseCoord, setMouseCoord] = useState<{ px: number; py: number; x: number; y: number } | null>(null);
   const [dragTarget, setDragTarget] = useState<DragTarget>(null);
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>({ width: 640, height: 480 });
@@ -176,6 +203,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     () => (aviLoader?.supportsToneMapping && aviLoader.getToneMap ? aviLoader.getToneMap() : null)
   );
   const [toneMapVersion, setToneMapVersion] = useState<number>(0);
+  const [isTimingProofOpen, setIsTimingProofOpen] = useState<boolean>(false);
 
   useEffect(() => {
     if (aviLoader?.supportsToneMapping && aviLoader.getToneMap) {
@@ -273,8 +301,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
           }
         }
       } else if (!isSynthetic && videoUrl) {
-        const playbackContainerFps =
-          clip.playbackFps || (clip.fps > 240 ? 30 : Math.max(1, clip.fps));
+        const playbackContainerFps = resolveEffectiveContainerFps(clip);
         drewBase = await drawDetachedVideoFrameToContext({
           videoUrl: normalizeVideoUrl(videoUrl),
           targetFrame,
@@ -420,14 +447,27 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     };
   }, [resetZoomAndPan]);
 
-  // Monitor Shift, Space, and 'F' (Fit to Viewport) keys
+  // Monitor Shift, Space (tap = Play/Pause, Space+Drag = Pan), and 'F' (Fit to Viewport) keys
   useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      return (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target.isContentEditable
+      );
+    };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Shift') setIsShiftPressed(true);
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) {
+      if (isEditableTarget(e.target)) {
         return;
       }
       if (e.code === 'Space') {
+        e.preventDefault();
+        if (!e.repeat) {
+          spaceUsedForPanRef.current = false;
+        }
         setIsSpacePressed(true);
       }
       if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'f') {
@@ -437,7 +477,14 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     };
     const handleKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'Shift') setIsShiftPressed(false);
-      if (e.code === 'Space') setIsSpacePressed(false);
+      if (e.code === 'Space') {
+        setIsSpacePressed(false);
+        if (!isEditableTarget(e.target) && !spaceUsedForPanRef.current) {
+          e.preventDefault();
+          handleTogglePlayRef.current();
+        }
+        spaceUsedForPanRef.current = false;
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
@@ -486,159 +533,337 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
   const activeTrack = tracks.find((t) => t.id === activeTrackId) || tracks[0];
   const activeStep = activeTrack?.steps.find((s) => s.frame === currentFrame);
 
-  // Physical time calculations (uses exact GIF89a monotonic timestamps when available)
+  // Physical time calculations (uses exact GIF89a monotonic timestamps when available, else Capture FPS)
+  const effectiveCaptureFps = resolveEffectiveCaptureFps(clip);
   const currentTime =
     isChunkedAvi && aviLoader?.getFrameTimestampSec && aviLoader.sourceKind === 'gif'
       ? (clip.startTime ?? 0) + aviLoader.getFrameTimestampSec(currentFrame)
-      : (clip.startTime ?? 0) + (currentFrame - clip.startFrame) * (1 / Math.max(0.001, clip.fps));
+      : (clip.startTime ?? 0) + (currentFrame - clip.startFrame) * (1 / Math.max(0.001, effectiveCaptureFps));
 
-  // Container playback fps (for seeking MP4/AVI files that were recorded at 1,000-100,000 fps but packaged at 30/60 fps)
-  const containerFps = clip.playbackFps || (clip.fps > 240 ? 30 : Math.max(1, clip.fps));
+  // Container playback fps (governs video stepping/seeking independently of Capture FPS)
+  const containerFps = resolveEffectiveContainerFps(clip);
 
-  // Authoritative Play/Pause Toggle
+  // Live mutable config ref so playback loops NEVER tear down on frame/rate/loop updates
+  const playbackCfgRef = useRef({
+    startFrame: clip.startFrame,
+    endFrame: clip.endFrame,
+    stepSize: clip.stepSize,
+    containerFps,
+    playbackRate,
+    isLooping,
+    frameTimestampsSec: clip.frameTimestampsSec,
+    onFrameChange,
+  });
+  playbackCfgRef.current = {
+    startFrame: clip.startFrame,
+    endFrame: clip.endFrame,
+    stepSize: clip.stepSize,
+    containerFps,
+    playbackRate,
+    isLooping,
+    frameTimestampsSec: clip.frameTimestampsSec,
+    onFrameChange,
+  };
+
+  // Notify parent workstation of active playback state (suspends idle auto-save & table auto-scroll)
+  useEffect(() => {
+    onPlayingChange?.(isPlaying);
+  }, [isPlaying, onPlayingChange]);
+
+  useEffect(() => {
+    return () => {
+      isPlayingRef.current = false;
+      playbackMachineRef.current.isPlaying = false;
+      playbackMachineRef.current.mode = 'idle';
+      onPlayingChange?.(false);
+    };
+  }, [onPlayingChange]);
+
+  // Explicit user-initiated seek helper (strictly separated from Active Playback Clock)
+  const stopPlaybackAndUserSeek = useCallback(
+    (targetFrame: number) => {
+      const clamped = Math.min(
+        Math.max(clip.startFrame, clip.endFrame),
+        Math.max(clip.startFrame, Math.round(targetFrame))
+      );
+      playAttemptIdRef.current += 1;
+      isPlayingRef.current = false;
+      playbackMachineRef.current.isPlaying = false;
+      playbackMachineRef.current.mode = 'idle';
+      playbackMachineRef.current.currentFrame = clamped;
+      playbackMachineRef.current.lastReportedFrame = clamped;
+      const video = videoRef.current;
+      if (video && !video.paused) {
+        video.pause();
+      }
+      setIsPlaying(false);
+      mediaDiagnostics.stopInvariantTracking('primary');
+      seekNonceRef.current += 1;
+      onFrameChange(clamped);
+    },
+    [clip.startFrame, clip.endFrame, onFrameChange]
+  );
+
+  // Authoritative Play/Pause Toggle (zero seek-vs-play tug-of-war, EOF auto-rewind, stall fallback)
   const handleTogglePlay = useCallback(() => {
     if (isSingleFrameSource) {
+      isPlayingRef.current = false;
+      playbackMachineRef.current.isPlaying = false;
       setIsPlaying(false);
       return;
     }
+
     const video = videoRef.current;
-    if (!isSynthetic && !isChunkedAvi && video) {
-      if (isPlaying) {
+    const isRealNativeVideo = !isSynthetic && !isChunkedAvi && Boolean(video);
+
+    if (isPlayingRef.current) {
+      playAttemptIdRef.current += 1;
+      isPlayingRef.current = false;
+      playbackMachineRef.current.isPlaying = false;
+      playbackMachineRef.current.mode = 'idle';
+      if (video && !video.paused) {
         video.pause();
-        setIsPlaying(false);
-        mediaDiagnostics.stopInvariantTracking('primary');
+      }
+      setIsPlaying(false);
+      mediaDiagnostics.stopInvariantTracking('primary');
+      if (video) {
         mediaDiagnostics.logEvent('primary', 'pause', video);
-      } else {
+      }
+      return;
+    }
+
+    const attemptId = ++playAttemptIdRef.current;
+    const nowMs = performance.now();
+    playbackMachineRef.current.currentFrame = currentFrameRef.current;
+    playbackMachineRef.current.lastReportedFrame = currentFrameRef.current;
+
+    const session = beginPlaybackSession(
+      playbackMachineRef.current,
+      {
+        startFrame: clip.startFrame,
+        endFrame: clip.endFrame,
+        stepSize: clip.stepSize,
+        containerFps,
+        playbackRate,
+        isLooping,
+        frameTimestampsSec: clip.frameTimestampsSec,
+      },
+      nowMs,
+      isRealNativeVideo,
+      Boolean(video?.ended)
+    );
+
+    isPlayingRef.current = true;
+    lastReportedFrameRef.current = session.startFrame;
+    currentFrameRef.current = session.startFrame;
+    lastPlaybackTimeRef.current = nowMs;
+
+    if (session.didAutoRewind) {
+      onFrameChange(session.startFrame);
+    }
+
+    // Set playing state synchronously BEFORE awaiting video.play() so useEffect([currentFrame])
+    // NEVER fights the active playback clock with an imperative backward seek.
+    setIsPlaying(true);
+
+    if (isRealNativeVideo && video) {
+      video.muted = true;
+      video.defaultMuted = true;
+      video.playsInline = true;
+      try {
         video.playbackRate = playbackRate;
-        // Loop back to start if at or past the clip end frame
-        if (currentFrame >= clip.endFrame || video.ended) {
-          video.currentTime = Math.max(0.001, clip.startFrame / containerFps);
+      } catch (rateErr) {
+        console.warn('[PLAYBACK] Unable to set playbackRate before play():', rateErr);
+      }
+      if (session.didAutoRewind && session.seekTimeSec !== null) {
+        try {
+          video.currentTime = session.seekTimeSec;
+        } catch (seekErr) {
+          console.warn('[PLAYBACK] Auto-rewind seek notice:', seekErr);
         }
-        video
-          .play()
+      }
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
           .then(() => {
-            setIsPlaying(true);
+            if (playAttemptIdRef.current !== attemptId || !isPlayingRef.current) {
+              if (!video.paused) video.pause();
+              return;
+            }
             mediaDiagnostics.startInvariantTracking('primary', video.currentTime, playbackRate);
             mediaDiagnostics.logEvent('primary', 'play', video);
           })
-          .catch((err) => {
-            console.warn('Playback play() was prevented:', err);
-            setIsPlaying(false);
+          .catch((err: unknown) => {
+            if (playAttemptIdRef.current !== attemptId || !isPlayingRef.current) {
+              return;
+            }
+            const errName = err instanceof Error ? err.name : '';
+            if (errName === 'AbortError') {
+              // Rapid toggle or pending seek aborted play(); retry once if still playing, else rAF fallback
+              if (video.paused && isPlayingRef.current) {
+                playbackMachineRef.current.mode = 'fallback_raf';
+                playbackMachineRef.current.lastStepTimeMs = performance.now();
+              }
+              return;
+            }
+            console.warn('[PLAYBACK] Native video.play() rejected; switching seamlessly to deterministic rAF stepper:', err);
+            playbackMachineRef.current.mode = 'fallback_raf';
+            playbackMachineRef.current.lastStepTimeMs = performance.now();
+            playbackMachineRef.current.accumulatorMs = 0;
           });
       }
-    } else {
-      setIsPlaying((prev) => !prev);
     }
-  }, [isSingleFrameSource, isPlaying, isSynthetic, isChunkedAvi, playbackRate, currentFrame, clip.endFrame, clip.startFrame, containerFps]);
+  }, [
+    isSingleFrameSource,
+    isSynthetic,
+    isChunkedAvi,
+    playbackRate,
+    isLooping,
+    clip.startFrame,
+    clip.endFrame,
+    clip.stepSize,
+    clip.frameTimestampsSec,
+    containerFps,
+    onFrameChange,
+  ]);
+  handleTogglePlayRef.current = handleTogglePlay;
 
-  // Explicit Manual Stepping (stops playback and seeks)
+  // Explicit Manual Stepping (stops playback and executes user-initiated seek)
   const handleStepPrev = useCallback(() => {
-    const video = videoRef.current;
-    if (video && !video.paused) {
-      video.pause();
-    }
-    setIsPlaying(false);
-    mediaDiagnostics.stopInvariantTracking('primary');
-    const target = Math.max(clip.startFrame, currentFrame - clip.stepSize);
-    onFrameChange(target);
-  }, [clip.startFrame, clip.stepSize, currentFrame, onFrameChange]);
+    const target = Math.max(clip.startFrame, currentFrameRef.current - clip.stepSize);
+    stopPlaybackAndUserSeek(target);
+  }, [clip.startFrame, clip.stepSize, stopPlaybackAndUserSeek]);
 
   const handleStepNext = useCallback(() => {
-    const video = videoRef.current;
-    if (video && !video.paused) {
-      video.pause();
-    }
-    setIsPlaying(false);
-    mediaDiagnostics.stopInvariantTracking('primary');
-    const target = Math.min(clip.endFrame, currentFrame + clip.stepSize);
-    onFrameChange(target);
-  }, [clip.endFrame, clip.stepSize, currentFrame, onFrameChange]);
+    const target = Math.min(clip.endFrame, currentFrameRef.current + clip.stepSize);
+    stopPlaybackAndUserSeek(target);
+  }, [clip.endFrame, clip.stepSize, stopPlaybackAndUserSeek]);
 
   const handleJumpStart = useCallback(() => {
-    const video = videoRef.current;
-    if (video && !video.paused) {
-      video.pause();
-    }
-    setIsPlaying(false);
-    mediaDiagnostics.stopInvariantTracking('primary');
-    onFrameChange(clip.startFrame);
-  }, [clip.startFrame, onFrameChange]);
+    stopPlaybackAndUserSeek(clip.startFrame);
+  }, [clip.startFrame, stopPlaybackAndUserSeek]);
 
   const handleJumpEnd = useCallback(() => {
-    const video = videoRef.current;
-    if (video && !video.paused) {
-      video.pause();
-    }
-    setIsPlaying(false);
-    mediaDiagnostics.stopInvariantTracking('primary');
-    onFrameChange(clip.endFrame);
-  }, [clip.endFrame, onFrameChange]);
+    stopPlaybackAndUserSeek(clip.endFrame);
+  }, [clip.endFrame, stopPlaybackAndUserSeek]);
 
   const handlePlaybackRateChange = useCallback((newRate: number) => {
     setPlaybackRate(newRate);
     const video = videoRef.current;
     if (video) {
-      video.playbackRate = newRate;
+      try {
+        video.playbackRate = newRate;
+      } catch (err) {
+        console.warn('[PLAYBACK] Failed to apply playbackRate:', err);
+      }
       mediaDiagnostics.logEvent('primary', 'ratechange', video);
     }
   }, []);
 
-  // 1. Authoritative HTML5 Video playback monitor loop (Runs ONLY when isPlaying && !isSynthetic && !isGif && !isChunkedAvi)
+  // 1. Authoritative HTML5 Video playback clock (rVFC + rAF stall-fallback, NEVER torn down on currentFrame!)
   useEffect(() => {
     if (!isPlaying || isSynthetic || isGif || isChunkedAvi) return;
 
-    let rafId: number;
+    const video = videoRef.current;
+    if (!video) return;
+
+    let rafId: number | null = null;
+    let vfcId: number | null = null;
+    let latestVfcMediaTime: number | null = null;
+    let lastSampleTime = performance.now();
     const loopId = 'primary_playback_monitor';
     mediaDiagnostics.registerLoop(loopId, 'raf');
 
-    let lastSampleTime = performance.now();
+    const videoWithVfc = video as HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: (now: number, meta: { mediaTime: number }) => void) => number;
+      cancelVideoFrameCallback?: (handle: number) => void;
+    };
 
-    const monitorLoop = () => {
-      const video = videoRef.current;
-      if (!video) return;
+    const scheduleVfc = () => {
+      if (typeof videoWithVfc.requestVideoFrameCallback !== 'function') return;
+      vfcId = videoWithVfc.requestVideoFrameCallback((_now, meta) => {
+        if (Number.isFinite(meta?.mediaTime)) {
+          latestVfcMediaTime = meta.mediaTime;
+        }
+        if (isPlayingRef.current) {
+          scheduleVfc();
+        }
+      });
+    };
+    scheduleVfc();
 
-      if (video.paused && !video.seeking && isPlaying) {
-        // Natural end of media
-        if (video.ended || video.currentTime >= (video.duration || 1) - 0.05) {
-          if (isLooping) {
-            video.currentTime = Math.max(0.001, clip.startFrame / containerFps);
-            video.play().catch(() => {});
-          } else {
-            setIsPlaying(false);
-            return;
-          }
+    const monitorLoop = (now: number) => {
+      if (!isPlayingRef.current) return;
+      const curVideo = videoRef.current;
+      if (!curVideo) return;
+
+      const cfg = playbackCfgRef.current;
+      const mediaTimeSec =
+        playbackMachineRef.current.mode === 'native' && latestVfcMediaTime !== null
+          ? latestVfcMediaTime
+          : curVideo.currentTime;
+      latestVfcMediaTime = null;
+      lastPlaybackTimeRef.current = now;
+
+      const tick = advancePlaybackTick(
+        playbackMachineRef.current,
+        {
+          startFrame: cfg.startFrame,
+          endFrame: cfg.endFrame,
+          stepSize: cfg.stepSize,
+          containerFps: cfg.containerFps,
+          playbackRate: cfg.playbackRate,
+          isLooping: cfg.isLooping,
+          frameTimestampsSec: cfg.frameTimestampsSec,
+          stallThresholdMs: 250,
+        },
+        now,
+        {
+          mediaTimeSec,
+          videoPaused: curVideo.paused,
+          videoEnded: curVideo.ended,
+          videoSeeking: curVideo.seeking,
+          videoDurationSec: curVideo.duration,
+        }
+      );
+
+      if (tick.activatedStallFallback) {
+        if (!curVideo.paused) {
+          curVideo.pause();
         }
       }
 
-      // Video element's currentTime is the master media clock
-      const mediaTime = video.currentTime;
-      const derivedFrame = Math.min(
-        clip.endFrame,
-        Math.max(clip.startFrame, Math.floor(mediaTime * containerFps))
-      );
-
-      if (derivedFrame !== lastReportedFrameRef.current) {
-        lastReportedFrameRef.current = derivedFrame;
-        onFrameChange(derivedFrame);
+      if (tick.shouldSeekVideoToSec !== null) {
+        try {
+          curVideo.currentTime = tick.shouldSeekVideoToSec;
+        } catch (seekErr) {
+          console.warn('[PLAYBACK] Loop/fallback seek notice:', seekErr);
+        }
+        if (tick.didLoopRewind && playbackMachineRef.current.mode === 'native') {
+          curVideo.play().catch((err) => {
+            console.warn('[PLAYBACK] Loop replay shifted to rAF stepper:', err);
+            playbackMachineRef.current.mode = 'fallback_raf';
+            playbackMachineRef.current.lastStepTimeMs = performance.now();
+          });
+        }
       }
 
-      // Sample invariant periodically (~every 500ms)
-      const now = performance.now();
-      if (now - lastSampleTime > 500) {
-        mediaDiagnostics.sampleInvariant('primary', mediaTime, playbackRate);
+      if (tick.nextFrame !== null) {
+        lastReportedFrameRef.current = tick.nextFrame;
+        currentFrameRef.current = tick.nextFrame;
+        cfg.onFrameChange(tick.nextFrame);
+      }
+
+      if (now - lastSampleTime > 500 && playbackMachineRef.current.mode === 'native') {
+        mediaDiagnostics.sampleInvariant('primary', mediaTimeSec, cfg.playbackRate);
         lastSampleTime = now;
       }
 
-      // Clip boundary check
-      if (derivedFrame >= clip.endFrame) {
-        if (isLooping) {
-          video.currentTime = Math.max(0.001, clip.startFrame / containerFps);
-          video.play().catch(() => {});
-        } else {
-          video.pause();
-          setIsPlaying(false);
-          return;
-        }
+      if (tick.reachedEndStop) {
+        isPlayingRef.current = false;
+        if (!curVideo.paused) curVideo.pause();
+        setIsPlaying(false);
+        return;
       }
 
       rafId = requestAnimationFrame(monitorLoop);
@@ -647,45 +872,72 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     rafId = requestAnimationFrame(monitorLoop);
 
     return () => {
-      cancelAnimationFrame(rafId);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (vfcId !== null && typeof videoWithVfc.cancelVideoFrameCallback === 'function') {
+        try {
+          videoWithVfc.cancelVideoFrameCallback(vfcId);
+        } catch (err) {
+          console.warn('[PLAYBACK] cancelVideoFrameCallback cleanup notice:', err);
+        }
+      }
       mediaDiagnostics.unregisterLoop(loopId);
     };
-  }, [isPlaying, isSynthetic, isGif, isChunkedAvi, containerFps, clip.startFrame, clip.endFrame, isLooping, playbackRate, onFrameChange]);
+  }, [isPlaying, isSynthetic, isGif, isChunkedAvi]);
 
-  // 2. Synchronize video element to currentFrame ONLY when paused or manual stepping/scrubbing
+  // 2. Synchronize video element to currentFrame ONLY on User-Initiated Seeks (NEVER while isPlayingRef.current === true)
   useEffect(() => {
-    if (isPlaying || isSynthetic || isGif || isChunkedAvi) return;
+    const shouldSeek = shouldPerformImperativeVideoSeek({
+      isPlaying: isPlayingRef.current || isPlaying,
+      isSynthetic,
+      isChunkedSource: isChunkedAvi || isGif,
+      currentFrame,
+      lastPlaybackReportedFrame: lastReportedFrameRef.current,
+      lastHandledSeekNonce: lastHandledSeekNonceRef.current,
+      pendingSeekNonce: seekNonceRef.current,
+    });
+    if (!shouldSeek) return;
+
+    lastHandledSeekNonceRef.current = seekNonceRef.current;
+    lastReportedFrameRef.current = currentFrame;
+    playbackMachineRef.current.currentFrame = currentFrame;
+    playbackMachineRef.current.lastReportedFrame = currentFrame;
+
     const video = videoRef.current;
     if (!video || !videoUrl) return;
 
-    const targetTime = Math.max(0.001, currentFrame / containerFps);
+    const targetTime = Math.max(
+      0.001,
+      resolveFrameSeekTimeSec(currentFrame, containerFps, clip.frameTimestampsSec)
+    );
     if (video.readyState >= 1) {
       if (Math.abs(video.currentTime - targetTime) > 0.002) {
         try {
           video.currentTime = targetTime;
-        } catch {
-          // ignore
+        } catch (err) {
+          console.warn('[PLAYBACK] Paused seek failed:', err);
         }
       }
     } else {
       const handleReady = () => {
+        if (isPlayingRef.current) return;
         try {
           video.currentTime = targetTime;
-        } catch {
-          // ignore
+        } catch (err) {
+          console.warn('[PLAYBACK] Deferred loadeddata seek failed:', err);
         }
       };
       video.addEventListener('loadeddata', handleReady, { once: true });
       return () => video.removeEventListener('loadeddata', handleReady);
     }
-    lastReportedFrameRef.current = currentFrame;
     return undefined;
-  }, [currentFrame, isPlaying, isSynthetic, isGif, isChunkedAvi, containerFps, videoUrl]);
+  }, [currentFrame, isPlaying, isSynthetic, isGif, isChunkedAvi, containerFps, clip.frameTimestampsSec, videoUrl]);
 
-  // 3. Synthetic simulation or UnifiedFrameSource (.AVI, .MOV stbl, .GIF, image sequence) frame ticker
+  // 3. Synthetic simulation or UnifiedFrameSource (.AVI, .MOV stbl, .GIF, image sequence) deterministic rAF ticker
+  // NOTE: Intentionally excludes `currentFrame` from deps so the rAF loop NEVER tears down per frame!
   useEffect(() => {
     if (!isPlaying || (!isSynthetic && !isChunkedAvi)) return;
     if (isSingleFrameSource) {
+      isPlayingRef.current = false;
       setIsPlaying(false);
       return;
     }
@@ -694,24 +946,42 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     const loopId = 'synthetic_playback_tick';
     mediaDiagnostics.registerLoop(loopId, 'raf');
 
-    let lastTime = performance.now();
-    const playFps = Math.min(60, Math.max(1, containerFps));
-    const interval = (1000 / playFps) / playbackRate;
+    playbackMachineRef.current.mode = 'fallback_raf';
+    playbackMachineRef.current.isPlaying = true;
+    playbackMachineRef.current.currentFrame = currentFrameRef.current;
+    playbackMachineRef.current.lastReportedFrame = currentFrameRef.current;
+    playbackMachineRef.current.lastStepTimeMs = performance.now();
+    playbackMachineRef.current.accumulatorMs = 0;
 
     const tick = (now: number) => {
-      if (now - lastTime >= interval) {
-        lastTime = now;
-        let nextFrame = currentFrame + clip.stepSize;
-        if (nextFrame > clip.endFrame) {
-          if (isLooping) {
-            nextFrame = clip.startFrame;
-          } else {
-            setIsPlaying(false);
-            return;
-          }
-        }
-        onFrameChange(nextFrame);
+      if (!isPlayingRef.current) return;
+      const cfg = playbackCfgRef.current;
+      const result = advancePlaybackTick(
+        playbackMachineRef.current,
+        {
+          startFrame: cfg.startFrame,
+          endFrame: cfg.endFrame,
+          stepSize: cfg.stepSize,
+          containerFps: cfg.containerFps,
+          playbackRate: cfg.playbackRate,
+          isLooping: cfg.isLooping,
+          frameTimestampsSec: cfg.frameTimestampsSec,
+        },
+        now
+      );
+
+      if (result.nextFrame !== null) {
+        lastReportedFrameRef.current = result.nextFrame;
+        currentFrameRef.current = result.nextFrame;
+        cfg.onFrameChange(result.nextFrame);
       }
+
+      if (result.reachedEndStop) {
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        return;
+      }
+
       animationFrameId = requestAnimationFrame(tick);
     };
 
@@ -721,7 +991,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
       cancelAnimationFrame(animationFrameId);
       mediaDiagnostics.unregisterLoop(loopId);
     };
-  }, [isPlaying, isSingleFrameSource, isSynthetic, isChunkedAvi, currentFrame, clip.stepSize, clip.startFrame, clip.endFrame, containerFps, playbackRate, isLooping, onFrameChange]);
+  }, [isPlaying, isSingleFrameSource, isSynthetic, isChunkedAvi]);
 
   // Handle video metadata loading to configure frames & size without destroying user clip trims
   const handleLoadedMetadata = useCallback(() => {
@@ -794,6 +1064,10 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     }
     const video = videoRef.current;
     if (video && videoUrl) {
+      playAttemptIdRef.current += 1;
+      isPlayingRef.current = false;
+      playbackMachineRef.current.isPlaying = false;
+      playbackMachineRef.current.mode = 'idle';
       video.pause();
       setIsPlaying(false);
       mediaDiagnostics.stopInvariantTracking('primary');
@@ -803,11 +1077,12 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
 
       const handleReady = () => {
         mediaDiagnostics.logEvent('primary', 'loadeddata', video);
-        const targetTime = Math.max(0.001, currentFrame / containerFps);
+        if (isPlayingRef.current) return;
+        const targetTime = Math.max(0.001, currentFrameRef.current / Math.max(0.1, containerFps));
         try {
           video.currentTime = targetTime;
-        } catch {
-          // ignore
+        } catch (err) {
+          console.warn('[PLAYBACK] Initial loadeddata seek notice:', err);
         }
       };
 
@@ -1342,27 +1617,47 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
       const isCurrentActiveTrack = track.id === activeTrackId;
       const color = track.color || '#ef4444';
 
-      // Trajectory Trails
+      // Trajectory Trails (break cleanly across occluded/invalid gaps)
       if (showTrails && track.steps.length > 1) {
         ctx.save();
         ctx.strokeStyle = color;
         ctx.lineWidth = 1.5;
         ctx.setLineDash([3, 2]);
         ctx.beginPath();
-        track.steps.forEach((st, idx) => {
-          if (idx === 0) ctx.moveTo(st.px, st.py);
-          else ctx.lineTo(st.px, st.py);
+        let trailStarted = false;
+        track.steps.forEach((st) => {
+          if (st.valid === false || st.rejected === true) {
+            trailStarted = false;
+            return;
+          }
+          if (!trailStarted) {
+            ctx.moveTo(st.px, st.py);
+            trailStarted = true;
+          } else {
+            ctx.lineTo(st.px, st.py);
+          }
         });
         ctx.stroke();
         ctx.restore();
       }
 
-      // Point Marks
+      // Point Marks (status color-coded when tracking diagnostics are present)
       track.steps.forEach((step) => {
         const isCurrentStep = step.frame === currentFrame;
+        const trkDiag = step.tracking;
+        const pointColor =
+          trkDiag?.source === 'manual'
+            ? '#06b6d4'
+            : trkDiag?.status === 'occluded' || trkDiag?.status === 'failed' || step.valid === false
+              ? '#ef4444'
+              : trkDiag?.status === 'low_conf'
+                ? '#f59e0b'
+                : trkDiag?.status === 'ok'
+                  ? '#10b981'
+                  : color;
 
         ctx.save();
-        ctx.fillStyle = color;
+        ctx.fillStyle = pointColor;
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = 1.5;
 
@@ -1385,7 +1680,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
 
         // If current frame, draw target ring
         if (isCurrentStep && isCurrentActiveTrack) {
-          ctx.strokeStyle = color;
+          ctx.strokeStyle = pointColor;
           ctx.lineWidth = 2;
           ctx.beginPath();
           ctx.arc(step.px, step.py, 11, 0, Math.PI * 2);
@@ -1700,6 +1995,9 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     if (e.button === 2 || e.button === 1 || isSpacePressed) {
       e.preventDefault();
       e.stopPropagation();
+      if (isSpacePressed) {
+        spaceUsedForPanRef.current = true;
+      }
       setIsPanning(true);
       panStartRef.current = {
         x: e.clientX - pan.x,
@@ -2539,12 +2837,10 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
               value={Math.min(Math.max(currentFrame, clip.startFrame), Math.max(clip.startFrame, clip.endFrame))}
               disabled={isSingleFrameSource}
               onChange={(e) => {
-                if (videoRef.current && !videoRef.current.paused) {
-                  videoRef.current.pause();
-                  setIsPlaying(false);
-                }
                 const next = parseInt(e.target.value, 10);
-                if (Number.isFinite(next)) onFrameChange(next);
+                if (Number.isFinite(next)) {
+                  stopPlaybackAndUserSeek(next);
+                }
               }}
               className="w-full h-2 bg-transparent rounded-[2px] appearance-none cursor-pointer disabled:opacity-45 disabled:cursor-default focus:outline-none z-2"
             />
@@ -2714,6 +3010,36 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
               </button>
             )}
 
+            <div className="relative hidden md:flex items-center">
+              <button
+                id="btn-timing-proof-inspector"
+                type="button"
+                onClick={() => setIsTimingProofOpen((prev) => !prev)}
+                className="flex items-center gap-1.5 bg-white hover:bg-[#F1F5F9] border border-[#CBD5E1] rounded-[3px] px-2 py-0.5 text-[10px] font-mono text-[#334155] transition-colors cursor-pointer"
+                title="Click to open Timing Proof Inspector (Container FPS provenance & manual Capture FPS Δt)"
+              >
+                <span className="font-semibold text-[#1E293B]">
+                  {formatFpsDisplay(containerFps)} fps
+                </span>
+                <span className="text-[#64748B]">
+                  [{formatContainerFpsSourceBadge(clip.containerFpsSource, clip.containerFpsAuto)}{clip.isVfr ? ' VFR' : ''}]
+                </span>
+                {Math.abs(effectiveCaptureFps - containerFps) > 0.05 && (
+                  <span className="text-[#2563EB] font-bold">
+                    &Delta;t: {formatFpsDisplay(effectiveCaptureFps)} fps
+                  </span>
+                )}
+              </button>
+              {isTimingProofOpen && (
+                <TimingProofPopover
+                  clip={clip}
+                  onUpdateClip={onUpdateClip}
+                  onClose={() => setIsTimingProofOpen(false)}
+                  anchorPlacement="top-right"
+                />
+              )}
+            </div>
+
             <div className="flex items-center gap-1 bg-white border border-[#CBD5E1] rounded-[3px] px-2 py-0.5 text-[11px]">
               <span className="text-[#64748B] font-semibold">Rate:</span>
               <select
@@ -2726,6 +3052,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
                 <option value={0.25} className="bg-white">0.25x</option>
                 <option value={0.5} className="bg-white">0.5x</option>
                 <option value={1.0} className="bg-white">1.0x</option>
+                <option value={2.0} className="bg-white">2.0x</option>
               </select>
             </div>
           </div>

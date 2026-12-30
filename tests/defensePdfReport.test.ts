@@ -994,15 +994,17 @@ describe('Official Word-Style Defense Technical PDF Engine & Report Builder', ()
       expect(extSpec.rows.flat().join(' ')).not.toContain('NaN');
     }
 
-    // Verify full 14-graph catalog & 7-angle 3D multi-view catalog coverage
-    expect(REPORT_GRAPH_CATALOG.length).toBe(14);
-    expect(getAvailableReportGraphs('2D', make2DTrack(10, 500)).length).toBe(9);
-    // Track with reprojectionRMSE + virtualPoints + 6-DOF attitude unlocks all 14 presets
+    // Verify full 20-graph catalog (13 translational + 2 sensor + 5 6-DOF) & 7-angle 3D multi-view catalog coverage
+    expect(REPORT_GRAPH_CATALOG.length).toBe(20);
+    expect(getAvailableReportGraphs('2D', make2DTrack(10, 500)).length).toBe(13);
+    expect(getAvailableReportGraphs('2D', make2DTrack(10, 500), true).length).toBe(15);
+    // Track with reprojectionRMSE + virtualPoints + 6-DOF attitude unlocks 18 presets without sensor and all 20 with reference sensor
     const rich6Dof = make6DoFTrack(10, 500);
     rich6Dof.steps.forEach((s) => {
       s.reprojectionRMSE = 0.42;
     });
-    expect(getAvailableReportGraphs('6DOF', rich6Dof).length).toBe(14);
+    expect(getAvailableReportGraphs('6DOF', rich6Dof, false).length).toBe(18);
+    expect(getAvailableReportGraphs('6DOF', rich6Dof, true).length).toBe(20);
     expect(SPATIAL_3D_VIEW_CATALOG.map((v) => v.id)).toEqual([
       'isometric',
       'oblique-rear',

@@ -11,6 +11,8 @@ import {
   X,
   Clock,
   Cpu,
+  Activity,
+  RotateCcw,
 } from 'lucide-react';
 import {
   MetrologyStandardsProfile,
@@ -25,6 +27,10 @@ import {
   CLEAN_ROOM_DECLARATION,
   SOFTWARE_CLASSIFICATION,
 } from '../config/appReleaseMeta';
+import {
+  performanceWatchdog,
+  type PerformanceWatchdogSnapshot,
+} from '../utils/performanceWatchdog';
 
 export interface BistVerificationModalProps {
   isOpen: boolean;
@@ -288,6 +294,9 @@ export const BistVerificationModal: React.FC<BistVerificationModalProps> = ({
 }) => {
   const [report, setReport] = useState<BistSuiteReport | null>(null);
   const [copiedDigest, setCopiedDigest] = useState(false);
+  const [watchdogSnap, setWatchdogSnap] = useState<PerformanceWatchdogSnapshot>(() =>
+    performanceWatchdog.getSnapshot()
+  );
 
   const handleRunSuite = () => {
     const result = runBistVerificationSuite({
@@ -298,6 +307,15 @@ export const BistVerificationModal: React.FC<BistVerificationModalProps> = ({
     setCopiedDigest(false);
     onBistExecuted?.(result);
   };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setWatchdogSnap(performanceWatchdog.getSnapshot());
+    const unsub = performanceWatchdog.subscribe((snap) => {
+      setWatchdogSnap(snap);
+    });
+    return unsub;
+  }, [isOpen]);
 
   useEffect(() => {
     if (isOpen && !report) {
@@ -509,6 +527,65 @@ export const BistVerificationModal: React.FC<BistVerificationModalProps> = ({
                 </div>
                 <div className="font-mono text-[11.5px] text-[#0F172A] break-all select-all">
                   {report.canonicalReportSha256}
+                </div>
+              </div>
+
+              {/* Offline Main-Thread Long-Task Watchdog & Workstation Health */}
+              <div className="bg-[#F8FAFC] border border-[#CBD5E1] rounded-[2px] p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Activity className="w-3.5 h-3.5 text-[#2563EB]" />
+                    <span className="text-[10.5px] font-mono uppercase tracking-wider font-bold text-[#334155]">
+                      Workstation Responsiveness Watchdog (Offline Main-Thread Health)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => performanceWatchdog.resetCounters()}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-mono bg-white hover:bg-[#EFF6FF] text-[#334155] border border-[#CBD5E1] rounded-[2px] transition-colors cursor-pointer"
+                    title="Reset long-task stall counters"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Reset Counters</span>
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono text-[11px]">
+                  <div className="bg-white border border-[#E2E8F0] rounded-[2px] px-2.5 py-1.5">
+                    <div className="text-[9.5px] uppercase text-[#64748B]">Render FPS</div>
+                    <div className="font-bold text-[#0F172A] tabular-nums">
+                      {watchdogSnap.renderFps > 0 ? `${watchdogSnap.renderFps.toFixed(1)} fps` : 'Idle'}
+                    </div>
+                  </div>
+                  <div className="bg-white border border-[#E2E8F0] rounded-[2px] px-2.5 py-1.5">
+                    <div className="text-[9.5px] uppercase text-[#64748B]">Stalls &gt;50 ms</div>
+                    <div
+                      className={`font-bold tabular-nums ${
+                        watchdogSnap.longTaskCount > 0 ? 'text-[#B45309]' : 'text-[#15803D]'
+                      }`}
+                    >
+                      {watchdogSnap.longTaskCount}
+                    </div>
+                  </div>
+                  <div className="bg-white border border-[#E2E8F0] rounded-[2px] px-2.5 py-1.5">
+                    <div className="text-[9.5px] uppercase text-[#64748B]">Max Stall</div>
+                    <div className="font-bold text-[#0F172A] tabular-nums">
+                      {watchdogSnap.maxStallMs.toFixed(1)} ms
+                    </div>
+                  </div>
+                  <div className="bg-white border border-[#E2E8F0] rounded-[2px] px-2.5 py-1.5">
+                    <div className="text-[9.5px] uppercase text-[#64748B]">CV Worker</div>
+                    <div className="font-bold text-[#0F172A] uppercase">
+                      {watchdogSnap.workerStatus} ({watchdogSnap.activeWorkers})
+                    </div>
+                  </div>
+                  <div className="bg-white border border-[#E2E8F0] rounded-[2px] px-2.5 py-1.5">
+                    <div className="text-[9.5px] uppercase text-[#64748B]">JS Heap</div>
+                    <div className="font-bold text-[#0F172A] tabular-nums">
+                      {watchdogSnap.jsHeapUsedMb !== null
+                        ? `${watchdogSnap.jsHeapUsedMb.toFixed(1)} MB`
+                        : 'N/A'}
+                    </div>
+                  </div>
                 </div>
               </div>
 

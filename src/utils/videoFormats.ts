@@ -1,4 +1,9 @@
 import JSZip from 'jszip';
+import {
+  probeVideoFramerate,
+  type ContainerFramerateProbeResult,
+} from './videoFramerateProbe';
+import type { ContainerFpsSource } from '../types';
 
 /**
  * Normalizes video URLs to ensure they work in both browser web servers
@@ -284,6 +289,10 @@ export interface VideoMetadataProbeResult {
   videoWidth?: number;
   videoHeight?: number;
   duration?: number;
+  containerFps?: number;
+  containerFpsSource?: ContainerFpsSource;
+  isVfr?: boolean;
+  containerFramerateProbe?: ContainerFramerateProbeResult;
 }
 
 export async function probeVideoMetadata(file: File): Promise<VideoMetadataProbeResult> {
@@ -564,6 +573,12 @@ export async function probeVideoMetadata(file: File): Promise<VideoMetadataProbe
   const suggestedProfile = 'H.264 / AAC MP4 (30/60 fps Constant Frame Rate, YUV 4:2:0)';
   const suggestedFfmpegCmd = `ffmpeg -i "${fileName}" -c:v libx264 -crf 18 -preset fast -pix_fmt yuv420p -vsync cfr -r 30 -movflags +faststart "${baseName}_converted.mp4"`;
 
+  // Deterministic Container FPS extraction (Tier 1 Electron ffprobe -> Tier 2 pure binary parser)
+  const containerFramerateProbe = await probeVideoFramerate(file);
+  const resolvedWidth = probedWidth ?? containerFramerateProbe.width ?? undefined;
+  const resolvedHeight = probedHeight ?? containerFramerateProbe.height ?? undefined;
+  const resolvedDuration = probedDuration ?? containerFramerateProbe.durationSec ?? undefined;
+
   return {
     fileName,
     extension,
@@ -573,15 +588,19 @@ export async function probeVideoMetadata(file: File): Promise<VideoMetadataProbe
     container,
     detectedCodec,
     isNativelyPlayable,
-    isOptimalForKinematics,
+    isOptimalForKinematics: isOptimalForKinematics && !containerFramerateProbe.isVfr,
     warningLevel,
     warningTitle,
     warningMessage,
     suggestedProfile,
     suggestedFfmpegCmd,
-    videoWidth: probedWidth,
-    videoHeight: probedHeight,
-    duration: probedDuration,
+    videoWidth: resolvedWidth,
+    videoHeight: resolvedHeight,
+    duration: resolvedDuration,
+    containerFps: containerFramerateProbe.containerFps,
+    containerFpsSource: containerFramerateProbe.source,
+    isVfr: containerFramerateProbe.isVfr,
+    containerFramerateProbe,
   };
 }
 

@@ -90,6 +90,97 @@ export function worldToPixel(
 }
 
 /**
+ * Computes 2nd-order accurate 1D first derivative df/dt on potentially non-uniform timestamps
+ * using 3-point Lagrange interpolation:
+ * - Left boundary (i = 0): 2nd-order forward difference on (t0, t1, t2)
+ * - Interior (0 < i < n-1): 2nd-order non-uniform central difference on (t_{i-1}, t_i, t_{i+1})
+ * - Right boundary (i = n-1): 2nd-order backward difference on (t_{n-3}, t_{n-2}, t_{n-1})
+ * Falls back to 1st-order secant when n === 2, or null when n < 2 or dt <= 0.
+ * Exact for all quadratic trajectories r(t) = r0 + v0*t + 0.5*a*t^2.
+ */
+export function computeSecondOrderDerivative1D(
+  times: number[],
+  values: number[]
+): Array<number | null> {
+  const n = Math.min(times.length, values.length);
+  if (n === 0) return [];
+  if (n === 1) return [null];
+  const out: Array<number | null> = new Array<number | null>(n).fill(null);
+
+  // Process contiguous finite segments independently so NaN/occluded gaps never leak into valid neighbors
+  let segStart = 0;
+  while (segStart < n) {
+    if (!Number.isFinite(times[segStart]) || !Number.isFinite(values[segStart])) {
+      segStart++;
+      continue;
+    }
+    let segEnd = segStart;
+    while (
+      segEnd + 1 < n &&
+      Number.isFinite(times[segEnd + 1]) &&
+      Number.isFinite(values[segEnd + 1])
+    ) {
+      segEnd++;
+    }
+
+    const segLen = segEnd - segStart + 1;
+    if (segLen === 2) {
+      const dt = times[segStart + 1] - times[segStart];
+      if (dt > 1e-9) {
+        const slope = (values[segStart + 1] - values[segStart]) / dt;
+        out[segStart] = slope;
+        out[segStart + 1] = slope;
+      }
+    } else if (segLen >= 3) {
+      for (let k = 0; k < segLen; k++) {
+        const i = segStart + k;
+        if (k === 0) {
+          const h1 = times[i + 1] - times[i];
+          const h2 = times[i + 2] - times[i + 1];
+          const h12 = times[i + 2] - times[i];
+          if (h1 > 1e-9 && h2 > 1e-9 && h12 > 1e-9) {
+            const c0 = -(2 * h1 + h2) / (h1 * h12);
+            const c1 = h12 / (h1 * h2);
+            const c2 = -h1 / (h2 * h12);
+            out[i] = c0 * values[i] + c1 * values[i + 1] + c2 * values[i + 2];
+          } else if (h1 > 1e-9) {
+            out[i] = (values[i + 1] - values[i]) / h1;
+          }
+        } else if (k === segLen - 1) {
+          const h1 = times[i - 1] - times[i - 2];
+          const h2 = times[i] - times[i - 1];
+          const h12 = times[i] - times[i - 2];
+          if (h1 > 1e-9 && h2 > 1e-9 && h12 > 1e-9) {
+            const c0 = h2 / (h1 * h12);
+            const c1 = -h12 / (h1 * h2);
+            const c2 = (h1 + 2 * h2) / (h2 * h12);
+            out[i] = c0 * values[i - 2] + c1 * values[i - 1] + c2 * values[i];
+          } else if (h2 > 1e-9) {
+            out[i] = (values[i] - values[i - 1]) / h2;
+          }
+        } else {
+          const h1 = times[i] - times[i - 1];
+          const h2 = times[i + 1] - times[i];
+          const h12 = times[i + 1] - times[i - 1];
+          if (h1 > 1e-9 && h2 > 1e-9 && h12 > 1e-9) {
+            const c0 = -h2 / (h1 * h12);
+            const c1 = (h2 - h1) / (h1 * h2);
+            const c2 = h1 / (h2 * h12);
+            out[i] = c0 * values[i - 1] + c1 * values[i] + c2 * values[i + 1];
+          } else if (h12 > 1e-9) {
+            out[i] = (values[i + 1] - values[i - 1]) / h12;
+          }
+        }
+      }
+    }
+
+    segStart = segEnd + 1;
+  }
+
+  return out;
+}
+
+/**
  * Calculate velocity, acceleration, and energy for a sequence of points
  */
 export function computeKinematics(
@@ -106,34 +197,82 @@ export function computeKinematics(
   const n = sorted.length;
 
   const result: PointStep[] = sorted.map((s) => ({ ...s }));
-
-  // Velocity using central differences, forward for first, backward for last
+  const validIndices: number[] = [];
   for (let i = 0; i < n; i++) {
+    const s = result[i];
+    const isOccludedStatus =
+      s.tracking?.status === 'occluded' || s.tracking?.status === 'failed';
+    const isValidSample =
+      s.valid !== false &&
+      s.rejected !== true &&
+      !isOccludedStatus &&
+      Number.isFinite(s.x) &&
+      Number.isFinite(s.y) &&
+      Number.isFinite(s.time);
+    if (isValidSample) {
+      validIndices.push(i);
+    } else {
+      result[i].vx = null;
+      result[i].vy = null;
+      result[i].v = null;
+      result[i].ax = null;
+      result[i].ay = null;
+      result[i].a = null;
+      result[i].kineticEnergy = null;
+      result[i].potentialEnergy = null;
+      result[i].totalEnergy = null;
+      result[i].machNumber = null;
+      result[i].gForce = null;
+    }
+  }
+
+  const m = validIndices.length;
+
+  // Velocity using central differences across contiguous valid segments (never bridging occluded gaps)
+  for (let k = 0; k < m; k++) {
+    const i = validIndices[k];
+    const hasPrevContiguous = k > 0 && validIndices[k - 1] === i - 1;
+    const hasNextContiguous = k < m - 1 && validIndices[k + 1] === i + 1;
     let vx: number | null = null;
     let vy: number | null = null;
 
-    if (n >= 2) {
-      if (i === 0) {
-        // Forward difference
-        const dt = result[1].time - result[0].time;
-        if (dt > 0) {
-          vx = (result[1].x - result[0].x) / dt;
-          vy = (result[1].y - result[0].y) / dt;
-        }
-      } else if (i === n - 1) {
-        // Backward difference
-        const dt = result[n - 1].time - result[n - 2].time;
-        if (dt > 0) {
-          vx = (result[n - 1].x - result[n - 2].x) / dt;
-          vy = (result[n - 1].y - result[n - 2].y) / dt;
-        }
-      } else {
-        // Central difference
-        const dt = result[i + 1].time - result[i - 1].time;
-        if (dt > 0) {
-          vx = (result[i + 1].x - result[i - 1].x) / dt;
-          vy = (result[i + 1].y - result[i - 1].y) / dt;
-        }
+    if (hasPrevContiguous && hasNextContiguous) {
+      const prevIdx = i - 1;
+      const nextIdx = i + 1;
+      const dt = result[nextIdx].time - result[prevIdx].time;
+      if (dt > 0) {
+        vx = (result[nextIdx].x - result[prevIdx].x) / dt;
+        vy = (result[nextIdx].y - result[prevIdx].y) / dt;
+      }
+    } else if (hasNextContiguous) {
+      const nextIdx = i + 1;
+      const dt = result[nextIdx].time - result[i].time;
+      if (dt > 0) {
+        vx = (result[nextIdx].x - result[i].x) / dt;
+        vy = (result[nextIdx].y - result[i].y) / dt;
+      }
+    } else if (hasPrevContiguous) {
+      const prevIdx = i - 1;
+      const dt = result[i].time - result[prevIdx].time;
+      if (dt > 0) {
+        vx = (result[i].x - result[prevIdx].x) / dt;
+        vy = (result[i].y - result[prevIdx].y) / dt;
+      }
+    } else if (k < m - 1) {
+      // Isolated valid sample followed by a gap -> secant strictly to next valid sample (occluded sample ignored)
+      const nextValidIdx = validIndices[k + 1];
+      const dt = result[nextValidIdx].time - result[i].time;
+      if (dt > 0) {
+        vx = (result[nextValidIdx].x - result[i].x) / dt;
+        vy = (result[nextValidIdx].y - result[i].y) / dt;
+      }
+    } else if (k > 0) {
+      // Isolated valid sample preceded by a gap -> secant strictly from previous valid sample
+      const prevValidIdx = validIndices[k - 1];
+      const dt = result[i].time - result[prevValidIdx].time;
+      if (dt > 0) {
+        vx = (result[i].x - result[prevValidIdx].x) / dt;
+        vy = (result[i].y - result[prevValidIdx].y) / dt;
       }
     }
 
@@ -141,7 +280,6 @@ export function computeKinematics(
     result[i].vy = vy;
     result[i].v = vx !== null && vy !== null ? Math.hypot(vx, vy) : null;
 
-    // Energies
     if (result[i].v !== null) {
       const v = result[i].v!;
       const ke = 0.5 * mass * v * v;
@@ -152,53 +290,54 @@ export function computeKinematics(
     }
   }
 
-  // Acceleration using central differences on computed velocities
-  for (let i = 0; i < n; i++) {
+  // Acceleration using central differences across contiguous valid segments only
+  for (let k = 0; k < m; k++) {
+    const i = validIndices[k];
+    const hasPrevContiguous = k > 0 && validIndices[k - 1] === i - 1;
+    const hasNextContiguous = k < m - 1 && validIndices[k + 1] === i + 1;
     let ax: number | null = null;
     let ay: number | null = null;
 
-    if (n >= 3) {
-      if (i === 0) {
-        const step0 = result[0];
-        const step1 = result[1];
-        if (
-          step0 && step1 &&
-          typeof step0.vx === 'number' && typeof step1.vx === 'number' &&
-          typeof step0.vy === 'number' && typeof step1.vy === 'number'
-        ) {
-          const dt = step1.time - step0.time;
-          if (dt > 0) {
-            ax = (step1.vx - step0.vx) / dt;
-            ay = (step1.vy - step0.vy) / dt;
-          }
+    if (hasPrevContiguous && hasNextContiguous) {
+      const stepPrev = result[i - 1];
+      const stepNext = result[i + 1];
+      if (
+        stepPrev && stepNext &&
+        typeof stepPrev.vx === 'number' && typeof stepNext.vx === 'number' &&
+        typeof stepPrev.vy === 'number' && typeof stepNext.vy === 'number'
+      ) {
+        const dt = stepNext.time - stepPrev.time;
+        if (dt > 0) {
+          ax = (stepNext.vx - stepPrev.vx) / dt;
+          ay = (stepNext.vy - stepPrev.vy) / dt;
         }
-      } else if (i === n - 1) {
-        const stepPrev = result[n - 2];
-        const stepCurr = result[n - 1];
-        if (
-          stepPrev && stepCurr &&
-          typeof stepPrev.vx === 'number' && typeof stepCurr.vx === 'number' &&
-          typeof stepPrev.vy === 'number' && typeof stepCurr.vy === 'number'
-        ) {
-          const dt = stepCurr.time - stepPrev.time;
-          if (dt > 0) {
-            ax = (stepCurr.vx - stepPrev.vx) / dt;
-            ay = (stepCurr.vy - stepPrev.vy) / dt;
-          }
+      }
+    } else if (hasNextContiguous) {
+      const step0 = result[i];
+      const step1 = result[i + 1];
+      if (
+        step0 && step1 &&
+        typeof step0.vx === 'number' && typeof step1.vx === 'number' &&
+        typeof step0.vy === 'number' && typeof step1.vy === 'number'
+      ) {
+        const dt = step1.time - step0.time;
+        if (dt > 0) {
+          ax = (step1.vx - step0.vx) / dt;
+          ay = (step1.vy - step0.vy) / dt;
         }
-      } else {
-        const stepPrev = result[i - 1];
-        const stepNext = result[i + 1];
-        if (
-          stepPrev && stepNext &&
-          typeof stepPrev.vx === 'number' && typeof stepNext.vx === 'number' &&
-          typeof stepPrev.vy === 'number' && typeof stepNext.vy === 'number'
-        ) {
-          const dt = stepNext.time - stepPrev.time;
-          if (dt > 0) {
-            ax = (stepNext.vx - stepPrev.vx) / dt;
-            ay = (stepNext.vy - stepPrev.vy) / dt;
-          }
+      }
+    } else if (hasPrevContiguous) {
+      const stepPrev = result[i - 1];
+      const stepCurr = result[i];
+      if (
+        stepPrev && stepCurr &&
+        typeof stepPrev.vx === 'number' && typeof stepCurr.vx === 'number' &&
+        typeof stepPrev.vy === 'number' && typeof stepCurr.vy === 'number'
+      ) {
+        const dt = stepCurr.time - stepPrev.time;
+        if (dt > 0) {
+          ax = (stepCurr.vx - stepPrev.vx) / dt;
+          ay = (stepCurr.vy - stepPrev.vy) / dt;
         }
       }
     }

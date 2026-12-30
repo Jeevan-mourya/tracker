@@ -28,9 +28,23 @@ import {
   GraphConfig,
   MetrologicalTraceabilityRecord,
   ProvenanceHashRecord,
+  ReferenceSensorCsvDataset,
+  TestProfileId,
   Track,
   TriangulationConfig,
 } from '../types';
+import {
+  buildTelemetrySnapshot,
+  buildTestProfileGraphPatch,
+  resolveCoordinateConventionConfig,
+  type TelemetryRunSnapshot,
+} from '../utils/telemetrySnapshot';
+import {
+  buildCustomTelemetryChartModel,
+  getAvailableCustomReportChannels,
+  renderTelemetryChartSVG,
+  type CustomReportChannelGroup,
+} from '../utils/telemetryChartRenderer';
 import {
   NABL141_DEFAULT_PROFILE,
   MetrologyStandardsProfile,
@@ -44,6 +58,8 @@ import { nextDeterministicUiId } from '../utils/diagnosticLog';
 import { TraceabilityEnvironmentPanel } from './TraceabilityEnvironmentPanel';
 import type { UnifiedFrameMetadata } from '../video/unifiedFrameSource';
 import {
+  CustomReportAxisChannel,
+  CustomReportGraphSpec,
   DefenseReportConfig,
   ReportCustomSection,
   ReportCustomSectionPlacement,
@@ -58,6 +74,7 @@ import {
   TelemetryTableMode,
   buildReportNarrativePackage,
   createDefaultDefenseReportConfig,
+  getDefaultReportGraphsForProfile,
   getSnapshotKindLabel,
   selectEvenlySpacedFrames,
   selectPhysicalMilestoneFrames,
@@ -73,6 +90,7 @@ import {
   downloadDefenseTechnicalPdf,
   generate3DMultiViewSnapshots,
   generateCustom3DViewSnapshot,
+  generateCustomTestGraphs,
   generateSelectedTestGraphs,
   getAvailableReportGraphs,
 } from '../utils/generatePdfReport';
@@ -116,6 +134,7 @@ export interface DefenseReportBuilderModalProps {
   analysisMode: AnalysisMode;
   triangulation?: TriangulationConfig;
   graphConfig?: GraphConfig;
+  onUpdateGraphConfig?: (updates: Partial<GraphConfig>) => void;
   media?: ReportMediaSummary;
   frameMetaCam1?: UnifiedFrameMetadata | null;
   frameMetaCam2?: UnifiedFrameMetadata | null;
@@ -143,6 +162,8 @@ export interface DefenseReportBuilderModalProps {
   provenanceHashes?: ProvenanceHashRecord;
   hashProgress?: { cam1?: number | null; cam2?: number | null };
   auditTrail?: AuditTrailEntry[];
+  telemetrySnapshot?: TelemetryRunSnapshot | null;
+  referenceSensor?: ReferenceSensorCsvDataset | null;
   onExportComplete?: (info: {
     pageCount: number;
     rowCount: number;
@@ -165,6 +186,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
   analysisMode,
   triangulation,
   graphConfig,
+  onUpdateGraphConfig,
   media,
   frameMetaCam1,
   frameMetaCam2,
@@ -188,6 +210,8 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
   provenanceHashes,
   hashProgress,
   auditTrail,
+  telemetrySnapshot,
+  referenceSensor,
   onExportComplete,
 }) => {
   const effectiveTraceability = useMemo(
@@ -236,14 +260,40 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string>('');
-  const [selectedGraphPresets, setSelectedGraphPresets] = useState<ReportGraphPresetId[]>([
-    'trajectory-yx',
-    'position-xyz-time',
-    'speed-time',
-    'velocity-components-time',
-    'accel-gforce-time',
-    'energy-mach-time',
-  ]);
+  const hasReferenceSensor = Boolean(referenceSensor?.active);
+  const initialTestProfile: TestProfileId =
+    graphConfig?.testProfile ?? (analysisMode === '6DOF' ? 'six_dof' : 'drop_test');
+  const [activeTestProfile, setActiveTestProfile] = useState<TestProfileId>(initialTestProfile);
+  const [selectedGraphPresets, setSelectedGraphPresets] = useState<ReportGraphPresetId[]>(() =>
+    getDefaultReportGraphsForProfile(initialTestProfile, analysisMode, hasReferenceSensor)
+  );
+  const activeCoordConv = useMemo(
+    () =>
+      telemetrySnapshot?.coordinateConvention ??
+      resolveCoordinateConventionConfig(graphConfig, analysisMode),
+    [telemetrySnapshot?.coordinateConvention, graphConfig, analysisMode]
+  );
+  const activeAccelMode =
+    telemetrySnapshot?.accelFrameMode ?? graphConfig?.accelFrameMode ?? 'kinematic';
+
+  React.useEffect(() => {
+    if (graphConfig?.testProfile && graphConfig.testProfile !== activeTestProfile) {
+      setActiveTestProfile(graphConfig.testProfile);
+    }
+  }, [graphConfig?.testProfile, activeTestProfile]);
+
+  const handleSelectTestProfile = (profile: TestProfileId) => {
+    setActiveTestProfile(profile);
+    setSelectedGraphPresets(
+      getDefaultReportGraphsForProfile(profile, analysisMode, hasReferenceSensor)
+    );
+    onUpdateGraphConfig?.(buildTestProfileGraphPatch(profile, analysisMode));
+    setStatusMessage(
+      `Applied ${
+        profile === 'drop_test' ? 'Drop Test' : profile === 'ballistic' ? 'Ballistic Trajectory' : '6-DOF Store Separation'
+      } profile and updated default verification graphs.`
+    );
+  };
   const [selected3DViews, setSelected3DViews] = useState<Spatial3DViewPreset[]>([
     'isometric',
     'front-xy',
@@ -253,6 +303,15 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
   const [custom3DAzimuth, setCustom3DAzimuth] = useState<number>(60);
   const [custom3DElevation, setCustom3DElevation] = useState<number>(28);
   const [showCustom3DBuilder, setShowCustom3DBuilder] = useState<boolean>(false);
+  const [customGraphs, setCustomGraphs] = useState<CustomReportGraphSpec[]>([]);
+  const [showCustomGraphBuilder, setShowCustomGraphBuilder] = useState<boolean>(false);
+  const [draftCustomX, setDraftCustomX] = useState<CustomReportAxisChannel>('t');
+  const [draftCustomY, setDraftCustomY] = useState<CustomReportAxisChannel[]>(['dx']);
+  const [draftCustomTitle, setDraftCustomTitle] = useState<string>('');
+  const [draftCustomRawOverlay, setDraftCustomRawOverlay] = useState<boolean>(false);
+  const [draftCustomTheoryRef, setDraftCustomTheoryRef] = useState<boolean>(false);
+  const [draftCustomLayout, setDraftCustomLayout] = useState<ReportSnapshotLayout>('pair-2up');
+  const [draftOverlayChannelToAdd, setDraftOverlayChannelToAdd] = useState<CustomReportAxisChannel>('dy');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const templateInputRef = useRef<HTMLInputElement | null>(null);
@@ -287,8 +346,8 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
   }, [tracks, selectedTrackId, activeTrackId]);
 
   const availableGraphs = useMemo(
-    () => getAvailableReportGraphs(analysisMode, activeTrack),
-    [analysisMode, activeTrack]
+    () => getAvailableReportGraphs(analysisMode, activeTrack, hasReferenceSensor),
+    [analysisMode, activeTrack, hasReferenceSensor]
   );
 
   const has3DData = useMemo(
@@ -309,6 +368,72 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
       ),
     [analysisMode, activeTrack.steps]
   );
+
+  const activeModalSnapshot = useMemo<TelemetryRunSnapshot | null>(() => {
+    if (telemetrySnapshot && telemetrySnapshot.trackId === activeTrack.id) {
+      return telemetrySnapshot;
+    }
+    return buildTelemetrySnapshot({
+      track: activeTrack,
+      graphConfig,
+      analysisMode,
+      clip,
+      calibration,
+      referenceSensor,
+    });
+  }, [telemetrySnapshot, activeTrack, graphConfig, analysisMode, clip, calibration, referenceSensor]);
+
+  const availableCustomChannels = useMemo(
+    () =>
+      activeModalSnapshot
+        ? getAvailableCustomReportChannels(activeModalSnapshot, activeTrack.steps, analysisMode)
+        : [],
+    [activeModalSnapshot, activeTrack.steps, analysisMode]
+  );
+
+  const customChannelsByGroup = useMemo(() => {
+    const groups = new Map<CustomReportChannelGroup, typeof availableCustomChannels>();
+    for (const ch of availableCustomChannels) {
+      const list = groups.get(ch.group) ?? [];
+      list.push(ch);
+      groups.set(ch.group, list);
+    }
+    return Array.from(groups.entries());
+  }, [availableCustomChannels]);
+
+  const draftCustomSpec = useMemo<CustomReportGraphSpec>(
+    () => ({
+      id: 'draft-preview',
+      xChannel: draftCustomX,
+      yChannels: draftCustomY,
+      title: draftCustomTitle.trim() || undefined,
+      showRawOverlay: draftCustomRawOverlay,
+      showTheoreticalRef: draftCustomTheoryRef,
+      layout: draftCustomLayout,
+      enabled: true,
+    }),
+    [
+      draftCustomX,
+      draftCustomY,
+      draftCustomTitle,
+      draftCustomRawOverlay,
+      draftCustomTheoryRef,
+      draftCustomLayout,
+    ]
+  );
+
+  const customGraphPreviewModel = useMemo(() => {
+    if (!showCustomGraphBuilder || !activeModalSnapshot) return null;
+    return buildCustomTelemetryChartModel(activeModalSnapshot, draftCustomSpec, {
+      rawSteps: activeTrack.steps,
+    });
+  }, [showCustomGraphBuilder, activeModalSnapshot, draftCustomSpec, activeTrack.steps]);
+
+  const customGraphPreviewUrl = useMemo(() => {
+    if (!customGraphPreviewModel) return null;
+    const svg = renderTelemetryChartSVG(customGraphPreviewModel, 580, 310, 'publication-light');
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  }, [customGraphPreviewModel]);
 
   const custom3DPreviewUrl = useMemo(() => {
     if (!showCustom3DBuilder || !has3DData) return null;
@@ -334,20 +459,26 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
     graphConfig,
   ]);
 
-  // Ensure 6-DOF presets are pre-checked automatically when entering 6-DOF mode or 6-DOF data is present
+  // Auto-enable 6-DOF presets when entering 6-DOF mode and sensor verification graphs when Reference Sensor CSV is loaded
   React.useEffect(() => {
-    if (analysisMode === '6DOF' || has6DofData) {
+    if (analysisMode === '6DOF' || has6DofData || hasReferenceSensor) {
       setSelectedGraphPresets((prev) => {
         const set = new Set<ReportGraphPresetId>(prev);
-        set.add('attitude-rpy-time');
-        set.add('angular-rates-time');
-        set.add('angular-accel-time');
-        set.add('reproj-uncertainty-time');
-        set.add('clearance-time');
+        if (analysisMode === '6DOF' || has6DofData) {
+          set.add('attitude-rpy-time');
+          set.add('angular-rates-time');
+          set.add('angular-accel-time');
+          set.add('reproj-uncertainty-time');
+          set.add('clearance-time');
+        }
+        if (hasReferenceSensor) {
+          set.add('sensor-overlay-time');
+          set.add('sensor-residual-time');
+        }
         return Array.from(set);
       });
     }
-  }, [analysisMode, has6DofData]);
+  }, [analysisMode, has6DofData, hasReferenceSensor]);
 
   const liveNarrative = useMemo(() => {
     return buildReportNarrativePackage({
@@ -368,6 +499,8 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
       ambientEnvironment: effectiveAmbient,
       provenanceHashes,
       auditTrail,
+      telemetrySnapshot,
+      referenceSensor,
     });
   }, [
     activeTrack,
@@ -387,6 +520,8 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
     effectiveAmbient,
     provenanceHashes,
     auditTrail,
+    telemetrySnapshot,
+    referenceSensor,
   ]);
 
   const selectedRowsPreview = useMemo(() => {
@@ -547,6 +682,7 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
       config: serializableConfig,
       selectedGraphPresets,
       selected3DViews,
+      customGraphs,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -584,6 +720,9 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
         }
         if (Array.isArray(parsed.selected3DViews)) {
           setSelected3DViews(parsed.selected3DViews);
+        }
+        if (Array.isArray(parsed.customGraphs)) {
+          setCustomGraphs(parsed.customGraphs);
         }
         setStatusMessage(`Loaded official report template "${file.name}".`);
       })
@@ -641,26 +780,116 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
     );
   };
 
-  const handleAddSelectedGraphsClick = (allAvailable: boolean) => {
+  const handleAddCustomGraphToSuite = () => {
     setErrorMessage('');
-    const targets = allAvailable
-      ? availableGraphs.map((g) => g.id)
-      : selectedGraphPresets.filter((id) => availableGraphs.some((g) => g.id === id));
-    if (targets.length === 0) {
-      setErrorMessage('Select at least one graph from the test graph suite first.');
+    if (draftCustomY.length === 0) {
+      setErrorMessage('Select at least one Y-axis channel for the custom graph.');
       return;
     }
-    const generated = generateSelectedTestGraphs({
-      presetIds: targets,
+    const newSpec: CustomReportGraphSpec = {
+      id: nextDeterministicUiId('custom-plot'),
+      xChannel: draftCustomX,
+      yChannels: [...draftCustomY],
+      title: draftCustomTitle.trim() || undefined,
+      showRawOverlay: draftCustomRawOverlay,
+      showTheoreticalRef: draftCustomTheoryRef,
+      layout: draftCustomLayout,
+      enabled: true,
+    };
+    setCustomGraphs((prev) => [...prev, newSpec]);
+    const label = customGraphPreviewModel?.title ?? `${draftCustomY.join(', ')} vs ${draftCustomX}`;
+    setDraftCustomTitle('');
+    setStatusMessage(`Added custom graph "${label}" to report suite (auto-included on PDF export).`);
+  };
+
+  const handleQueueDraftCustomGraphNow = () => {
+    setErrorMessage('');
+    if (draftCustomY.length === 0) {
+      setErrorMessage('Select at least one Y-axis channel for the custom graph.');
+      return;
+    }
+    const spec: CustomReportGraphSpec = {
+      id: nextDeterministicUiId('custom-plot'),
+      xChannel: draftCustomX,
+      yChannels: [...draftCustomY],
+      title: draftCustomTitle.trim() || undefined,
+      showRawOverlay: draftCustomRawOverlay,
+      showTheoreticalRef: draftCustomTheoryRef,
+      layout: draftCustomLayout,
+      enabled: true,
+    };
+    const generated = generateCustomTestGraphs({
+      customSpecs: [spec],
       track: activeTrack,
       clip,
       calibration,
       axes,
       analysisMode,
-      triangulation,
       graphConfig,
-      layout: config.defaultSnapshotLayout,
+      layout: draftCustomLayout,
+      telemetrySnapshot: activeModalSnapshot,
+      referenceSensor,
     });
+    if (generated.length === 0) {
+      setErrorMessage('Selected custom axes do not have at least 2 valid finite data points.');
+      return;
+    }
+    onAddSnapshots(generated);
+    setStatusMessage(`Queued custom graph "${generated[0].title}" directly into Section 4 snapshot queue.`);
+  };
+
+  const handleToggleCustomGraph = (id: string) => {
+    setCustomGraphs((prev) =>
+      prev.map((g) => (g.id === id ? { ...g, enabled: g.enabled === false ? true : false } : g))
+    );
+  };
+
+  const handleRemoveCustomGraph = (id: string) => {
+    setCustomGraphs((prev) => prev.filter((g) => g.id !== id));
+  };
+
+  const handleAddSelectedGraphsClick = (allAvailable: boolean) => {
+    setErrorMessage('');
+    const targets = allAvailable
+      ? availableGraphs.map((g) => g.id)
+      : selectedGraphPresets.filter((id) => availableGraphs.some((g) => g.id === id));
+    const activeCustomSpecs = customGraphs.filter((g) => g.enabled !== false);
+    if (targets.length === 0 && activeCustomSpecs.length === 0) {
+      setErrorMessage('Select at least one preset or custom graph from the test graph suite first.');
+      return;
+    }
+    const generatedPresets =
+      targets.length > 0
+        ? generateSelectedTestGraphs({
+            presetIds: targets,
+            track: activeTrack,
+            clip,
+            calibration,
+            axes,
+            analysisMode,
+            triangulation,
+            graphConfig,
+            layout: config.defaultSnapshotLayout,
+            telemetrySnapshot: activeModalSnapshot,
+            referenceSensor,
+          })
+        : [];
+    const generatedCustom =
+      activeCustomSpecs.length > 0
+        ? generateCustomTestGraphs({
+            customSpecs: activeCustomSpecs,
+            track: activeTrack,
+            clip,
+            calibration,
+            axes,
+            analysisMode,
+            graphConfig,
+            layout: config.defaultSnapshotLayout,
+            telemetrySnapshot: activeModalSnapshot,
+            referenceSensor,
+          })
+        : [];
+    const generated = [...generatedPresets, ...generatedCustom];
     if (generated.length === 0) {
       setErrorMessage('Active track requires at least 2 valid tracked frames to render test graphs.');
       return;
@@ -972,19 +1201,39 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
       const checkedPresets = selectedGraphPresets.filter((id) =>
         availableGraphs.some((g) => g.id === id)
       );
-      if (checkedPresets.length > 0) {
-        const graphs2D = generateSelectedTestGraphs({
-          presetIds: checkedPresets,
-          track: activeTrack,
-          clip,
-          calibration,
-          axes,
-          analysisMode,
-          triangulation,
-          graphConfig,
-          layout: config.defaultSnapshotLayout,
-        });
-        autoList.push(...graphs2D);
+      const activeCustomSpecs = customGraphs.filter((g) => g.enabled !== false);
+      if (checkedPresets.length > 0 || activeCustomSpecs.length > 0) {
+        if (checkedPresets.length > 0) {
+          const graphs2D = generateSelectedTestGraphs({
+            presetIds: checkedPresets,
+            track: activeTrack,
+            clip,
+            calibration,
+            axes,
+            analysisMode,
+            triangulation,
+            graphConfig,
+            layout: config.defaultSnapshotLayout,
+            telemetrySnapshot: activeModalSnapshot,
+            referenceSensor,
+          });
+          autoList.push(...graphs2D);
+        }
+        if (activeCustomSpecs.length > 0) {
+          const custom2D = generateCustomTestGraphs({
+            customSpecs: activeCustomSpecs,
+            track: activeTrack,
+            clip,
+            calibration,
+            axes,
+            analysisMode,
+            graphConfig,
+            layout: config.defaultSnapshotLayout,
+            telemetrySnapshot: activeModalSnapshot,
+            referenceSensor,
+          });
+          autoList.push(...custom2D);
+        }
       } else {
         let fallback: ReportSnapshotItem[] = [];
         if (onCaptureCurrentGraphs) {
@@ -1056,6 +1305,8 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
         ambientEnvironment: effectiveAmbient,
         provenanceHashes,
         auditTrail,
+        telemetrySnapshot,
+        referenceSensor,
       });
 
       const pdfSha256 = computeSha256Hex(result.pdfBytes);
@@ -1110,6 +1361,8 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
         ambientEnvironment: effectiveAmbient,
         provenanceHashes,
         auditTrail,
+        telemetrySnapshot,
+        referenceSensor,
       });
 
       const pdfSha256 = computeSha256Hex(result.pdfBytes);
@@ -2060,22 +2313,50 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
               <div className="border border-slate-300 bg-white p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-900">
                       <LineChart className="h-3.5 w-3.5 text-blue-700" />
-                      Respective Test Graph Suite (Publication-Light White Paper)
+                      <span>Respective Test Graph Suite (Publication-Light White Paper)</span>
+                      <span className="border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                        {activeCoordConv.shortTag} · {activeAccelMode === 'specific_force_imu' ? 'IMU (a−g)' : 'Kinematic'}
+                      </span>
                     </div>
                     <div className="mt-0.5 text-[11px] text-slate-600">
-                      Checked graphs are <strong>auto-included on PDF export</strong> (or click Add Selected below to customize titles/captions/order).
+                      Checked graphs are <strong>auto-included on PDF export</strong> with exact coordinate sign &amp; filter parity.
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex items-center border border-slate-300 bg-slate-50 p-0.5">
+                      {(
+                        [
+                          { id: 'drop_test', label: 'Drop Test' },
+                          { id: 'ballistic', label: 'Ballistic' },
+                          { id: 'six_dof', label: '6-DOF' },
+                        ] as const
+                      ).map((prof) => (
+                        <button
+                          key={prof.id}
+                          type="button"
+                          onClick={() => handleSelectTestProfile(prof.id)}
+                          className={`px-2 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                            activeTestProfile === prof.id
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-700 hover:bg-white'
+                          }`}
+                        >
+                          {prof.label}
+                        </button>
+                      ))}
+                    </div>
                     <button
                       type="button"
                       onClick={() => handleAddSelectedGraphsClick(false)}
                       className="inline-flex h-7 items-center gap-1 border border-blue-600 bg-blue-600 px-2.5 text-[11px] font-semibold text-white hover:bg-blue-700"
                     >
                       <Plus className="h-3 w-3" />
-                      Queue Selected ({selectedGraphPresets.filter((id) => availableGraphs.some((g) => g.id === id)).length})
+                      Queue Selected (
+                      {selectedGraphPresets.filter((id) => availableGraphs.some((g) => g.id === id)).length +
+                        customGraphs.filter((g) => g.enabled !== false).length}
+                      )
                     </button>
                     <button
                       type="button"
@@ -2084,6 +2365,19 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                     >
                       <Plus className="h-3 w-3" />
                       Queue All {availableGraphs.length} Graphs
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowCustomGraphBuilder((v) => !v)}
+                      title="Build any custom single-axis (e.g. ΔX vs t, Vx vs t, Gz vs t) or custom multi-channel X-vs-Y graph"
+                      className={`inline-flex h-7 items-center gap-1 border px-2.5 text-[11px] font-semibold ${
+                        showCustomGraphBuilder
+                          ? 'border-blue-700 bg-blue-600 text-white'
+                          : 'border-blue-600 bg-white text-blue-700 hover:bg-blue-50'
+                      }`}
+                    >
+                      <Plus className="h-3 w-3" />
+                      Custom Graph (Any Axis)
                     </button>
                   </div>
                 </div>
@@ -2111,6 +2405,346 @@ export const DefenseReportBuilderModal: React.FC<DefenseReportBuilderModalProps>
                     );
                   })}
                 </div>
+
+                {/* User-Added Custom Graphs Strip (auto-exported alongside presets & saved in templates) */}
+                {customGraphs.length > 0 && (
+                  <div className="border-t border-slate-200 pt-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between text-[10.5px] font-bold uppercase tracking-wider text-slate-600">
+                      <span>
+                        Custom Report Graphs ({customGraphs.filter((g) => g.enabled !== false).length}/{customGraphs.length} active)
+                      </span>
+                      <span className="font-normal normal-case text-slate-500">
+                        Auto-included on PDF export &amp; saved in Report Templates
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                      {customGraphs.map((cg) => {
+                        const checked = cg.enabled !== false;
+                        const label =
+                          cg.title ||
+                          `${cg.yChannels
+                            .map(
+                              (id) =>
+                                availableCustomChannels.find((c) => c.id === id)?.shortLabel ?? id
+                            )
+                            .join(', ')} vs ${
+                            availableCustomChannels.find((c) => c.id === cg.xChannel)?.shortLabel ??
+                            cg.xChannel
+                          }`;
+                        return (
+                          <div
+                            key={cg.id}
+                            className={`flex items-center justify-between gap-1.5 border px-2 py-1.5 text-[11px] ${
+                              checked
+                                ? 'border-emerald-600 bg-emerald-50/50 font-semibold text-emerald-950'
+                                : 'border-slate-200 bg-slate-50 text-slate-500'
+                            }`}
+                          >
+                            <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => handleToggleCustomGraph(cg.id)}
+                              />
+                              <span className="truncate" title={label}>
+                                {label}
+                              </span>
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveCustomGraph(cg.id)}
+                              title="Remove custom graph"
+                              className="inline-flex h-5 w-5 shrink-0 items-center justify-center text-slate-400 hover:text-red-600"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Extensible Custom Graph Composer (Single-Axis or Multi-Channel X-vs-Y + Live Preview) */}
+                {showCustomGraphBuilder && (
+                  <div className="grid grid-cols-1 gap-3 border border-blue-200 bg-slate-50/80 p-3 sm:grid-cols-12">
+                    <div className="space-y-2.5 sm:col-span-6">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-slate-800">
+                          Custom Graph Builder (Any Single Axis or X-vs-Y)
+                        </span>
+                      </div>
+
+                      {/* 1-Click Single-Axis Quick Picks */}
+                      <div>
+                        <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                          1-Click Single-Axis Presets (vs. Time)
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {(
+                            [
+                              { ch: 'dx', label: 'ΔX(t)' },
+                              { ch: 'dy', label: 'ΔY(t)' },
+                              ...(has3DData ? [{ ch: 'dz' as const, label: 'ΔZ(t)' }] : []),
+                              { ch: 'vx', label: 'Vx(t)' },
+                              { ch: 'vy', label: 'Vy(t)' },
+                              ...(has3DData ? [{ ch: 'vz' as const, label: 'Vz(t)' }] : []),
+                              { ch: 'ax', label: 'Ax(t)' },
+                              { ch: 'ay', label: 'Ay(t)' },
+                              ...(has3DData ? [{ ch: 'az' as const, label: 'Az(t)' }] : []),
+                              ...(has3DData ? [{ ch: 'gz' as const, label: 'Gz(t)' }] : []),
+                              { ch: 'dropDepth', label: 'Drop(t)' },
+                              { ch: 'pathLength', label: 'Path s(t)' },
+                            ] as Array<{ ch: CustomReportAxisChannel; label: string }>
+                          ).map((qp) => {
+                            const isActive =
+                              draftCustomX === 't' &&
+                              draftCustomY.length === 1 &&
+                              draftCustomY[0] === qp.ch;
+                            return (
+                              <button
+                                key={qp.ch}
+                                type="button"
+                                onClick={() => {
+                                  setDraftCustomX('t');
+                                  setDraftCustomY([qp.ch]);
+                                  setDraftCustomTitle('');
+                                }}
+                                className={`border px-1.5 py-0.5 font-mono text-[10.5px] font-semibold ${
+                                  isActive
+                                    ? 'border-blue-700 bg-blue-600 text-white'
+                                    : 'border-slate-300 bg-white text-slate-700 hover:border-blue-500'
+                                }`}
+                              >
+                                {qp.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Primary Y-Axis & X-Axis Selectors */}
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-[10.5px] font-semibold uppercase tracking-wide text-slate-600">
+                            Y-Axis (Primary Channel)
+                          </label>
+                          <select
+                            value={draftCustomY[0] ?? 'dx'}
+                            onChange={(e) => {
+                              const nextPrimary = e.target.value as CustomReportAxisChannel;
+                              setDraftCustomY((prev) => [
+                                nextPrimary,
+                                ...prev.slice(1).filter((c) => c !== nextPrimary),
+                              ]);
+                            }}
+                            className="h-8 w-full border border-slate-300 bg-white px-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                          >
+                            {customChannelsByGroup
+                              .filter(([grp]) => grp !== 'Time')
+                              .map(([grp, items]) => (
+                                <optgroup key={grp} label={grp}>
+                                  {items.map((c) => (
+                                    <option key={c.id} value={c.id}>
+                                      {c.label} ({c.unit})
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="mb-1 block text-[10.5px] font-semibold uppercase tracking-wide text-slate-600">
+                            X-Axis (Independent)
+                          </label>
+                          <select
+                            value={draftCustomX}
+                            onChange={(e) =>
+                              setDraftCustomX(e.target.value as CustomReportAxisChannel)
+                            }
+                            className="h-8 w-full border border-slate-300 bg-white px-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                          >
+                            {customChannelsByGroup.map(([grp, items]) => (
+                              <optgroup key={grp} label={grp}>
+                                {items.map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.label} ({c.unit})
+                                  </option>
+                                ))}
+                              </optgroup>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      {/* Optional Multi-Trace Overlay Selector */}
+                      <div>
+                        <label className="mb-1 block text-[10.5px] font-semibold uppercase tracking-wide text-slate-600">
+                          Optional Overlay Trace(s) on Same Plot
+                        </label>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {draftCustomY.map((chId, idx) => {
+                            const meta = availableCustomChannels.find((c) => c.id === chId);
+                            return (
+                              <span
+                                key={chId}
+                                className="inline-flex items-center gap-1 border border-slate-300 bg-white px-2 py-0.5 font-mono text-[10.5px] font-semibold text-slate-800"
+                              >
+                                <span
+                                  className="inline-block h-2 w-2"
+                                  style={{ backgroundColor: meta?.color ?? '#2563EB' }}
+                                />
+                                {meta?.shortLabel ?? chId}
+                                {idx > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDraftCustomY((prev) => prev.filter((x) => x !== chId))
+                                    }
+                                    className="ml-0.5 text-slate-400 hover:text-red-600"
+                                    title="Remove overlay trace"
+                                  >
+                                    ×
+                                  </button>
+                                )}
+                              </span>
+                            );
+                          })}
+                          {draftCustomY.length < 4 && (
+                            <div className="flex items-center gap-1">
+                              <select
+                                value={draftOverlayChannelToAdd}
+                                onChange={(e) =>
+                                  setDraftOverlayChannelToAdd(
+                                    e.target.value as CustomReportAxisChannel
+                                  )
+                                }
+                                className="h-7 border border-slate-300 bg-white px-1.5 text-[11px] text-slate-800"
+                              >
+                                {customChannelsByGroup
+                                  .filter(([grp]) => grp !== 'Time')
+                                  .map(([grp, items]) => (
+                                    <optgroup key={grp} label={grp}>
+                                      {items.map((c) => (
+                                        <option key={c.id} value={c.id}>
+                                          + {c.shortLabel} ({c.unit})
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                  ))}
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (!draftCustomY.includes(draftOverlayChannelToAdd)) {
+                                    setDraftCustomY((prev) => [...prev, draftOverlayChannelToAdd]);
+                                  }
+                                }}
+                                className="inline-flex h-7 items-center border border-slate-300 bg-white px-2 text-[11px] font-semibold text-slate-700 hover:border-blue-500 hover:text-blue-700"
+                              >
+                                + Overlay
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Optional Custom Title & Layout */}
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                        <div className="sm:col-span-2">
+                          <label className="mb-1 block text-[10.5px] font-semibold uppercase tracking-wide text-slate-600">
+                            Custom Figure Title (Optional)
+                          </label>
+                          <input
+                            type="text"
+                            value={draftCustomTitle}
+                            onChange={(e) => setDraftCustomTitle(e.target.value)}
+                            placeholder={customGraphPreviewModel?.title ?? 'Auto-generated from selected axes'}
+                            className="h-8 w-full border border-slate-300 bg-white px-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[10.5px] font-semibold uppercase tracking-wide text-slate-600">
+                            PDF Layout
+                          </label>
+                          <select
+                            value={draftCustomLayout}
+                            onChange={(e) =>
+                              setDraftCustomLayout(e.target.value as ReportSnapshotLayout)
+                            }
+                            className="h-8 w-full border border-slate-300 bg-white px-2 text-xs text-slate-900"
+                          >
+                            <option value="pair-2up">2-Up Pair</option>
+                            <option value="full-1up">1-Up Full Width</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-700">
+                        <label className="flex cursor-pointer items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={draftCustomRawOverlay}
+                            onChange={(e) => setDraftCustomRawOverlay(e.target.checked)}
+                          />
+                          <span>Show Raw Unfiltered Overlay</span>
+                        </label>
+                        <label className="flex cursor-pointer items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={draftCustomTheoryRef}
+                            onChange={(e) => setDraftCustomTheoryRef(e.target.checked)}
+                          />
+                          <span>Vacuum Ref (½gt² / √2gh)</span>
+                        </label>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={handleAddCustomGraphToSuite}
+                          disabled={!customGraphPreviewModel}
+                          className="inline-flex h-8 items-center gap-1.5 border border-blue-700 bg-blue-600 px-3 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-45"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          Add to Report Suite
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleQueueDraftCustomGraphNow}
+                          disabled={!customGraphPreviewModel}
+                          className="inline-flex h-8 items-center gap-1.5 border border-slate-700 bg-slate-800 px-3 text-xs font-semibold text-white hover:bg-slate-900 disabled:opacity-45"
+                        >
+                          Queue into Snapshots Now
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Live Publication-Light Vector Preview */}
+                    <div className="flex flex-col justify-between sm:col-span-6">
+                      <div className="mb-1 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
+                        <span>Live Publication-Light Preview</span>
+                        {customGraphPreviewModel && (
+                          <span className="font-mono text-[10px] text-slate-600">
+                            N = {customGraphPreviewModel.points.length} pts
+                          </span>
+                        )}
+                      </div>
+                      {customGraphPreviewUrl ? (
+                        <img
+                          src={customGraphPreviewUrl}
+                          alt={customGraphPreviewModel?.title ?? 'Custom Graph Preview'}
+                          className="h-56 w-full border border-slate-300 bg-white object-contain"
+                        />
+                      ) : (
+                        <div className="flex h-56 items-center justify-center border border-dashed border-slate-300 bg-white text-xs text-slate-500">
+                          Track requires at least 2 valid finite frames for the selected axes.
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Multi-View 3D Spatial Trajectory Generator + Custom Camera Angle */}

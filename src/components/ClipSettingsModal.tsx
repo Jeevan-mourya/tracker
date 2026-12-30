@@ -25,6 +25,12 @@ import {
   detectStereoSpanMismatch,
 } from '../utils/stereoSync';
 import type { IrigTimingMetadata } from '../video/unifiedFrameSource';
+import {
+  formatContainerFpsSourceBadge,
+  formatFpsDisplay,
+  resolveEffectiveCaptureFps,
+  resolveEffectiveContainerFps,
+} from '../utils/videoFramerateProbe';
 
 interface ClipSettingsModalProps {
   isOpen: boolean;
@@ -55,16 +61,26 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
   const [startFrame, setStartFrame] = useState(clip.startFrame.toString());
   const [endFrame, setEndFrame] = useState(clip.endFrame.toString());
   const [stepSize, setStepSize] = useState(clip.stepSize.toString());
-  const [fps, setFps] = useState(clip.fps.toString());
-  const [playbackFps, setPlaybackFps] = useState((clip.playbackFps || 30).toString());
+  const [fps, setFps] = useState(resolveEffectiveCaptureFps(clip).toString());
+  const [playbackFps, setPlaybackFps] = useState(resolveEffectiveContainerFps(clip).toString());
+  const [containerFpsAuto, setContainerFpsAuto] = useState<boolean>(clip.containerFpsAuto !== false);
+  const [captureFpsManual, setCaptureFpsManual] = useState<boolean>(Boolean(clip.captureFpsManual));
   const [startTime, setStartTime] = useState((clip.startTime ?? 0).toString());
   const [selectedCamera, setSelectedCamera] = useState<string>(clip.cameraModel || 'photron-saz');
   const [timeUnit, setTimeUnit] = useState<'auto' | 's' | 'ms' | 'us' | 'ns'>(clip.timeUnit || 'auto');
 
   // Camera 2 settings
   const initialCam2Clip = resolveEffectiveClipCam2(triangulation);
-  const [fpsCam2, setFpsCam2] = useState(initialCam2Clip.fps.toString());
-  const [playbackFpsCam2, setPlaybackFpsCam2] = useState((initialCam2Clip.playbackFps || 30).toString());
+  const [fpsCam2, setFpsCam2] = useState(resolveEffectiveCaptureFps(initialCam2Clip).toString());
+  const [playbackFpsCam2, setPlaybackFpsCam2] = useState(
+    resolveEffectiveContainerFps(initialCam2Clip).toString()
+  );
+  const [containerFpsAutoCam2, setContainerFpsAutoCam2] = useState<boolean>(
+    initialCam2Clip.containerFpsAuto !== false
+  );
+  const [captureFpsManualCam2, setCaptureFpsManualCam2] = useState<boolean>(
+    Boolean(initialCam2Clip.captureFpsManual)
+  );
   const [startFrameCam2, setStartFrameCam2] = useState(initialCam2Clip.startFrame.toString());
   const [endFrameCam2, setEndFrameCam2] = useState(initialCam2Clip.endFrame.toString());
   const [stepSizeCam2, setStepSizeCam2] = useState(initialCam2Clip.stepSize.toString());
@@ -120,15 +136,19 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
     setStartFrame(clip.startFrame.toString());
     setEndFrame(clip.endFrame.toString());
     setStepSize(clip.stepSize.toString());
-    setFps((clip.fps || triangulation?.fpsCam1 || 30).toString());
-    setPlaybackFps((clip.playbackFps || (clip.fps > 240 ? 30 : clip.fps) || 30).toString());
+    setFps(resolveEffectiveCaptureFps(clip).toString());
+    setPlaybackFps(resolveEffectiveContainerFps(clip).toString());
+    setContainerFpsAuto(clip.containerFpsAuto !== false);
+    setCaptureFpsManual(Boolean(clip.captureFpsManual));
     setStartTime((clip.startTime ?? 0).toString());
     setSelectedCamera(clip.cameraModel || 'photron-saz');
     setTimeUnit(clip.timeUnit || 'auto');
 
     const liveCam2 = resolveEffectiveClipCam2(triangulation);
-    setFpsCam2(liveCam2.fps.toString());
-    setPlaybackFpsCam2((liveCam2.playbackFps || (liveCam2.fps > 240 ? 30 : liveCam2.fps) || 30).toString());
+    setFpsCam2(resolveEffectiveCaptureFps(liveCam2).toString());
+    setPlaybackFpsCam2(resolveEffectiveContainerFps(liveCam2).toString());
+    setContainerFpsAutoCam2(liveCam2.containerFpsAuto !== false);
+    setCaptureFpsManualCam2(Boolean(liveCam2.captureFpsManual));
     setStartFrameCam2(liveCam2.startFrame.toString());
     setEndFrameCam2(liveCam2.endFrame.toString());
     setStepSizeCam2(liveCam2.stepSize.toString());
@@ -174,24 +194,19 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
 
   const applyPresetCam1 = (presetFps: number) => {
     setFps(presetFps.toString());
+    setCaptureFpsManual(true);
     setCam1Dirty(true);
   };
 
   const applyPresetCam2 = (presetFps: number) => {
     setFpsCam2(presetFps.toString());
+    setCaptureFpsManualCam2(true);
     setCam2Dirty(true);
   };
 
   const handleSelectCamera = (cameraId: string) => {
     setSelectedCamera(cameraId);
     setCam1Dirty(true);
-    const cam = DEFENSE_HIGH_SPEED_CAMERAS.find((c) => c.id === cameraId);
-    if (cam && cam.defaultFpsOptions.length > 0) {
-      const targetFps = cam.defaultFpsOptions.includes(10000)
-        ? 10000
-        : cam.defaultFpsOptions[Math.floor(cam.defaultFpsOptions.length / 2)];
-      setFps(targetFps.toString());
-    }
   };
 
   const handleSave = (e: React.FormEvent) => {
@@ -205,8 +220,8 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
     const parsedEnd1 = parseInt(endFrame, 10);
     const end = Math.max(s, Number.isFinite(parsedEnd1) ? parsedEnd1 : maxCam1End);
     const step = Math.max(1, parseInt(stepSize, 10) || 1);
-    const fRate = Math.max(0.1, parseFloat(fps) || 30);
     const pFps = Math.max(1, parseFloat(playbackFps) || 30);
+    const fRate = captureFpsManual ? Math.max(0.1, parseFloat(fps) || pFps) : pFps;
     const t0 = parseFloat(startTime) || 0;
     const dt = step / fRate;
 
@@ -218,7 +233,16 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
           endFrame: end,
           stepSize: step,
           fps: fRate,
+          captureFps: fRate,
+          captureFpsManual,
           playbackFps: pFps,
+          containerFps: pFps,
+          containerFpsAuto,
+          containerFpsSource: containerFpsAuto
+            ? clip.containerFpsSource && clip.containerFpsSource !== 'manual'
+              ? clip.containerFpsSource
+              : 'default'
+            : 'manual',
           startTime: t0,
           frameDt: dt,
           dt,
@@ -235,9 +259,14 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
       : {};
 
     const existingCam2 = resolveEffectiveClipCam2(triangulation);
+    const pFps2 = shouldWriteCam2
+      ? Math.max(1, parseFloat(playbackFpsCam2) || 30)
+      : resolveEffectiveContainerFps(existingCam2);
     const fRate2 = shouldWriteCam2
-      ? Math.max(0.1, parseFloat(fpsCam2) || 30)
-      : existingCam2.fps;
+      ? captureFpsManualCam2
+        ? Math.max(0.1, parseFloat(fpsCam2) || pFps2)
+        : pFps2
+      : resolveEffectiveCaptureFps(existingCam2);
     const s2 = shouldWriteCam2
       ? Math.max(0, parseInt(startFrameCam2, 10) || 0)
       : existingCam2.startFrame;
@@ -248,16 +277,13 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
     const step2 = shouldWriteCam2
       ? Math.max(1, parseInt(stepSizeCam2, 10) || 1)
       : existingCam2.stepSize;
-    const pFps2 = shouldWriteCam2
-      ? Math.max(1, parseFloat(playbackFpsCam2) || 30)
-      : existingCam2.playbackFps || 30;
     const t02 = shouldWriteCam2 ? parseFloat(startTimeCam2) || 0 : existingCam2.startTime ?? 0;
     const dt2 = step2 / fRate2;
 
     const n = Math.max(0, parseInt(anchorCam1, 10) || 0);
     const m = Math.max(0, parseInt(anchorCam2, 10) || 0);
     const tolSec = Math.max(0.0001, (parseFloat(syncToleranceMs) || 5) / 1000);
-    const effectiveFps1 = shouldWriteCam1 ? fRate : clip.fps || triangulation?.fpsCam1 || 30;
+    const effectiveFps1 = shouldWriteCam1 ? fRate : resolveEffectiveCaptureFps(clip);
 
     const triUpdates: Partial<TriangulationConfig> | undefined =
       shouldWriteCam2 || shouldWriteSync
@@ -269,6 +295,8 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                   clipCam2: {
                     ...existingCam2,
                     fps: fRate2,
+                    captureFps: fRate2,
+                    captureFpsManual: captureFpsManualCam2,
                     startFrame: s2,
                     endFrame: end2,
                     stepSize: step2,
@@ -277,6 +305,14 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     dt: dt2,
                     totalFrames: Math.max(existingCam2.totalFrames || 1, end2 + 1),
                     playbackFps: pFps2,
+                    containerFps: pFps2,
+                    containerFpsAuto: containerFpsAutoCam2,
+                    containerFpsSource: containerFpsAutoCam2
+                      ? existingCam2.containerFpsSource &&
+                        existingCam2.containerFpsSource !== 'manual'
+                        ? existingCam2.containerFpsSource
+                        : 'default'
+                      : 'manual',
                     userTrimmed: true,
                   },
                 }
@@ -442,30 +478,33 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                 </div>
               </div>
 
-              {/* Primary Timing Parameters: Sensor fps vs Container playback fps */}
+              {/* Primary Timing Parameters: Auto Container FPS (Video Stepping) vs Strictly Manual Capture FPS (Physics Δt) */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-white border border-[#808080] p-2.5 rounded-[2px]">
-                <div>
-                  <label className="block text-black mb-1 font-bold">
-                    Cam 1 Sensor Capture Rate (f₁ in fps):
-                  </label>
-                  <input
-                    id="clip-fps"
-                    type="number"
-                    step="any"
-                    min="0.1"
-                    value={fps}
-                    onChange={(e) => { setFps(e.target.value); setCam1Dirty(true); }}
-                    className="w-full bg-[#fdfdfd] border-2 border-[#1e3a5f] rounded-[2px] px-2.5 py-1 text-sm text-black font-mono font-bold outline-none"
-                  />
-                  <span className="text-[10px] text-[#555555]">
-                    Physical time step &Delta;t₁ = 1/{currentFps.toLocaleString()} s ({calculatedDtMs.toFixed(3)} ms)
-                  </span>
-                </div>
-
-                <div>
-                  <label className="block text-black mb-1 font-bold">
-                    Cam 1 Container Playback Rate (fps):
-                  </label>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-1">
+                    <label className="text-black font-bold">
+                      Container FPS (Video Stepping):
+                    </label>
+                    <label className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#1e3a5f] cursor-pointer">
+                      <input
+                        id="clip-auto-container-fps"
+                        type="checkbox"
+                        checked={containerFpsAuto}
+                        onChange={(e) => {
+                          const nextAuto = e.target.checked;
+                          setContainerFpsAuto(nextAuto);
+                          if (nextAuto && clip.containerFps && clip.containerFps > 0) {
+                            setPlaybackFps(clip.containerFps.toString());
+                            if (!captureFpsManual) {
+                              setFps(clip.containerFps.toString());
+                            }
+                          }
+                          setCam1Dirty(true);
+                        }}
+                      />
+                      <span>Auto</span>
+                    </label>
+                  </div>
                   <input
                     id="clip-playback-fps"
                     type="number"
@@ -473,11 +512,62 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
                     min="1"
                     max="240"
                     value={playbackFps}
-                    onChange={(e) => { setPlaybackFps(e.target.value); setCam1Dirty(true); }}
+                    onChange={(e) => {
+                      setPlaybackFps(e.target.value);
+                      setContainerFpsAuto(false);
+                      if (!captureFpsManual) {
+                        setFps(e.target.value);
+                      }
+                      setCam1Dirty(true);
+                    }}
                     className="w-full bg-white border border-[#808080] rounded-[2px] px-2.5 py-1 text-sm text-black font-mono outline-none"
                   />
-                  <span className="text-[10px] text-[#555555]">
-                    Browser media seek rate (default 30 fps)
+                  <div className="flex items-center justify-between gap-1 text-[9.5px]">
+                    <span className="font-mono font-semibold text-[#1e3a5f]">
+                      {formatContainerFpsSourceBadge(
+                        containerFpsAuto ? clip.containerFpsSource : 'manual',
+                        containerFpsAuto
+                      )}
+                      {clip.isVfr ? ' · VFR' : ''}
+                    </span>
+                    <span className="text-[#555555]">Playback &amp; auto-track seek</span>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-1">
+                    <label className="text-black font-bold">
+                      Capture FPS (Physics &Delta;t):
+                    </label>
+                    <button
+                      id="btn-sync-capture-to-container"
+                      type="button"
+                      onClick={() => {
+                        setFps(playbackFps);
+                        setCaptureFpsManual(false);
+                        setCam1Dirty(true);
+                      }}
+                      className="px-1.5 py-0.5 bg-[#ece9d8] hover:bg-[#dcd7c4] border border-[#808080] rounded-[2px] text-[9.5px] font-semibold text-black cursor-pointer"
+                      title="Reset Capture FPS 1:1 to Container FPS"
+                    >
+                      Sync to Container
+                    </button>
+                  </div>
+                  <input
+                    id="clip-fps"
+                    type="number"
+                    step="any"
+                    min="0.1"
+                    value={fps}
+                    onChange={(e) => {
+                      setFps(e.target.value);
+                      setCaptureFpsManual(true);
+                      setCam1Dirty(true);
+                    }}
+                    className="w-full bg-[#fdfdfd] border-2 border-[#1e3a5f] rounded-[2px] px-2.5 py-1 text-sm text-black font-mono font-bold outline-none"
+                  />
+                  <span className="block text-[10px] text-[#555555]">
+                    {captureFpsManual ? 'Manual High-Speed' : '1:1 Synced'} &bull; &Delta;t₁ = 1/{formatFpsDisplay(currentFps)} s ({calculatedDtMs.toFixed(3)} ms)
                   </span>
                 </div>
               </div>
@@ -585,39 +675,80 @@ export const ClipSettingsModal: React.FC<ClipSettingsModalProps> = ({
 
               {/* Primary Timing Parameters for Cam 2 */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-white border border-[#808080] p-2.5 rounded-[2px]">
-                <div>
-                  <label className="block text-black mb-1 font-bold">
-                    Cam 2 Sensor Capture Rate (f₂ in fps):
-                  </label>
-                  <input
-                    id="clip-fps-cam2"
-                    type="number"
-                    step="any"
-                    min="0.1"
-                    value={fpsCam2}
-                    onChange={(e) => { setFpsCam2(e.target.value); setCam2Dirty(true); }}
-                    className="w-full bg-[#fdfdfd] border-2 border-emerald-700 rounded-[2px] px-2.5 py-1 text-sm text-black font-mono font-bold outline-none"
-                  />
-                  <span className="text-[10px] text-[#555555]">
-                    Physical time step &Delta;t₂ = 1/{currentFps2.toLocaleString()} s ({calculatedDtMs2.toFixed(3)} ms)
-                  </span>
-                </div>
-
-                <div>
-                  <label className="block text-black mb-1 font-bold">
-                    Cam 2 Container Playback Rate (fps):
-                  </label>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-1">
+                    <label className="text-black font-bold">
+                      Cam 2 Container FPS (Stepping):
+                    </label>
+                    <label className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={containerFpsAutoCam2}
+                        onChange={(e) => {
+                          setContainerFpsAutoCam2(e.target.checked);
+                          setCam2Dirty(true);
+                        }}
+                      />
+                      <span>Auto</span>
+                    </label>
+                  </div>
                   <input
                     type="number"
                     step="any"
                     min="1"
                     max="240"
                     value={playbackFpsCam2}
-                    onChange={(e) => { setPlaybackFpsCam2(e.target.value); setCam2Dirty(true); }}
+                    onChange={(e) => {
+                      setPlaybackFpsCam2(e.target.value);
+                      setContainerFpsAutoCam2(false);
+                      if (!captureFpsManualCam2) {
+                        setFpsCam2(e.target.value);
+                      }
+                      setCam2Dirty(true);
+                    }}
                     className="w-full bg-white border border-[#808080] rounded-[2px] px-2.5 py-1 text-sm text-black font-mono outline-none"
                   />
-                  <span className="text-[10px] text-[#555555]">
-                    Browser media seek rate (default 30 fps)
+                  <span className="block text-[9.5px] font-mono text-emerald-800">
+                    {formatContainerFpsSourceBadge(
+                      containerFpsAutoCam2 ? initialCam2Clip.containerFpsSource : 'manual',
+                      containerFpsAutoCam2
+                    )}
+                    {initialCam2Clip.isVfr ? ' · VFR' : ''}
+                  </span>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-1">
+                    <label className="text-black font-bold">
+                      Cam 2 Capture FPS (Physics &Delta;t):
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFpsCam2(playbackFpsCam2);
+                        setCaptureFpsManualCam2(false);
+                        setCam2Dirty(true);
+                      }}
+                      className="px-1.5 py-0.5 bg-[#ece9d8] hover:bg-[#dcd7c4] border border-[#808080] rounded-[2px] text-[9.5px] font-semibold text-black cursor-pointer"
+                    >
+                      Sync to Container
+                    </button>
+                  </div>
+                  <input
+                    id="clip-fps-cam2"
+                    type="number"
+                    step="any"
+                    min="0.1"
+                    value={fpsCam2}
+                    onChange={(e) => {
+                      setFpsCam2(e.target.value);
+                      setCaptureFpsManualCam2(true);
+                      setCam2Dirty(true);
+                    }}
+                    className="w-full bg-[#fdfdfd] border-2 border-emerald-700 rounded-[2px] px-2.5 py-1 text-sm text-black font-mono font-bold outline-none"
+                  />
+                  <span className="block text-[10px] text-[#555555]">
+                    {captureFpsManualCam2 ? 'Manual High-Speed' : '1:1 Synced'} &bull; &Delta;t₂ = 1/{formatFpsDisplay(currentFps2)} s ({calculatedDtMs2.toFixed(3)} ms)
                   </span>
                 </div>
               </div>

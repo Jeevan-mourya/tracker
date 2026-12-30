@@ -45,7 +45,10 @@ import {
   ChannelSignRule,
   SixDofSignMatrixConfig,
   AnalysisErrorReport,
+  ReleaseBoundaryMode,
+  SaeCfcClass,
 } from '../types';
+import { computeSecondOrderDerivative1D } from './physics';
 import {
   computeSeriesErrorAnalysis,
   MetrologyEvaluationContext,
@@ -322,6 +325,7 @@ export const DEFAULT_SIGNAL_FILTER_CONFIG: SignalFilterConfig = {
   windowSize: 7,
   polyOrder: 2,
   cutoffHz: 45,
+  cfcClass: 60,
 };
 
 export const DEFAULT_GRAPH_CONFIG: GraphConfig = {
@@ -334,6 +338,12 @@ export const DEFAULT_GRAPH_CONFIG: GraphConfig = {
   referenceFrameT0: null,
   relativeToOrigin: true,
   useRelativeTime: true,
+  releaseMode: 'free',
+  releaseFromRestAtT0: false,
+  plotStyleMode: 'sensor',
+  normalizedScaleMode: 'pct_peak',
+  showRawOverlay: false,
+  terminalWindowSamples: 3,
   angleWrapMode: 'unwrapped',
   angleUnit: 'deg',
   coordConvention: 'ENU_Z_UP',
@@ -347,6 +357,21 @@ export const DEFAULT_GRAPH_CONFIG: GraphConfig = {
   zoomDomainX: null,
   zoomDomainY: null,
 };
+
+/**
+ * Resolves canonical ReleaseBoundaryMode ('free' | 'rest_clamped') from GraphConfig,
+ * staying bidirectionally compatible with legacy releaseFromRestAtT0 boolean.
+ */
+export function resolveReleaseBoundaryMode(config?: GraphConfig): ReleaseBoundaryMode {
+  if (!config) return 'free';
+  if (config.releaseMode === 'rest_clamped') {
+    return 'rest_clamped';
+  }
+  if (config.releaseFromRestAtT0 === true) {
+    return 'rest_clamped';
+  }
+  return 'free';
+}
 
 // ============================================================================
 // 1. SAVITZKY-GOLAY & ZERO-PHASE 4TH-ORDER BUTTERWORTH SIGNAL CONDITIONING
@@ -418,34 +443,75 @@ export function computeSavitzkyGolayWeights(
 }
 
 /**
+ * Applies a 1D filter independently over every contiguous finite run in `values`,
+ * preserving `NaN` at non-finite indices so IIR/FIR filters never propagate NaN across gaps.
+ */
+function filterContiguousFiniteRuns(
+  values: number[],
+  minRunLength: number,
+  filterSegment: (seg: number[]) => number[]
+): number[] {
+  const n = values.length;
+  let hasNonFinite = false;
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(values[i])) {
+      hasNonFinite = true;
+      break;
+    }
+  }
+  if (!hasNonFinite) {
+    return n >= minRunLength ? filterSegment(values) : [...values];
+  }
+  const out = new Array<number>(n).fill(Number.NaN);
+  let i = 0;
+  while (i < n) {
+    if (!Number.isFinite(values[i])) {
+      out[i] = Number.NaN;
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j + 1 < n && Number.isFinite(values[j + 1])) {
+      j++;
+    }
+    const seg = values.slice(i, j + 1);
+    const filteredSeg = seg.length >= minRunLength ? filterSegment(seg) : seg;
+    for (let k = 0; k < filteredSeg.length; k++) {
+      out[i + k] = filteredSeg[k];
+    }
+    i = j + 1;
+  }
+  return out;
+}
+
+/**
  * Applies a Savitzky-Golay polynomial smoothing filter to a 1D signal array
- * using reflected boundary padding to prevent edge ringing.
+ * using reflected boundary padding to prevent edge ringing, isolating contiguous finite runs.
  */
 export function applySavitzkyGolayFilter(
   values: number[],
   windowSize: number = 7,
   polyOrder: 2 | 3 = 2
 ): number[] {
-  const n = values.length;
-  if (n < 5) return [...values];
-
   const weights = computeSavitzkyGolayWeights(windowSize, polyOrder);
   const half = (weights.length - 1) / 2;
-  const out = new Array<number>(n);
 
-  for (let i = 0; i < n; i++) {
-    let acc = 0;
-    for (let k = -half; k <= half; k++) {
-      let idx = i + k;
-      if (idx < 0) idx = -idx;
-      if (idx >= n) idx = 2 * (n - 1) - idx;
-      idx = Math.max(0, Math.min(n - 1, idx));
-      acc += values[idx] * weights[k + half];
+  return filterContiguousFiniteRuns(values, 5, (seg) => {
+    const n = seg.length;
+    const out = new Array<number>(n);
+    for (let i = 0; i < n; i++) {
+      let acc = 0;
+      for (let k = -half; k <= half; k++) {
+        let idx = i + k;
+        if (idx < 0) idx = -idx;
+        if (idx >= n) idx = 2 * (n - 1) - idx;
+        idx = Math.max(0, Math.min(n - 1, idx));
+        acc += seg[idx] * weights[k + half];
+      }
+      out[i] = acc;
     }
-    out[i] = acc;
-  }
-
-  return out;
+    return out;
+  });
 }
 
 /**
@@ -475,46 +541,153 @@ export function applyZeroPhaseButterworthFilter(
   const a1 = (2 * (omega2 - 1)) / k;
   const a2 = (1 - sqrt2 * omega + omega2) / k;
 
-  // Pad signal at both ends with odd-symmetric reflection to eliminate startup transient
-  const padLen = Math.min(n - 1, 12);
-  const padded: number[] = [];
-  const firstVal = values[0];
-  const lastVal = values[n - 1];
+  return filterContiguousFiniteRuns(values, 4, (seg) => {
+    const m = seg.length;
+    const padLen = Math.min(m - 1, 12);
+    const padded: number[] = [];
+    const firstVal = seg[0];
+    const lastVal = seg[m - 1];
 
-  for (let i = padLen; i >= 1; i--) {
-    padded.push(2 * firstVal - values[i]);
-  }
-  for (let i = 0; i < n; i++) {
-    padded.push(values[i]);
-  }
-  for (let i = 1; i <= padLen; i++) {
-    padded.push(2 * lastVal - values[n - 1 - i]);
-  }
-
-  const runBiquad = (input: number[]): number[] => {
-    const out = new Array<number>(input.length);
-    let x1 = input[0];
-    let x2 = input[0];
-    let y1 = input[0];
-    let y2 = input[0];
-    for (let i = 0; i < input.length; i++) {
-      const x0 = input[i];
-      const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-      out[i] = y0;
-      x2 = x1;
-      x1 = x0;
-      y2 = y1;
-      y1 = y0;
+    for (let i = padLen; i >= 1; i--) {
+      padded.push(2 * firstVal - seg[i]);
     }
-    return out;
+    for (let i = 0; i < m; i++) {
+      padded.push(seg[i]);
+    }
+    for (let i = 1; i <= padLen; i++) {
+      padded.push(2 * lastVal - seg[m - 1 - i]);
+    }
+
+    const runBiquad = (input: number[]): number[] => {
+      const out = new Array<number>(input.length);
+      let x1 = input[0];
+      let x2 = input[0];
+      let y1 = input[0];
+      let y2 = input[0];
+      for (let i = 0; i < input.length; i++) {
+        const x0 = input[i];
+        const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        out[i] = y0;
+        x2 = x1;
+        x1 = x0;
+        y2 = y1;
+        y1 = y0;
+      }
+      return out;
+    };
+
+    const forward = runBiquad(padded);
+    const reversed = [...forward].reverse();
+    const backward = runBiquad(reversed).reverse();
+
+    return backward.slice(padLen, padLen + m);
+  });
+}
+
+/**
+ * SAE J211/1 4-Pole Phaseless Butterworth Digital Filter (CFC 60 / 180 / 600 / 1000).
+ * Per SAE J211/1 Annex C:
+ *   f_c (-3 dB) = 1.6667 * CFC
+ *   w_d = 2 * pi * CFC * 2.0775
+ *   2nd-order digital biquad run forward + backward (4-pole zero-phase) with odd-symmetric padding.
+ */
+export function applySaeJ211CfcFilter(
+  values: number[],
+  sampleRateHz: number,
+  cfcClass: SaeCfcClass
+): {
+  filtered: number[];
+  requestedCutoffHz: number;
+  effectiveCutoffHz: number;
+  nyquistWarning: string | null;
+} {
+  const n = values.length;
+  const requestedCutoffHz = 1.6667 * cfcClass;
+  const nyquistHz = 0.5 * sampleRateHz;
+
+  if (n < 4 || sampleRateHz <= 0) {
+    return {
+      filtered: [...values],
+      requestedCutoffHz,
+      effectiveCutoffHz: requestedCutoffHz,
+      nyquistWarning:
+        sampleRateHz > 0 && requestedCutoffHz >= nyquistHz
+          ? `Requested SAE J211 CFC ${cfcClass} (${requestedCutoffHz.toFixed(1)} Hz -3 dB) exceeds Nyquist (${nyquistHz.toFixed(1)} Hz @ ${sampleRateHz.toFixed(1)} Hz).`
+          : null,
+    };
+  }
+
+  let nyquistWarning: string | null = null;
+  let effectiveCfc = cfcClass as number;
+  let effectiveCutoffHz = requestedCutoffHz;
+  const maxSafeCutoffHz = 0.45 * sampleRateHz;
+  const maxSafeWdHz = 0.45 * sampleRateHz;
+  const requestedWdHz = 2.0775 * cfcClass;
+
+  if (requestedCutoffHz >= nyquistHz || requestedWdHz >= nyquistHz) {
+    nyquistWarning = `SAE J211 CFC ${cfcClass} (${requestedCutoffHz.toFixed(1)} Hz -3 dB) exceeds Nyquist (${nyquistHz.toFixed(1)} Hz @ ${sampleRateHz.toFixed(1)} Hz). Clamped safely to ${maxSafeCutoffHz.toFixed(1)} Hz.`;
+    effectiveCutoffHz = maxSafeCutoffHz;
+    effectiveCfc = maxSafeWdHz / 2.0775;
+  }
+
+  const dt = 1 / sampleRateHz;
+  const wd = 2 * Math.PI * effectiveCfc * 2.0775;
+  const wa = Math.tan(Math.min(Math.PI * 0.47, (wd * dt) / 2));
+  const wa2 = wa * wa;
+  const sqrt2 = Math.SQRT2;
+  const denom = 1 + sqrt2 * wa + wa2;
+
+  const a0 = wa2 / denom;
+  const a1 = (2 * wa2) / denom;
+  const a2 = wa2 / denom;
+  const b1 = (-2 * (wa2 - 1)) / denom;
+  const b2 = -(1 - sqrt2 * wa + wa2) / denom;
+
+  const filtered = filterContiguousFiniteRuns(values, 4, (seg) => {
+    const m = seg.length;
+    const padLen = Math.min(m - 1, 16);
+    const padded: number[] = [];
+    const firstVal = seg[0];
+    const lastVal = seg[m - 1];
+    for (let i = padLen; i >= 1; i--) {
+      padded.push(2 * firstVal - seg[i]);
+    }
+    for (let i = 0; i < m; i++) {
+      padded.push(seg[i]);
+    }
+    for (let i = 1; i <= padLen; i++) {
+      padded.push(2 * lastVal - seg[m - 1 - i]);
+    }
+
+    const runPass = (input: number[]): number[] => {
+      const out = new Array<number>(input.length);
+      let x1 = input[0];
+      let x2 = input[0];
+      let y1 = input[0];
+      let y2 = input[0];
+      for (let i = 0; i < input.length; i++) {
+        const x0 = input[i];
+        const y0 = a0 * x0 + a1 * x1 + a2 * x2 + b1 * y1 + b2 * y2;
+        out[i] = y0;
+        x2 = x1;
+        x1 = x0;
+        y2 = y1;
+        y1 = y0;
+      }
+      return out;
+    };
+
+    const forward = runPass(padded);
+    const backward = runPass([...forward].reverse()).reverse();
+    return backward.slice(padLen, padLen + m);
+  });
+
+  return {
+    filtered,
+    requestedCutoffHz,
+    effectiveCutoffHz,
+    nyquistWarning,
   };
-
-  // Forward pass (2nd order) + Reverse pass (4th order zero-phase)
-  const forward = runBiquad(padded);
-  const reversed = [...forward].reverse();
-  const backward = runBiquad(reversed).reverse();
-
-  return backward.slice(padLen, padLen + n);
 }
 
 /**
@@ -603,10 +776,11 @@ export function conditionStepsForGraphing(
     return mapped;
   }
 
-  // Estimate sample rate Hz from valid consecutive steps
+  // Identify valid observations and compute capture sample rate strictly from contiguous valid pairs
+  const validMask: boolean[] = mapped.map((s) => isStepValidObservation(s));
   const validIndices: number[] = [];
   for (let i = 0; i < mapped.length; i++) {
-    if (isStepValidObservation(mapped[i])) {
+    if (validMask[i]) {
       validIndices.push(i);
     }
   }
@@ -614,13 +788,24 @@ export function conditionStepsForGraphing(
 
   let dtSum = 0;
   let dtCount = 0;
-  for (let i = 1; i < validIndices.length; i++) {
-    const dt =
-      getStepEventTime(mapped[validIndices[i]]) -
-      getStepEventTime(mapped[validIndices[i - 1]]);
-    if (dt > 1e-7) {
-      dtSum += dt;
-      dtCount++;
+  for (let i = 1; i < mapped.length; i++) {
+    if (validMask[i] && validMask[i - 1]) {
+      const dt = getStepEventTime(mapped[i]) - getStepEventTime(mapped[i - 1]);
+      if (dt > 1e-7) {
+        dtSum += dt;
+        dtCount++;
+      }
+    }
+  }
+  if (dtCount === 0) {
+    for (let i = 1; i < validIndices.length; i++) {
+      const dt =
+        getStepEventTime(mapped[validIndices[i]]) -
+        getStepEventTime(mapped[validIndices[i - 1]]);
+      if (dt > 1e-7) {
+        dtSum += dt;
+        dtCount++;
+      }
     }
   }
   const avgDt = dtCount > 0 ? dtSum / dtCount : 0.002;
@@ -634,173 +819,193 @@ export function conditionStepsForGraphing(
         filterConfig.polyOrder || 2
       );
     }
-    if (filterConfig.type === 'butterworth') {
-      return applyZeroPhaseButterworthFilter(
-        arr,
-        sampleRateHz,
-        filterConfig.cutoffHz || 45
-      );
+    if (filterConfig.type === 'butterworth' || filterConfig.type === 'butterworth_zp') {
+      const safeCut = Math.min(0.45 * sampleRateHz, filterConfig.cutoffHz || 45);
+      return applyZeroPhaseButterworthFilter(arr, sampleRateHz, safeCut);
+    }
+    if (filterConfig.type === 'cfc_j211') {
+      return applySaeJ211CfcFilter(arr, sampleRateHz, filterConfig.cfcClass ?? 60).filtered;
     }
     return arr;
   };
 
-  // Unwrap angles prior to low-pass filtering so ±180° transitions are never blurred
+  // Unwrap angles across valid steps prior to low-pass filtering so ±180° transitions are never blurred
   const validSteps = validIndices.map((idx) => mapped[idx]);
   const unwrappedRoll = unwrapAngleSequenceDeg(validSteps, 'roll');
   const unwrappedPitch = unwrapAngleSequenceDeg(validSteps, 'pitch');
   const unwrappedYaw = unwrapAngleSequenceDeg(validSteps, 'yaw');
 
   const hasTriangulatedDepth = (s: PointStep): boolean =>
+    isStepValidObservation(s) &&
     !s.isMonocularOnly &&
-    !s.rejected &&
-    s.valid !== false &&
     s.z !== undefined &&
     s.z !== null &&
     Number.isFinite(s.z);
 
-  const xs = filterSeries(validSteps.map((s) => s.x));
-  const ys = filterSeries(validSteps.map((s) => s.y));
-
-  // Filter Z strictly across triangulated depth steps so monocular points never bleed into Z
-  const depthValidIndices = validIndices.filter((idx) => hasTriangulatedDepth(mapped[idx]));
-  const depthFilteredZ =
-    depthValidIndices.length >= 4
-      ? filterSeries(depthValidIndices.map((idx) => mapped[idx].z!))
-      : depthValidIndices.map((idx) => mapped[idx].z!);
-  const depthZByIdx = new Map<number, number>();
-  for (let d = 0; d < depthValidIndices.length; d++) {
-    depthZByIdx.set(depthValidIndices[d], depthFilteredZ[d]);
-  }
+  // Mask invalid/occluded steps as NaN so filters isolate contiguous valid runs without bridging gaps
+  const fullXs = filterSeries(mapped.map((s, idx) => (validMask[idx] ? s.x : Number.NaN)));
+  const fullYs = filterSeries(mapped.map((s, idx) => (validMask[idx] ? s.y : Number.NaN)));
+  const fullZs = filterSeries(
+    mapped.map((s) => (hasTriangulatedDepth(s) ? (s.z as number) : Number.NaN))
+  );
 
   const hasRoll = validSteps.every((s) => extractRawAngleDeg(s, 'roll') !== null);
   const hasPitch = validSteps.every((s) => extractRawAngleDeg(s, 'pitch') !== null);
   const hasYaw = validSteps.every((s) => extractRawAngleDeg(s, 'yaw') !== null);
 
-  const rolls = hasRoll
-    ? filterSeries(validSteps.map((s) => unwrappedRoll.get(getStepUniqueKey(s)) ?? 0))
+  const fullRolls = hasRoll
+    ? filterSeries(
+        mapped.map((s, idx) =>
+          validMask[idx] ? (unwrappedRoll.get(getStepUniqueKey(s)) ?? 0) : Number.NaN
+        )
+      )
     : null;
-  const pitches = hasPitch
-    ? filterSeries(validSteps.map((s) => unwrappedPitch.get(getStepUniqueKey(s)) ?? 0))
+  const fullPitches = hasPitch
+    ? filterSeries(
+        mapped.map((s, idx) =>
+          validMask[idx] ? (unwrappedPitch.get(getStepUniqueKey(s)) ?? 0) : Number.NaN
+        )
+      )
     : null;
-  const yaws = hasYaw
-    ? filterSeries(validSteps.map((s) => unwrappedYaw.get(getStepUniqueKey(s)) ?? 0))
+  const fullYaws = hasYaw
+    ? filterSeries(
+        mapped.map((s, idx) =>
+          validMask[idx] ? (unwrappedYaw.get(getStepUniqueKey(s)) ?? 0) : Number.NaN
+        )
+      )
     : null;
 
-  const result = mapped.map((s) => ({ ...s }));
+  const result = mapped.map((s, idx) => {
+    if (!validMask[idx]) {
+      return {
+        ...s,
+        vx: null,
+        vy: null,
+        vz: null,
+        v: null,
+        ax: null,
+        ay: null,
+        az: null,
+        a: null,
+        gForce: null,
+        machNumber: null,
+      };
+    }
+    const next: PointStep = { ...s };
+    if (Number.isFinite(fullXs[idx])) next.x = fullXs[idx];
+    if (Number.isFinite(fullYs[idx])) next.y = fullYs[idx];
+    if (hasTriangulatedDepth(s) && Number.isFinite(fullZs[idx])) {
+      next.z = fullZs[idx];
+    }
+    if (fullRolls && Number.isFinite(fullRolls[idx])) {
+      next.roll = fullRolls[idx];
+      next.rollDeg = fullRolls[idx];
+    }
+    if (fullPitches && Number.isFinite(fullPitches[idx])) {
+      next.pitch = fullPitches[idx];
+      next.elevationDeg = fullPitches[idx];
+    }
+    if (fullYaws && Number.isFinite(fullYaws[idx])) {
+      next.yaw = fullYaws[idx];
+      next.azimuthDeg = fullYaws[idx];
+    }
+    return next;
+  });
 
-  for (let k = 0; k < validIndices.length; k++) {
-    const idx = validIndices[k];
-    result[idx].x = xs[k];
-    result[idx].y = ys[k];
-    if (depthZByIdx.has(idx)) {
-      result[idx].z = depthZByIdx.get(idx);
-    }
-    if (rolls) {
-      result[idx].roll = rolls[k];
-      result[idx].rollDeg = rolls[k];
-    }
-    if (pitches) {
-      result[idx].pitch = pitches[k];
-      result[idx].elevationDeg = pitches[k];
-    }
-    if (yaws) {
-      result[idx].yaw = yaws[k];
-      result[idx].azimuthDeg = yaws[k];
-    }
+  // Differentiate strictly within contiguous valid runs (never across occluded or monocular boundaries)
+  const fullTimes = result.map((s, idx) => (validMask[idx] ? getStepEventTime(s) : Number.NaN));
+  const fullVxs = computeSecondOrderDerivative1D(
+    fullTimes,
+    result.map((s, idx) => (validMask[idx] ? s.x : Number.NaN))
+  );
+  const fullVys = computeSecondOrderDerivative1D(
+    fullTimes,
+    result.map((s, idx) => (validMask[idx] ? s.y : Number.NaN))
+  );
+  const fullVzs = computeSecondOrderDerivative1D(
+    fullTimes,
+    result.map((s) => (hasTriangulatedDepth(s) ? (s.z as number) : Number.NaN))
+  );
+  const fullOmegaRolls = fullRolls
+    ? computeSecondOrderDerivative1D(
+        fullTimes,
+        result.map((s, idx) =>
+          validMask[idx] && typeof s.roll === 'number' && Number.isFinite(s.roll)
+            ? s.roll
+            : Number.NaN
+        )
+      )
+    : null;
+  const fullOmegaPitches = fullPitches
+    ? computeSecondOrderDerivative1D(
+        fullTimes,
+        result.map((s, idx) =>
+          validMask[idx] && typeof s.pitch === 'number' && Number.isFinite(s.pitch)
+            ? s.pitch
+            : Number.NaN
+        )
+      )
+    : null;
+  const fullOmegaYaws = fullYaws
+    ? computeSecondOrderDerivative1D(
+        fullTimes,
+        result.map((s, idx) =>
+          validMask[idx] && typeof s.yaw === 'number' && Number.isFinite(s.yaw)
+            ? s.yaw
+            : Number.NaN
+        )
+      )
+    : null;
+
+  for (let i = 0; i < result.length; i++) {
+    if (!validMask[i]) continue;
+    const vx = fullVxs[i];
+    const vy = fullVys[i];
+    const vz = fullVzs[i];
+    result[i].vx = vx;
+    result[i].vy = vy;
+    result[i].vz = vz;
+    result[i].v =
+      vx !== null && vy !== null
+        ? vz !== null
+          ? Math.hypot(vx, vy, vz)
+          : Math.hypot(vx, vy)
+        : null;
+    result[i].machNumber = result[i].v !== null ? result[i].v! / localSoundSpeed : null;
+    if (fullOmegaRolls) result[i].omegaRoll = fullOmegaRolls[i];
+    if (fullOmegaPitches) result[i].omegaPitch = fullOmegaPitches[i];
+    if (fullOmegaYaws) result[i].omegaYaw = fullOmegaYaws[i];
   }
 
-  // Recompute clean 1st derivatives (velocity & angular velocity) from conditioned coordinates
-  for (let k = 0; k < validIndices.length; k++) {
-    const idx = validIndices[k];
-    const prevIdx = validIndices[Math.max(0, k - 1)];
-    const nextIdx = validIndices[Math.min(validIndices.length - 1, k + 1)];
-    const dt = Math.max(
-      1e-7,
-      getStepEventTime(result[nextIdx]) - getStepEventTime(result[prevIdx])
-    );
+  // Recompute clean 2nd-order 2nd derivatives (acceleration) strictly within contiguous valid velocity runs
+  const fullAxs = computeSecondOrderDerivative1D(
+    fullTimes,
+    fullVxs.map((v) => (v !== null ? v : Number.NaN))
+  );
+  const fullAys = computeSecondOrderDerivative1D(
+    fullTimes,
+    fullVys.map((v) => (v !== null ? v : Number.NaN))
+  );
+  const fullAzs = computeSecondOrderDerivative1D(
+    fullTimes,
+    fullVzs.map((v) => (v !== null ? v : Number.NaN))
+  );
 
-    result[idx].vx = (result[nextIdx].x - result[prevIdx].x) / dt;
-    result[idx].vy = (result[nextIdx].y - result[prevIdx].y) / dt;
-
-    // Never differentiate Z across an isMonocularOnly boundary
-    let vzVal: number | null = null;
-    if (hasTriangulatedDepth(result[idx])) {
-      const prevZIdx = k > 0 && hasTriangulatedDepth(result[validIndices[k - 1]]) ? validIndices[k - 1] : -1;
-      const nextZIdx =
-        k < validIndices.length - 1 && hasTriangulatedDepth(result[validIndices[k + 1]])
-          ? validIndices[k + 1]
-          : -1;
-      if (prevZIdx >= 0 && nextZIdx >= 0) {
-        const dtZ = Math.max(1e-7, getStepEventTime(result[nextZIdx]) - getStepEventTime(result[prevZIdx]));
-        vzVal = (result[nextZIdx].z! - result[prevZIdx].z!) / dtZ;
-      } else if (nextZIdx >= 0) {
-        const dtZ = Math.max(1e-7, getStepEventTime(result[nextZIdx]) - getStepEventTime(result[idx]));
-        vzVal = (result[nextZIdx].z! - result[idx].z!) / dtZ;
-      } else if (prevZIdx >= 0) {
-        const dtZ = Math.max(1e-7, getStepEventTime(result[idx]) - getStepEventTime(result[prevZIdx]));
-        vzVal = (result[idx].z! - result[prevZIdx].z!) / dtZ;
-      }
-    }
-    result[idx].vz = vzVal;
-    result[idx].v =
-      vzVal !== null
-        ? Math.hypot(result[idx].vx!, result[idx].vy!, vzVal)
-        : Math.hypot(result[idx].vx!, result[idx].vy!);
-    result[idx].machNumber = result[idx].v! / localSoundSpeed;
-
-    if (rolls) {
-      result[idx].omegaRoll = ((result[nextIdx].roll ?? 0) - (result[prevIdx].roll ?? 0)) / dt;
-    }
-    if (pitches) {
-      result[idx].omegaPitch = ((result[nextIdx].pitch ?? 0) - (result[prevIdx].pitch ?? 0)) / dt;
-    }
-    if (yaws) {
-      result[idx].omegaYaw = ((result[nextIdx].yaw ?? 0) - (result[prevIdx].yaw ?? 0)) / dt;
-    }
-  }
-
-  // Recompute clean 2nd derivatives (acceleration & angular acceleration)
-  for (let k = 0; k < validIndices.length; k++) {
-    const idx = validIndices[k];
-    const prevIdx = validIndices[Math.max(0, k - 1)];
-    const nextIdx = validIndices[Math.min(validIndices.length - 1, k + 1)];
-    const dt = Math.max(
-      1e-7,
-      getStepEventTime(result[nextIdx]) - getStepEventTime(result[prevIdx])
-    );
-
-    result[idx].ax = ((result[nextIdx].vx ?? 0) - (result[prevIdx].vx ?? 0)) / dt;
-    result[idx].ay = ((result[nextIdx].vy ?? 0) - (result[prevIdx].vy ?? 0)) / dt;
-
-    let azVal: number | null = null;
-    if (hasTriangulatedDepth(result[idx]) && result[idx].vz !== null && result[idx].vz !== undefined) {
-      const prevVZIdx =
-        k > 0 && hasTriangulatedDepth(result[validIndices[k - 1]]) && result[validIndices[k - 1]].vz != null
-          ? validIndices[k - 1]
-          : -1;
-      const nextVZIdx =
-        k < validIndices.length - 1 &&
-        hasTriangulatedDepth(result[validIndices[k + 1]]) &&
-        result[validIndices[k + 1]].vz != null
-          ? validIndices[k + 1]
-          : -1;
-      if (prevVZIdx >= 0 && nextVZIdx >= 0) {
-        const dtZ = Math.max(1e-7, getStepEventTime(result[nextVZIdx]) - getStepEventTime(result[prevVZIdx]));
-        azVal = (result[nextVZIdx].vz! - result[prevVZIdx].vz!) / dtZ;
-      } else if (nextVZIdx >= 0) {
-        const dtZ = Math.max(1e-7, getStepEventTime(result[nextVZIdx]) - getStepEventTime(result[idx]));
-        azVal = (result[nextVZIdx].vz! - result[idx].vz!) / dtZ;
-      } else if (prevVZIdx >= 0) {
-        const dtZ = Math.max(1e-7, getStepEventTime(result[idx]) - getStepEventTime(result[prevVZIdx]));
-        azVal = (result[idx].vz! - result[prevVZIdx].vz!) / dtZ;
-      }
-    }
-    result[idx].az = azVal;
-    result[idx].a =
-      azVal !== null
-        ? Math.hypot(result[idx].ax!, result[idx].ay!, azVal)
-        : Math.hypot(result[idx].ax!, result[idx].ay!);
-    result[idx].gForce = result[idx].a! / 9.80665;
+  for (let i = 0; i < result.length; i++) {
+    if (!validMask[i]) continue;
+    const ax = fullAxs[i];
+    const ay = fullAys[i];
+    const az = fullAzs[i];
+    result[i].ax = ax;
+    result[i].ay = ay;
+    result[i].az = az;
+    result[i].a =
+      ax !== null && ay !== null
+        ? az !== null
+          ? Math.hypot(ax, ay, az)
+          : Math.hypot(ax, ay)
+        : null;
+    result[i].gForce = result[i].a !== null ? result[i].a! / 9.80665 : null;
   }
 
   return result;
@@ -1137,6 +1342,7 @@ export function unwrapAngleSequenceDeg(
  */
 export function isStepValidObservation(step: PointStep | null | undefined): boolean {
   if (!step || step.rejected || step.valid === false) return false;
+  if (step.tracking?.status === 'occluded' || step.tracking?.status === 'failed') return false;
   if (step.x === null || step.x === undefined || !Number.isFinite(step.x)) return false;
   if (step.y === null || step.y === undefined || !Number.isFinite(step.y)) return false;
   const t = getStepEventTime(step);
@@ -1718,11 +1924,227 @@ function resolveStepChannelSigma(
 }
 
 /**
+ * Applies the physical stationary-release boundary condition v(t0) = 0 m/s strictly
+ * at the reference origin step t0 (for drop tests / store release from rest).
+ * Uses a weighted constrained quadratic fit r(tau) = r(t0) + 0.5*a0*tau^2 over
+ * [t0, t0+1, t0+2, t0+3] to compute a(t0) AND reconciles a(t0+1) cleanly from v(t0)=0
+ * so clamping v(t0)=0 NEVER introduces an artificial acceleration spike at frame 0 or frame 1.
+ */
+export function applyReleaseFromRestBoundary(
+  steps: PointStep[],
+  referenceFrameT0?: number | null,
+  soundSpeedMps?: number
+): PointStep[] {
+  if (!steps || steps.length === 0) return [];
+  const sorted = [...steps].sort(compareStepsChronologically).map((s) => ({ ...s }));
+  const refStep = resolveReferenceStep(sorted, referenceFrameT0);
+  if (!refStep) return sorted;
+
+  const refKey = getStepUniqueKey(refStep);
+  const validIndices: number[] = [];
+  let refValidPos = -1;
+  for (let i = 0; i < sorted.length; i++) {
+    if (isStepValidObservation(sorted[i])) {
+      if (getStepUniqueKey(sorted[i]) === refKey) {
+        refValidPos = validIndices.length;
+      }
+      validIndices.push(i);
+    }
+  }
+  if (refValidPos < 0) return sorted;
+
+  const refIdx = validIndices[refValidPos];
+  const target = sorted[refIdx];
+  const hasDepth = (s: PointStep): boolean =>
+    !s.isMonocularOnly && s.z !== undefined && s.z !== null && Number.isFinite(s.z);
+  const hasZ = hasDepth(target);
+
+  target.vx = 0;
+  target.vy = 0;
+  if (hasZ) {
+    target.vz = 0;
+  }
+  target.v = 0;
+  target.machNumber = 0;
+  target.kineticEnergy = 0;
+
+  // Constrained quadratic release fit r(tau) = r0 + 0.5 * a0 * tau^2 over [t0, t0+1, t0+2, t0+3]
+  const fitCount = Math.min(4, validIndices.length - refValidPos);
+  if (fitCount >= 2) {
+    const t0 = getStepEventTime(target);
+    const fitWeights = [0, 1.0, 0.75, 0.45];
+    let numX = 0;
+    let numY = 0;
+    let numZ = 0;
+    let denXY = 0;
+    let denZ = 0;
+
+    for (let offset = 1; offset < fitCount; offset++) {
+      const sk = sorted[validIndices[refValidPos + offset]];
+      const tau = getStepEventTime(sk) - t0;
+      if (tau <= 1e-9) continue;
+      const w = fitWeights[offset] ?? 0.35;
+      const tau2 = tau * tau;
+      const tau4 = tau2 * tau2;
+      numX += w * tau2 * (sk.x - target.x);
+      numY += w * tau2 * (sk.y - target.y);
+      denXY += w * tau4;
+      if (hasZ && hasDepth(sk)) {
+        numZ += w * tau2 * ((sk.z as number) - (target.z as number));
+        denZ += w * tau4;
+      }
+    }
+
+    if (denXY > 1e-16) {
+      const a0x = (2 * numX) / denXY;
+      const a0y = (2 * numY) / denXY;
+      const a0z = hasZ && denZ > 1e-16 ? (2 * numZ) / denZ : null;
+
+      target.ax = a0x;
+      target.ay = a0y;
+      target.az = a0z;
+      target.a = a0z !== null ? Math.hypot(a0x, a0y, a0z) : Math.hypot(a0x, a0y);
+      target.gForce = target.a / 9.80665;
+
+      // Reconcile a(t0+1) consistently using v(t0)=0 without differencing across a jump
+      if (refValidPos + 1 < validIndices.length) {
+        const s1 = sorted[validIndices[refValidPos + 1]];
+        const hasZ1 = hasDepth(s1);
+        if (refValidPos + 2 < validIndices.length) {
+          const s2 = sorted[validIndices[refValidPos + 2]];
+          const dt01 = getStepEventTime(s1) - t0;
+          const dt12 = getStepEventTime(s2) - getStepEventTime(s1);
+          const dt02 = getStepEventTime(s2) - t0;
+          if (
+            dt01 > 1e-9 &&
+            dt12 > 1e-9 &&
+            dt02 > 1e-9 &&
+            typeof s1.vx === 'number' &&
+            typeof s1.vy === 'number' &&
+            typeof s2.vx === 'number' &&
+            typeof s2.vy === 'number'
+          ) {
+            const c0 = -dt12 / (dt01 * dt02);
+            const c1 = (dt12 - dt01) / (dt01 * dt12);
+            const c2 = dt01 / (dt12 * dt02);
+            s1.ax = c0 * 0 + c1 * s1.vx + c2 * s2.vx;
+            s1.ay = c0 * 0 + c1 * s1.vy + c2 * s2.vy;
+            if (hasZ1 && a0z !== null && typeof s1.vz === 'number' && typeof s2.vz === 'number') {
+              s1.az = c0 * 0 + c1 * s1.vz + c2 * s2.vz;
+              s1.a = Math.hypot(s1.ax, s1.ay, s1.az);
+            } else {
+              s1.az = null;
+              s1.a = Math.hypot(s1.ax, s1.ay);
+            }
+            s1.gForce = s1.a / 9.80665;
+          } else {
+            s1.ax = a0x;
+            s1.ay = a0y;
+            s1.az = hasZ1 ? a0z : null;
+            s1.a = s1.az !== null ? Math.hypot(a0x, a0y, s1.az) : Math.hypot(a0x, a0y);
+            s1.gForce = s1.a / 9.80665;
+          }
+        } else {
+          s1.ax = a0x;
+          s1.ay = a0y;
+          s1.az = hasZ1 ? a0z : null;
+          s1.a = s1.az !== null ? Math.hypot(a0x, a0y, s1.az) : Math.hypot(a0x, a0y);
+          s1.gForce = s1.a / 9.80665;
+        }
+      }
+    }
+  }
+
+  // Recompute speed-dependent Mach on remaining steps if custom soundSpeedMps provided
+  if (soundSpeedMps !== undefined && Number.isFinite(soundSpeedMps) && soundSpeedMps > 50) {
+    const aLocal = resolveSoundSpeedMps(soundSpeedMps);
+    for (let i = 0; i < sorted.length; i++) {
+      if (i !== refIdx && typeof sorted[i].v === 'number' && Number.isFinite(sorted[i].v)) {
+        sorted[i].machNumber = (sorted[i].v as number) / aLocal;
+      }
+    }
+  }
+
+  return sorted;
+}
+
+export interface PreparedTelemetryStepsResult {
+  steps: PointStep[];
+  referenceStep: PointStep | null;
+  origin: {
+    x0: number;
+    y0: number;
+    z0: number;
+    t0: number;
+    frame0: number;
+  };
+}
+
+/**
+ * Canonical single-source-of-truth step preparation shared by PlotView, TableView,
+ * Official Parameter Summary, and PDF Report generation.
+ * Applies signal conditioning, relative reference frame, virtual point projection,
+ * optional release-from-rest boundary v(t0)=0, and resolves the exact t0 origin.
+ */
+export function prepareTaredAndConditionedSteps(
+  steps: PointStep[],
+  config: GraphConfig,
+  soundSpeedMps?: number
+): PreparedTelemetryStepsResult {
+  if (!steps || steps.length === 0) {
+    return {
+      steps: [],
+      referenceStep: null,
+      origin: { x0: 0, y0: 0, z0: 0, t0: 0, frame0: 0 },
+    };
+  }
+
+  const conditioned = conditionStepsForGraphing(
+    steps,
+    config.filterConfig,
+    config.referenceFrameMode ?? 'M_wrt_L',
+    config.activeVirtualPointId,
+    soundSpeedMps
+  );
+  const restClamped = resolveReleaseBoundaryMode(config) === 'rest_clamped';
+  const withBoundary = restClamped
+    ? applyReleaseFromRestBoundary(conditioned, config.referenceFrameT0, soundSpeedMps)
+    : conditioned;
+  const sorted = [...withBoundary].sort(compareStepsChronologically);
+  const refStep = resolveReferenceStep(sorted, config.referenceFrameT0);
+
+  const hasEventTimeFusion = sorted.some(
+    (s) => s.eventTimeSec !== undefined || s.sourceCam2Frame !== undefined
+  );
+  const hasSignedPreTriggerAnchor =
+    hasEventTimeFusion &&
+    (config.referenceFrameT0 === null || config.referenceFrameT0 === undefined) &&
+    sorted.some(
+      (s) => s.eventTimeSec !== undefined && Number.isFinite(s.eventTimeSec) && s.eventTimeSec < -1e-9
+    );
+
+  const x0 = refStep && Number.isFinite(refStep.x) ? refStep.x : 0;
+  const y0 = refStep && Number.isFinite(refStep.y) ? refStep.y : 0;
+  const z0 =
+    refStep && !refStep.isMonocularOnly && refStep.z !== undefined && Number.isFinite(refStep.z)
+      ? refStep.z
+      : 0;
+  const t0 = hasSignedPreTriggerAnchor ? 0 : refStep ? getStepEventTime(refStep) : 0;
+  const frame0 = refStep ? refStep.frame : 0;
+
+  return {
+    steps: sorted,
+    referenceStep: refStep,
+    origin: { x0, y0, z0, t0, frame0 },
+  };
+}
+
+/**
  * Derives a complete, non-destructive graphing dataset and Metrology Error & Accuracy Certification
  * reports from a track's steps and GraphConfig.
  * Applies the selected Relative Reference Frame ('M_wrt_L', 'M_wrt_A', 'L_wrt_A', 'camera_world'),
  * Signal Conditioning Filter ('raw', 'savgol', 'butterworth'), Aerospace Coordinate Convention ('NED_Z_DOWN' vs 'ENU_Z_UP'),
- * and the 6-DOF Sign & Direction Matrix (`channelSignConfig`).
+ * optional Release-From-Rest boundary v(t0)=0, and the 6-DOF Sign & Direction Matrix (`channelSignConfig`).
  */
 export function deriveSixChannelSeries(
   steps: PointStep[],
@@ -1755,14 +2177,13 @@ export function deriveSixChannelSeries(
     };
   }
 
-  const conditioned = conditionStepsForGraphing(
+  const prepared = prepareTaredAndConditionedSteps(
     steps,
-    config.filterConfig,
-    config.referenceFrameMode ?? 'M_wrt_L',
-    config.activeVirtualPointId
+    config,
+    metrologyContext?.soundSpeedMps
   );
-  const sorted = [...conditioned].sort(compareStepsChronologically);
-  const refStep = resolveReferenceStep(sorted, config.referenceFrameT0);
+  const sorted = [...prepared.steps].sort(compareStepsChronologically);
+  const refStep = prepared.referenceStep;
   const hasEventTimeFusion = sorted.some(
     (s) => s.eventTimeSec !== undefined || s.sourceCam2Frame !== undefined
   );
@@ -2234,10 +2655,16 @@ export function getChannelUnit(
     case 'distZ':
     case 'slantRange':
     case 'pathLength':
+    case 'dropDepth':
+    case 'xGlobal':
+    case 'yGlobal':
+    case 'zGlobal':
       return 'm';
     case 'roll':
     case 'pitch':
     case 'yaw':
+    case 'flightPathAngle':
+    case 'headingAngle':
       return angleUnit === 'rad' ? 'rad' : '°';
     case 'omegaRoll':
     case 'omegaPitch':
@@ -2264,7 +2691,12 @@ export function getChannelUnit(
     case 'mach':
       return 'Mach';
     case 'gForce':
+    case 'gx':
+    case 'gy':
+    case 'gz':
       return 'g';
+    case 'sensorResidual':
+      return 'err';
     case 'errorPct':
       return '%';
     case 'reprojResidualPx':
@@ -2323,9 +2755,15 @@ export function getChannelLabel(
     x: { rel: 'ΔX Displacement', raw: 'X Position', sym: 'ΔX' },
     y: { rel: 'ΔY Displacement', raw: 'Y Position', sym: 'ΔY' },
     z: { rel: 'ΔZ Displacement', raw: 'Z Position', sym: 'ΔZ' },
+    xGlobal: { rel: 'Global X Position', raw: 'Global X Position', sym: 'X_world' },
+    yGlobal: { rel: 'Global Y Position', raw: 'Global Y Position', sym: 'Y_world' },
+    zGlobal: { rel: 'Global Z Position', raw: 'Global Z Position', sym: 'Z_world' },
+    dropDepth: { rel: 'Vertical Drop Depth', raw: 'Vertical Drop Depth', sym: 'h_drop' },
     roll: { rel: 'ΔRoll Angle (φ)', raw: 'Roll Angle (φ)', sym: 'ΔRoll' },
     pitch: { rel: 'ΔPitch Angle (θ)', raw: 'Pitch Angle (θ)', sym: 'ΔPitch' },
     yaw: { rel: 'ΔYaw Angle (ψ)', raw: 'Yaw Angle (ψ)', sym: 'ΔYaw' },
+    flightPathAngle: { rel: 'Flight-Path Angle (γ)', raw: 'Flight-Path Angle (γ)', sym: 'γ' },
+    headingAngle: { rel: 'Heading / Drift Angle', raw: 'Heading / Drift Angle', sym: 'ψ_v' },
     omegaRoll: { rel: 'Roll Rate ω_φ', raw: 'Roll Rate ω_φ', sym: 'ω_φ' },
     omegaPitch: { rel: 'Pitch Rate ω_θ', raw: 'Pitch Rate ω_θ', sym: 'ω_θ' },
     omegaYaw: { rel: 'Yaw Rate ω_ψ', raw: 'Yaw Rate ω_ψ', sym: 'ω_ψ' },
@@ -2335,7 +2773,11 @@ export function getChannelLabel(
     distX: { rel: 'X Distance |ΔX|', raw: 'X Distance |ΔX|', sym: '|ΔX|' },
     distY: { rel: 'Y Distance |ΔY|', raw: 'Y Distance |ΔY|', sym: '|ΔY|' },
     distZ: { rel: 'Z Distance |ΔZ|', raw: 'Z Distance |ΔZ|', sym: '|ΔZ|' },
-    slantRange: { rel: '3D Radial Distance D₃D', raw: 'Slant Range R', sym: 'D₃D' },
+    slantRange: { rel: 'Net Displacement |Δr|', raw: 'Slant Range R', sym: '|Δr|' },
+    gx: { rel: 'X Load Factor Gx', raw: 'X Load Factor Gx', sym: 'Gx' },
+    gy: { rel: 'Y Load Factor Gy', raw: 'Y Load Factor Gy', sym: 'Gy' },
+    gz: { rel: 'Z Load Factor Gz', raw: 'Z Load Factor Gz', sym: 'Gz' },
+    sensorResidual: { rel: 'Sensor Residual (Optical − Sensor)', raw: 'Sensor Residual', sym: 'ε_sens' },
     vx: { rel: 'Velocity vx', raw: 'Velocity vx', sym: 'vx' },
     vy: { rel: 'Velocity vy', raw: 'Velocity vy', sym: 'vy' },
     vz: { rel: 'Velocity vz', raw: 'Velocity vz', sym: 'vz' },

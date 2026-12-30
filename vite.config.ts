@@ -6,6 +6,9 @@ import tailwindcss from '@tailwindcss/vite';
 export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss()],
+  worker: {
+    format: 'iife',
+  },
   server: {
     host: '0.0.0.0',
     port: 3000,

@@ -26,8 +26,12 @@ import {
   TriangulationConfig,
   StereoSyncConfig,
   PointStep,
+  ProjectMediaRef,
+  ReferenceSensorCsvDataset,
   VideoTelemetryMetadata,
 } from '../types';
+import { APP_VERSION } from '../config/appReleaseMeta';
+import { formatIstTimestamp } from './auditTrail';
 import { computeKinematics, pixelToWorld } from './physics';
 import { computeKinematics3D } from './triangulation';
 import { normalizeStereoSyncConfig } from './stereoSync';
@@ -43,12 +47,21 @@ import {
 import {
   PROJECT_FORMAT_ID,
   PROJECT_SCHEMA_VERSION,
+  SchemaValidationIssue,
   checkZipBundleRamBudget,
+  computeProjectPayloadChecksumSha256,
+  decodeLosslessValue,
   deepSanitizeForJson,
+  encodeLosslessValue,
   findBestProjectEntryInZip,
+  migrateProjectFile,
   sanitizeCameraMetric,
   sanitizeObservationSteps,
+  sanitizeProjectMediaRef,
+  sanitizeReferenceSensorCsv,
+  sanitizeTrackingDiagnostics,
   upgradeProjectDataToSchemaV2,
+  validateProjectSchemaStrict,
 } from './projectSerializer';
 import { recordSwallowedException } from './diagnosticLog';
 
@@ -109,6 +122,7 @@ export type ProjectErrorStage =
   | 'File Read'
   | 'Magic-Byte Router'
   | 'JSON/ZIP Parse'
+  | 'Checksum Verification'
   | 'Schema Validation'
   | 'Media Hydrate';
 
@@ -211,6 +225,15 @@ export interface ParseProjectResult {
   error?: string;
   errors?: string[];
   warnings?: string[];
+  checksumStatus?: 'verified' | 'mismatch' | 'absent';
+  expectedChecksumSha256?: string;
+  actualChecksumSha256?: string;
+  mediaNeedsRelink?: boolean;
+  detectedFormat?: 'native-json-trk' | 'osp-xml-trk' | 'zip-bundle';
+  recoverableData?: SavedProjectData;
+  validationIssues?: SchemaValidationIssue[];
+  migrationNotes?: string[];
+  diagnosticReport?: string;
 }
 
 export interface IngestedWorkstationFileResult extends Partial<ParseProjectResult> {
@@ -242,6 +265,10 @@ export interface SerializeProjectOptions {
   syntheticType?: string;
   videoMetadata?: VideoTelemetryMetadata;
   videoMetadataCam2?: VideoTelemetryMetadata;
+  mediaRefCam1?: ProjectMediaRef;
+  mediaRefCam2?: ProjectMediaRef;
+  referenceSensorCsv?: ReferenceSensorCsvDataset | null;
+  extensions?: Record<string, unknown>;
   sixDofState?: SavedProjectData['sixDofState'];
   monocular6DoFConfig?: SavedProjectData['sixDofState'];
   virtualPoints?: SavedProjectData['virtualPoints'];
@@ -261,6 +288,7 @@ export interface SerializeProjectOptions {
     origin: { x: number; y: number };
     metric?: SavedProjectData['cam1Metric'];
     videoMetadata?: VideoTelemetryMetadata;
+    mediaRef?: ProjectMediaRef;
   };
   camera2?: {
     videoName?: string;
@@ -270,6 +298,7 @@ export interface SerializeProjectOptions {
     origin: { x: number; y: number };
     metric?: SavedProjectData['cam2Metric'];
     videoMetadata?: VideoTelemetryMetadata;
+    mediaRef?: ProjectMediaRef;
   };
   videoUrl?: string;
   videoUrlCam2?: string;
@@ -519,12 +548,30 @@ export function sanitizePointStep(
 
   for (const key of OPTIONAL_NUMERIC_STEP_KEYS) {
     if (key in clone) {
+      if (
+        key === 'z' &&
+        isRejectedOrOccluded &&
+        (clone[key] === null || (typeof clone[key] === 'number' && Number.isNaN(clone[key])))
+      ) {
+        clone[key] = Number.NaN;
+        continue;
+      }
       const cleanVal = toFiniteOrUndefined(clone[key]);
       if (cleanVal === undefined) {
         delete clone[key];
       } else {
         clone[key] = cleanVal;
       }
+    }
+  }
+
+  // Sanitize sub-pixel auto-track diagnostics so null/NaN fields can never break UI rendering
+  if ('tracking' in clone) {
+    const cleanTracking = sanitizeTrackingDiagnostics(clone.tracking);
+    if (cleanTracking) {
+      clone.tracking = cleanTracking;
+    } else {
+      delete clone.tracking;
     }
   }
 
@@ -629,7 +676,18 @@ export function sanitizeProjectPayload<T = unknown>(raw: T): T {
       });
   }
 
-  return deepSanitizeForJson(payload) as T;
+  const preservedExtensions = isPlainRecord(payload.extensions)
+    ? (decodeLosslessValue(encodeLosslessValue(payload.extensions)) as Record<string, unknown>)
+    : undefined;
+  if ('extensions' in payload) {
+    delete payload.extensions;
+  }
+
+  const sanitizedBase = deepSanitizeForJson(payload) as Record<string, unknown>;
+  if (preservedExtensions && Object.keys(preservedExtensions).length > 0) {
+    sanitizedBase.extensions = preservedExtensions;
+  }
+  return sanitizedBase as T;
 }
 
 /**
@@ -796,12 +854,32 @@ export function serializeProject(params: SerializeProjectOptions): SavedProjectD
       }
     : undefined;
 
+  const nowDate = new Date();
+  const mediaRefCam1 = sanitizeProjectMediaRef(
+    params.mediaRefCam1 || params.camera1?.mediaRef,
+    videoMetadataCam1,
+    resolvedVideoNameCam1
+  );
+  const mediaRefCam2 = is3D
+    ? sanitizeProjectMediaRef(
+        params.mediaRefCam2 || params.camera2?.mediaRef,
+        videoMetadataCam2,
+        resolvedVideoNameCam2
+      )
+    : undefined;
+
+  const cleanExtensions = isPlainRecord(params.extensions)
+    ? (decodeLosslessValue(encodeLosslessValue(params.extensions)) as Record<string, unknown>)
+    : undefined;
+
   const baseSerialized: SavedProjectData = {
     format: PROJECT_FORMAT_ID,
     schemaVersion: PROJECT_SCHEMA_VERSION,
     version: CURRENT_PROJECT_VERSION,
+    appVersion: APP_VERSION,
+    savedAtIST: formatIstTimestamp(nowDate),
     analysisMode: params.analysisMode,
-    timestamp: new Date().toISOString(),
+    timestamp: nowDate.toISOString(),
     experimentTitle: params.experimentTitle || 'Untitled Tracking Project',
     currentExpId: params.currentExpId,
     activeTrackId: resolvedActiveTrackId,
@@ -811,6 +889,12 @@ export function serializeProject(params: SerializeProjectOptions): SavedProjectD
     syntheticType: params.syntheticType,
     videoMetadata: videoMetadataCam1,
     videoMetadataCam2,
+    mediaRefCam1,
+    mediaRefCam2,
+    referenceSensorCsv:
+      params.referenceSensorCsv !== undefined
+        ? sanitizeReferenceSensorCsv(params.referenceSensorCsv)
+        : undefined,
     sixDofState: params.monocular6DoFConfig || sixDofState,
     monocular6DoFConfig: params.monocular6DoFConfig || sixDofState,
     virtualPoints: params.virtualPoints,
@@ -844,6 +928,7 @@ export function serializeProject(params: SerializeProjectOptions): SavedProjectD
       origin: { ...cam1Origin },
       metric: params.cam1Metric || params.camera1?.metric || params.triangulation?.cam1Metric,
       videoMetadata: videoMetadataCam1,
+      mediaRef: mediaRefCam1,
     },
     camera2:
       is3D && (cam2Cal || cam2Clip)
@@ -855,6 +940,7 @@ export function serializeProject(params: SerializeProjectOptions): SavedProjectD
             origin: { ...cam2Origin },
             metric: params.cam2Metric || params.camera2?.metric || params.triangulation?.cam2Metric,
             videoMetadata: videoMetadataCam2,
+            mediaRef: mediaRefCam2,
           }
         : undefined,
     synchronization: canonicalSync,
@@ -868,49 +954,98 @@ export function serializeProject(params: SerializeProjectOptions): SavedProjectD
     graphConfig: params.graphConfig ? { ...params.graphConfig } : undefined,
   };
 
-  return deepSanitizeForJson(upgradeProjectDataToSchemaV2(baseSerialized)) as SavedProjectData;
+  const upgraded = upgradeProjectDataToSchemaV2(baseSerialized);
+  const sanitized = deepSanitizeForJson(upgraded) as SavedProjectData;
+  if (cleanExtensions && Object.keys(cleanExtensions).length > 0) {
+    sanitized.extensions = cleanExtensions;
+  }
+  return sanitized;
 }
 
 /**
- * Serializes project state directly to a formatted, deeply sanitized Schema v2 `.trk` JSON string
- * (stripping cycles, runtime instances, expired blob: URLs, converting TypedArrays -> plain arrays,
- * and mapping non-finite NaN/Infinity values cleanly to null).
+ * Serializes project state directly to a formatted, deeply sanitized, checksum-protected
+ * Schema v2 `.trk` JSON string:
+ * - Preserves RFC-8259 JSON compliance (cycles broken, runtime handles & `blob:` URLs stripped)
+ * - Encodes `extensions` losslessly (preserving `Float64Array`, `Map`, `Set`, `Date`, `BigInt`, `NaN`/`±Infinity`)
+ * - Computes and stamps canonical FIPS 180-4 `payloadChecksumSha256`
  */
 export function serializeProjectToTrk(
   projectOrOptions: SavedProjectData | SerializeProjectOptions
 ): string {
+  const rawExtensions = isPlainRecord(projectOrOptions)
+    ? (projectOrOptions as Record<string, unknown>).extensions
+    : undefined;
+
   const projectData: SavedProjectData =
     'version' in projectOrOptions && 'timestamp' in projectOrOptions
       ? upgradeProjectDataToSchemaV2(sanitizeProjectPayload(projectOrOptions))
       : serializeProject(projectOrOptions as SerializeProjectOptions);
 
-  const deepClean = deepSanitizeForJson(projectData);
+  const extensionsSource = projectData.extensions ?? rawExtensions;
+  const withoutExt: Record<string, unknown> = Object.fromEntries(Object.entries(projectData));
+  delete withoutExt.extensions;
+  delete withoutExt.payloadChecksumSha256;
+
+  const deepClean = deepSanitizeForJson(withoutExt) as Record<string, unknown>;
+  if (isPlainRecord(extensionsSource)) {
+    const encodedExt = encodeLosslessValue(extensionsSource);
+    if (isPlainRecord(encodedExt) && Object.keys(encodedExt).length > 0) {
+      deepClean.extensions = encodedExt;
+    }
+  }
+
+  deepClean.payloadChecksumSha256 = computeProjectPayloadChecksumSha256(deepClean);
   return JSON.stringify(deepClean, null, 2);
 }
 
 /**
  * Pre-download self-validation gate: serializes project data to `.trk` JSON and immediately
- * runs `validateAndParseProject` in memory so the workstation can NEVER write an unloadable `.trk`.
+ * runs `validateAndParseProject` in memory (including SHA-256 payload checksum verification)
+ * so the workstation can NEVER write an unloadable `.trk`.
  */
 export function serializeAndValidateTrk(
   projectOrOptions: SavedProjectData | SerializeProjectOptions
 ):
-  | { valid: true; trkString: string; data: SavedProjectData }
-  | { valid: false; stage: ProjectErrorStage; error: string } {
+  | { valid: true; trkString: string; data: SavedProjectData; checksumSha256: string }
+  | {
+      valid: false;
+      stage: ProjectErrorStage;
+      error: string;
+      validationIssues?: SchemaValidationIssue[];
+      diagnosticReport?: string;
+    } {
   if (!projectOrOptions || typeof projectOrOptions !== 'object') {
+    const error = formatProjectStageError(
+      'Schema Validation',
+      'Project payload is empty or not an object.'
+    );
     return {
       valid: false,
       stage: 'Schema Validation',
-      error: formatProjectStageError('Schema Validation', 'Project payload is empty or not an object.'),
+      error,
+      diagnosticReport: buildProjectDiagnosticReport({
+        stage: 'Schema Validation',
+        reason: error,
+      }),
     };
   }
 
   const candidate: Record<string, unknown> = isPlainRecord(projectOrOptions) ? projectOrOptions : {};
   if (candidate.tracks !== undefined && !Array.isArray(candidate.tracks)) {
+    const error = formatProjectStageError(
+      'Schema Validation',
+      'Project "tracks" field must be an array.'
+    );
     return {
       valid: false,
       stage: 'Schema Validation',
-      error: formatProjectStageError('Schema Validation', 'Project "tracks" field must be an array.'),
+      error,
+      validationIssues: [{ path: 'tracks', message: 'Required field "tracks" must be an array.' }],
+      diagnosticReport: buildProjectDiagnosticReport({
+        stage: 'Schema Validation',
+        reason: error,
+        validationIssues: [{ path: 'tracks', message: 'Required field "tracks" must be an array.' }],
+      }),
     };
   }
   const candidateClip = isPlainRecord(candidate.clip) ? candidate.clip : undefined;
@@ -919,13 +1054,20 @@ export function serializeAndValidateTrk(
     candidateClip.fps !== undefined &&
     (typeof candidateClip.fps !== 'number' || !Number.isFinite(candidateClip.fps) || candidateClip.fps <= 0)
   ) {
+    const error = formatProjectStageError(
+      'Schema Validation',
+      `Invalid clip.fps value (${String(candidateClip.fps)}): must be a positive finite number.`
+    );
     return {
       valid: false,
       stage: 'Schema Validation',
-      error: formatProjectStageError(
-        'Schema Validation',
-        `Invalid clip.fps value (${String(candidateClip.fps)}): must be a positive finite number.`
-      ),
+      error,
+      validationIssues: [{ path: 'clip.fps', message: `Invalid clip.fps (${String(candidateClip.fps)}).` }],
+      diagnosticReport: buildProjectDiagnosticReport({
+        stage: 'Schema Validation',
+        reason: error,
+        validationIssues: [{ path: 'clip.fps', message: `Invalid clip.fps (${String(candidateClip.fps)}).` }],
+      }),
     };
   }
 
@@ -933,26 +1075,34 @@ export function serializeAndValidateTrk(
   try {
     trkString = serializeProjectToTrk(projectOrOptions);
   } catch (err: unknown) {
+    const error = formatProjectStageError(
+      'JSON/ZIP Parse',
+      `Failed to serialize project payload: ${getUnknownErrorMessage(err, 'Unserializable data')}`
+    );
     return {
       valid: false,
       stage: 'JSON/ZIP Parse',
-      error: formatProjectStageError(
-        'JSON/ZIP Parse',
-        `Failed to serialize project payload: ${getUnknownErrorMessage(err, 'Unserializable data')}`
-      ),
+      error,
+      diagnosticReport: buildProjectDiagnosticReport({
+        stage: 'JSON/ZIP Parse',
+        reason: error,
+      }),
     };
   }
 
   const check = validateAndParseProject(trkString);
   if (!check.valid || !check.data) {
     const stage: ProjectErrorStage = check.stage || 'Schema Validation';
+    const error = formatProjectStageError(
+      stage,
+      check.error || check.errors?.join('; ') || 'Serialized .trk payload failed validation'
+    );
     return {
       valid: false,
       stage,
-      error: formatProjectStageError(
-        stage,
-        check.error || check.errors?.join('; ') || 'Serialized .trk payload failed validation'
-      ),
+      error,
+      validationIssues: check.validationIssues,
+      diagnosticReport: check.diagnosticReport,
     };
   }
 
@@ -960,35 +1110,293 @@ export function serializeAndValidateTrk(
     valid: true,
     trkString,
     data: check.data,
+    checksumSha256: check.actualChecksumSha256 || check.data.payloadChecksumSha256 || '',
   };
+}
+
+function buildJsonSyntaxDiagnostic(
+  rawText: string,
+  err: unknown
+): { message: string; line?: number; column?: number; snippet?: string } {
+  const baseMsg = getUnknownErrorMessage(err, 'Corrupted JSON content');
+  let line: number | undefined;
+  let column: number | undefined;
+  let offset: number | undefined;
+
+  const posMatch = baseMsg.match(/position\s+(\d+)/i);
+  if (posMatch) {
+    offset = Math.max(0, Math.min(rawText.length, Number(posMatch[1])));
+    const before = rawText.slice(0, offset);
+    const lines = before.split(/\r?\n/);
+    line = lines.length;
+    column = (lines[lines.length - 1]?.length ?? 0) + 1;
+  } else {
+    const lcMatch = baseMsg.match(/line\s+(\d+)\s+column\s+(\d+)/i);
+    if (lcMatch) {
+      line = Number(lcMatch[1]);
+      column = Number(lcMatch[2]);
+    }
+  }
+
+  let snippet: string | undefined;
+  if (offset !== undefined) {
+    const start = Math.max(0, offset - 24);
+    const end = Math.min(rawText.length, offset + 24);
+    snippet = rawText.slice(start, end).replace(/\r?\n/g, '\\n');
+  } else if (line !== undefined) {
+    const allLines = rawText.split(/\r?\n/);
+    const target = allLines[Math.max(0, line - 1)];
+    if (target !== undefined) {
+      snippet = target.slice(0, 80);
+    }
+  }
+
+  const locSuffix =
+    line !== undefined && column !== undefined ? ` (line ${line}, column ${column})` : '';
+  const snippetSuffix = snippet ? ` near "${snippet}"` : '';
+  return {
+    message: `JSON syntax error${locSuffix}: ${baseMsg}${snippetSuffix}`,
+    line,
+    column,
+    snippet,
+  };
+}
+
+export function buildProjectDiagnosticReport(params: {
+  stage: ProjectErrorStage;
+  reason: string;
+  fileName?: string;
+  detectedFormat?: string;
+  validationIssues?: SchemaValidationIssue[];
+  expectedChecksumSha256?: string;
+  actualChecksumSha256?: string;
+}): string {
+  const lines: string[] = [
+    `=== Project File Diagnostic Report ===`,
+    `App Version:     v${APP_VERSION}`,
+    `Timestamp (IST): ${formatIstTimestamp(new Date())}`,
+    `Stage:           ${params.stage}`,
+  ];
+  if (params.fileName) lines.push(`File Name:       ${params.fileName}`);
+  if (params.detectedFormat) lines.push(`Detected Format: ${params.detectedFormat}`);
+  lines.push(`Exact Reason:    ${params.reason}`);
+  if (params.expectedChecksumSha256 || params.actualChecksumSha256) {
+    lines.push(
+      `Expected SHA256: ${params.expectedChecksumSha256 || 'N/A'}`,
+      `Actual SHA256:   ${params.actualChecksumSha256 || 'N/A'}`
+    );
+  }
+  if (params.validationIssues && params.validationIssues.length > 0) {
+    lines.push(`Validation Issues (${params.validationIssues.length}):`);
+    for (const issue of params.validationIssues) {
+      lines.push(`  - [${issue.path}] ${issue.message}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function unescapeXml(value: string): string {
+  return value
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, '>')
+    .replace(/&lt;/g, '<')
+    .replace(/&amp;/g, '&');
+}
+
+function parseOspLocaleNumber(raw: string): number {
+  const trimmed = raw.trim();
+  // Support European decimal comma (e.g. "1,25" or "-0,0333") when no dot is present
+  const normalized = trimmed.includes(',') && !trimmed.includes('.')
+    ? trimmed.replace(',', '.')
+    : trimmed;
+  return Number(normalized);
+}
+
+/**
+ * Exports a `SavedProjectData` object into a Classic Open Source Physics (OSP) Java Tracker
+ * XML `.trk` document (`<object class="org.opensourcephysics.cabrillo.tracker.TrackerPanel">`)
+ * with proper XML entity escaping for `& < > " '`.
+ */
+export function exportProjectToOspXml(project: SavedProjectData): string {
+  const clip = project.cam1Clip || project.camera1?.clip || project.clip;
+  const fps = Number.isFinite(Number(clip?.fps)) && Number(clip?.fps) > 0 ? Number(clip.fps) : 30;
+  const startFrame = Math.max(0, Math.round(Number(clip?.startFrame ?? 0)));
+  const stepSize = Math.max(1, Math.round(Number(clip?.stepSize ?? 1)));
+  const endFrame = Math.max(startFrame + 1, Math.round(Number(clip?.endFrame ?? startFrame + 100)));
+  const frameCount = Math.max(1, endFrame - startFrame + 1);
+  const dt = 1 / fps;
+
+  const originX = Number.isFinite(project.axes?.origin?.x) ? project.axes.origin.x : 320;
+  const originY = Number.isFinite(project.axes?.origin?.y) ? project.axes.origin.y : 240;
+  const cal = project.camera1?.calibration || project.calibration;
+  const worldLength =
+    Number.isFinite(Number(cal?.realLength)) && Number(cal?.realLength) > 0
+      ? Number(cal!.realLength)
+      : 1.0;
+  const imageScale =
+    Number.isFinite(Number(cal?.scale)) && Number(cal?.scale) > 0
+      ? Number(cal!.scale)
+      : 240;
+  const videoName =
+    project.camera1?.videoName ||
+    project.mediaRefCam1?.fileName ||
+    project.videoMetadata?.fileName ||
+    '';
+
+  const trackXmlBlocks = (project.tracks || []).map((trk) => {
+    const validSteps = (trk.steps || []).filter(
+      (s) =>
+        s.rejected !== true &&
+        s.valid !== false &&
+        Number.isFinite(s.frame) &&
+        Number.isFinite(s.px) &&
+        Number.isFinite(s.py)
+    );
+    const stepsXml = validSteps
+      .map(
+        (s) => `          <property name="[${Math.round(s.frame)}]" type="object">
+            <object class="org.opensourcephysics.cabrillo.tracker.PositionStep">
+              <property name="x" type="double">${s.px}</property>
+              <property name="y" type="double">${s.py}</property>
+            </object>
+          </property>`
+      )
+      .join('\n');
+
+    return `    <property name="item" type="object">
+      <object class="org.opensourcephysics.cabrillo.tracker.PointMass">
+        <property name="name" type="string">${escapeXml(trk.name || 'Mass A')}</property>
+        <property name="mass" type="double">${Number.isFinite(trk.mass) && trk.mass > 0 ? trk.mass : 0.1}</property>
+        <property name="steps" type="array" class="[Lorg.opensourcephysics.cabrillo.tracker.Step;">
+${stepsXml}
+        </property>
+      </object>
+    </property>`;
+  });
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<object class="org.opensourcephysics.cabrillo.tracker.TrackerPanel">
+  <property name="description" type="string">${escapeXml(project.experimentTitle || 'Tracker Export')}</property>
+  <property name="videoclip" type="object">
+    <object class="org.opensourcephysics.media.core.VideoClip">
+      ${videoName ? `<property name="path" type="string">${escapeXml(videoName)}</property>` : ''}
+      <property name="startframe" type="int">${startFrame}</property>
+      <property name="stepsize" type="int">${stepSize}</property>
+      <property name="framecount" type="int">${frameCount}</property>
+      <property name="dt" type="double">${dt}</property>
+    </object>
+  </property>
+  <property name="coords" type="object">
+    <object class="org.opensourcephysics.media.core.ImageCoordSystem">
+      <property name="x0" type="double">${originX}</property>
+      <property name="y0" type="double">${originY}</property>
+      <property name="imagescale" type="double">${imageScale}</property>
+      <property name="worldlength" type="double">${worldLength}</property>
+    </object>
+  </property>
+  <property name="tracks" type="collection" class="java.util.ArrayList">
+${trackXmlBlocks.join('\n')}
+  </property>
+</object>`;
 }
 
 /**
  * Parses a Classic Open Source Physics (OSP) Java Tracker XML `.trk` file
  * (`<object class="org.opensourcephysics.cabrillo.tracker.TrackerPanel">`)
- * into our canonical `SavedProjectData` format.
+ * into our canonical `SavedProjectData` format with XML entity unescaping,
+ * European locale decimal comma handling, and strict non-OSP XML rejection.
  */
 function parseClassicOspTrackerXml(
   xmlText: string,
   fallbackTitle = 'OSP Tracker Import'
 ): ParseProjectResult {
   try {
+    const hasOspMarker =
+      /org\.opensourcephysics\./i.test(xmlText) ||
+      /<object\s+class="[^"]*(TrackerPanel|PointMass|VideoClip|ImageCoordSystem|PositionStep)[^"]*"/i.test(
+        xmlText
+      );
+    if (!hasOspMarker) {
+      const msg = formatProjectStageError(
+        'Schema Validation',
+        'XML document is not a recognized Open Source Physics (OSP) Tracker .trk file (missing TrackerPanel / PointMass / VideoClip object markers).'
+      );
+      return {
+        valid: false,
+        stage: 'Schema Validation',
+        detectedFormat: 'osp-xml-trk',
+        error: msg,
+        errors: [msg],
+        diagnosticReport: buildProjectDiagnosticReport({
+          stage: 'Schema Validation',
+          detectedFormat: 'osp-xml-trk',
+          reason: msg,
+        }),
+      };
+    }
+
+    const openObjects = (xmlText.match(/<object\b/gi) || []).length;
+    const closeObjects = (xmlText.match(/<\/object>/gi) || []).length;
+    if (openObjects === 0 || openObjects !== closeObjects) {
+      const msg = formatProjectStageError(
+        'JSON/ZIP Parse',
+        `Malformed or truncated OSP XML .trk file (unbalanced <object> tags: ${openObjects} open vs ${closeObjects} closed).`
+      );
+      return {
+        valid: false,
+        stage: 'JSON/ZIP Parse',
+        detectedFormat: 'osp-xml-trk',
+        error: msg,
+        errors: [msg],
+        diagnosticReport: buildProjectDiagnosticReport({
+          stage: 'JSON/ZIP Parse',
+          detectedFormat: 'osp-xml-trk',
+          reason: msg,
+        }),
+      };
+    }
+
+    const descMatch = xmlText.match(
+      /<property name="description"[^>]*>\s*([^<]+)\s*<\/property>/i
+    );
+    const resolvedTitle = descMatch ? unescapeXml(descMatch[1].trim()) : fallbackTitle;
+
     const videoNameMatch = xmlText.match(
       /<property name="path"[^>]*>\s*([^<\s][^<]*)\s*<\/property>/i
     );
-    const rawVideoPath = videoNameMatch ? videoNameMatch[1].trim() : undefined;
+    const rawVideoPath = videoNameMatch ? unescapeXml(videoNameMatch[1].trim()) : undefined;
     const videoName = rawVideoPath
       ? rawVideoPath.split(/[/\\]/).pop()
-      : fallbackTitle;
+      : resolvedTitle;
 
     const extractNumProp = (propName: string, def: number): number => {
       const m = xmlText.match(
         new RegExp(
-          `<property name="${propName}"[^>]*>\\s*([+-]?\\d+(?:\\.\\d+)?)\\s*<\\/property>`,
+          `<property name="${propName}"[^>]*>\\s*([+-]?\\d+(?:[.,]\\d+)?(?:[eE][+-]?\\d+)?)\\s*<\\/property>`,
           'i'
         )
       );
-      return m ? Number(m[1]) : def;
+      if (!m) return def;
+      const parsedVal = parseOspLocaleNumber(m[1]);
+      return Number.isFinite(parsedVal) ? parsedVal : def;
     };
 
     const startFrame = Math.max(0, Math.round(extractNumProp('startframe', 0)));
@@ -1036,12 +1444,12 @@ function parseClassicOspTrackerXml(
     const extractStepsFromBlock = (block: string, trackMassKg: number): PointStep[] => {
       const steps: PointStep[] = [];
       const frameBlockRegex =
-        /<property name="\[(\d+)\]"[^>]*>[\s\S]*?<property name="x"[^>]*>\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*<\/property>[\s\S]*?<property name="y"[^>]*>\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*<\/property>/gi;
+        /<property name="\[(\d+)\]"[^>]*>[\s\S]*?<property name="x"[^>]*>\s*([+-]?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?)\s*<\/property>[\s\S]*?<property name="y"[^>]*>\s*([+-]?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?)\s*<\/property>/gi;
       let fbMatch: RegExpExecArray | null;
       while ((fbMatch = frameBlockRegex.exec(block)) !== null) {
         const frameNum = Number(fbMatch[1]);
-        const px = Number(fbMatch[2]);
-        const py = Number(fbMatch[3]);
+        const px = parseOspLocaleNumber(fbMatch[2]);
+        const py = parseOspLocaleNumber(fbMatch[3]);
         if (Number.isFinite(frameNum) && Number.isFinite(px) && Number.isFinite(py)) {
           const world = pixelToWorld(px, py, axes, calibration);
           const time = (frameNum - clip.startFrame) * (1 / clip.fps);
@@ -1067,17 +1475,17 @@ function parseClassicOspTrackerXml(
       const block = pmChunks[i];
       const nameMatch = block.match(/<property name="name"[^>]*>\s*([^<]+)\s*<\/property>/i);
       const massMatch = block.match(
-        /<property name="mass"[^>]*>\s*([+-]?\d+(?:\.\d+)?)\s*<\/property>/i
+        /<property name="mass"[^>]*>\s*([+-]?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?)\s*<\/property>/i
       );
-      const trackMass =
-        massMatch && Number.isFinite(Number(massMatch[1])) && Number(massMatch[1]) > 0
-          ? Number(massMatch[1])
-          : 0.1;
+      const parsedMass = massMatch ? parseOspLocaleNumber(massMatch[1]) : Number.NaN;
+      const trackMass = Number.isFinite(parsedMass) && parsedMass > 0 ? parsedMass : 0.1;
       const steps = extractStepsFromBlock(block, trackMass);
       const trackIndex = i;
       tracks.push({
         id: `track-${trackIndex}`,
-        name: nameMatch ? nameMatch[1].trim() : `Mass ${String.fromCharCode(64 + trackIndex)}`,
+        name: nameMatch
+          ? unescapeXml(nameMatch[1].trim())
+          : `Mass ${String.fromCharCode(64 + trackIndex)}`,
         color: trackIndex === 1 ? '#3b82f6' : trackIndex === 2 ? '#ef4444' : '#10b981',
         mass: trackMass,
         footprint: 'circle',
@@ -1107,7 +1515,8 @@ function parseClassicOspTrackerXml(
 
     const projectData = serializeProject({
       analysisMode: '2D',
-      experimentTitle: fallbackTitle,
+      experimentTitle: resolvedTitle,
+      isSynthetic: false,
       videoNameCam1: videoName,
       clip: { ...clip, userTrimmed: true },
       calibration,
@@ -1118,6 +1527,9 @@ function parseClassicOspTrackerXml(
     return {
       valid: true,
       data: projectData,
+      detectedFormat: 'osp-xml-trk',
+      checksumStatus: 'absent',
+      mediaNeedsRelink: true,
       warnings: ['Imported Classic Open Source Physics (OSP) XML .trk project.'],
     };
   } catch (err: unknown) {
@@ -1125,26 +1537,51 @@ function parseClassicOspTrackerXml(
       'JSON/ZIP Parse',
       `Failed to parse OSP XML .trk file: ${getUnknownErrorMessage(err, 'Malformed XML')}`
     );
-    return { valid: false, stage: 'JSON/ZIP Parse', error: msg, errors: [msg] };
+    return {
+      valid: false,
+      stage: 'JSON/ZIP Parse',
+      detectedFormat: 'osp-xml-trk',
+      error: msg,
+      errors: [msg],
+      diagnosticReport: buildProjectDiagnosticReport({
+        stage: 'JSON/ZIP Parse',
+        detectedFormat: 'osp-xml-trk',
+        reason: msg,
+      }),
+    };
   }
 }
 
 /**
- * Validates, sanitizes, and deserializes incoming project JSON (or OSP XML string).
- * Protects open project by returning error result rather than throwing or partially overwriting state.
+ * Validates, verifies SHA-256 payload checksum, migrates legacy v0/v1 schemas, sanitizes,
+ * and deserializes incoming project JSON (or OSP XML string).
+ * Protects open project by returning structured error + diagnostic report rather than throwing.
  */
-export function validateAndParseProject(jsonStringOrObj: unknown): ParseProjectResult {
+export function validateAndParseProject(
+  jsonStringOrObj: unknown,
+  options?: { allowChecksumMismatch?: boolean }
+): ParseProjectResult {
   let rawParsed: unknown;
   if (typeof jsonStringOrObj === 'string') {
     const cleaned = jsonStringOrObj.replace(/^\uFEFF/, '').trim();
     if (!cleaned) {
       const msg = formatProjectStageError('JSON/ZIP Parse', 'Project file is empty.');
-      return { valid: false, stage: 'JSON/ZIP Parse', error: msg, errors: [msg] };
+      return {
+        valid: false,
+        stage: 'JSON/ZIP Parse',
+        error: msg,
+        errors: [msg],
+        diagnosticReport: buildProjectDiagnosticReport({
+          stage: 'JSON/ZIP Parse',
+          reason: msg,
+        }),
+      };
     }
 
     if (
       cleaned.startsWith('<?xml') ||
       cleaned.startsWith('<object') ||
+      cleaned.startsWith('<') ||
       cleaned.includes('org.opensourcephysics.cabrillo.tracker')
     ) {
       return parseClassicOspTrackerXml(cleaned);
@@ -1153,15 +1590,19 @@ export function validateAndParseProject(jsonStringOrObj: unknown): ParseProjectR
     try {
       rawParsed = JSON.parse(cleaned);
     } catch (err: unknown) {
-      const msg = formatProjectStageError(
-        'JSON/ZIP Parse',
-        `JSON syntax error: ${getUnknownErrorMessage(err, 'Corrupted file content')}`
-      );
+      const diag = buildJsonSyntaxDiagnostic(cleaned, err);
+      const msg = formatProjectStageError('JSON/ZIP Parse', diag.message);
       return {
         valid: false,
         stage: 'JSON/ZIP Parse',
+        detectedFormat: 'native-json-trk',
         error: msg,
         errors: [msg],
+        diagnosticReport: buildProjectDiagnosticReport({
+          stage: 'JSON/ZIP Parse',
+          detectedFormat: 'native-json-trk',
+          reason: msg,
+        }),
       };
     }
   } else {
@@ -1173,66 +1614,83 @@ export function validateAndParseProject(jsonStringOrObj: unknown): ParseProjectR
       'Schema Validation',
       'Project data must be a valid JSON object.'
     );
-    return { valid: false, stage: 'Schema Validation', error: msg, errors: [msg] };
+    return {
+      valid: false,
+      stage: 'Schema Validation',
+      detectedFormat: 'native-json-trk',
+      error: msg,
+      errors: [msg],
+      validationIssues: [{ path: '$', message: 'Root project payload must be a JSON object.' }],
+      diagnosticReport: buildProjectDiagnosticReport({
+        stage: 'Schema Validation',
+        detectedFormat: 'native-json-trk',
+        reason: msg,
+        validationIssues: [{ path: '$', message: 'Root project payload must be a JSON object.' }],
+      }),
+    };
   }
-  let parsed: Partial<SavedProjectData> & Record<string, unknown> = rawParsed;
 
-  // Unwrap if wrapped in `{ data: SavedProjectData }` or `{ project: SavedProjectData }`
-  if (!Array.isArray(parsed.tracks)) {
-    if (isPlainRecord(parsed.data) && Array.isArray(parsed.data.tracks)) {
-      parsed = parsed.data as Partial<SavedProjectData> & Record<string, unknown>;
-    } else if (isPlainRecord(parsed.project) && Array.isArray(parsed.project.tracks)) {
-      parsed = parsed.project as Partial<SavedProjectData> & Record<string, unknown>;
-    }
+  // Verify SHA-256 payload checksum BEFORE any migration or mutation
+  let checksumStatus: 'verified' | 'mismatch' | 'absent' = 'absent';
+  let expectedChecksumSha256: string | undefined;
+  let actualChecksumSha256: string | undefined;
+  if (
+    typeof rawParsed.payloadChecksumSha256 === 'string' &&
+    rawParsed.payloadChecksumSha256.trim().length > 0
+  ) {
+    expectedChecksumSha256 = rawParsed.payloadChecksumSha256.trim().toLowerCase();
+    actualChecksumSha256 = computeProjectPayloadChecksumSha256(rawParsed).toLowerCase();
+    checksumStatus = expectedChecksumSha256 === actualChecksumSha256 ? 'verified' : 'mismatch';
   }
 
+  // Decode lossless tagged values (TypedArrays, Map, Set, Date, BigInt, NaN/±Infinity)
+  const decodedRaw = decodeLosslessValue<Record<string, unknown>>(rawParsed);
+
+  // Migrate legacy v0/v1 schemas & normalize aliases cleanly
+  const migrated = migrateProjectFile(decodedRaw);
+  let parsed: Partial<SavedProjectData> & Record<string, unknown> = migrated.data;
+
+  // Allow calibration/clip-only v2 or v1 projects that omitted `tracks` if valid project markers exist
   if (!Array.isArray(parsed.tracks)) {
-    // Allow calibration/clip-only v2 or v1 projects that omitted `tracks` if valid project markers exist
     const looksLikeValidProject =
-      parsed.format === PROJECT_FORMAT_ID ||
+      (typeof parsed.format === 'string' &&
+        (parsed.format === PROJECT_FORMAT_ID || parsed.format === 'tracker-video-analysis-project')) ||
       parsed.schemaVersion === 2 ||
       Boolean(parsed.cam1Clip || parsed.camera1?.clip || parsed.clip);
     if (looksLikeValidProject && parsed.tracks === undefined) {
       parsed = { ...parsed, tracks: [] };
-    } else {
-      const msg = formatProjectStageError(
-        'Schema Validation',
-        "Missing required 'tracks' array in project data."
-      );
-      return { valid: false, stage: 'Schema Validation', error: msg, errors: [msg] };
     }
   }
 
-  const rawTracks: Track[] = Array.isArray(parsed.tracks) ? parsed.tracks : [];
-  for (let tIdx = 0; tIdx < rawTracks.length; tIdx++) {
-    const trk = rawTracks[tIdx];
-    if (!trk || typeof trk !== 'object' || !Array.isArray(trk.steps)) {
-      const msg = formatProjectStageError(
-        'Schema Validation',
-        `Track at index ${tIdx} is malformed or missing steps array.`
-      );
-      return {
-        valid: false,
+  // Strict schema validation with exact field-path diagnostics
+  const strictCheck = validateProjectSchemaStrict(parsed);
+  if (!strictCheck.valid) {
+    const issueSummary = strictCheck.issues
+      .map((iss) => `[${iss.path}] ${iss.message}`)
+      .join('; ');
+    const msg = formatProjectStageError('Schema Validation', issueSummary);
+    return {
+      valid: false,
+      stage: 'Schema Validation',
+      detectedFormat: 'native-json-trk',
+      checksumStatus,
+      expectedChecksumSha256,
+      actualChecksumSha256,
+      error: msg,
+      errors: strictCheck.issues.map((iss) => `[${iss.path}] ${iss.message}`),
+      validationIssues: strictCheck.issues,
+      diagnosticReport: buildProjectDiagnosticReport({
         stage: 'Schema Validation',
-        error: msg,
-        errors: [msg],
-      };
-    }
+        detectedFormat: 'native-json-trk',
+        reason: msg,
+        validationIssues: strictCheck.issues,
+        expectedChecksumSha256,
+        actualChecksumSha256,
+      }),
+    };
   }
 
-  const rawClipCheck = parsed.camera1?.clip || parsed.clip;
-  if (rawClipCheck && rawClipCheck.fps !== undefined) {
-    const fpsNum = Number(rawClipCheck.fps);
-    if (!Number.isFinite(fpsNum) || fpsNum <= 0) {
-      const msg = formatProjectStageError(
-        'Schema Validation',
-        `Invalid clip.fps value (${String(rawClipCheck.fps)}); must be a finite number > 0.`
-      );
-      return { valid: false, stage: 'Schema Validation', error: msg, errors: [msg] };
-    }
-  }
-
-  // Run recursive sanitizer to eliminate any null / NaN / Infinity values
+  // Run recursive sanitizer to eliminate any malformed values while preserving decoded extensions
   parsed = sanitizeProjectPayload(parsed);
 
   const warnings: string[] = [];
@@ -1420,6 +1878,9 @@ export function validateAndParseProject(jsonStringOrObj: unknown): ParseProjectR
     format: PROJECT_FORMAT_ID,
     schemaVersion: PROJECT_SCHEMA_VERSION,
     version: parsed.version || CURRENT_PROJECT_VERSION,
+    appVersion: asNonEmptyString(parsed.appVersion) || APP_VERSION,
+    savedAtIST: asNonEmptyString(parsed.savedAtIST),
+    payloadChecksumSha256: expectedChecksumSha256,
     analysisMode: is6DOF ? '6DOF' : is3D ? '3D' : '2D',
     timestamp: parsed.timestamp || new Date().toISOString(),
     experimentTitle: parsed.experimentTitle || 'Imported Tracking Project',
@@ -1436,6 +1897,22 @@ export function validateAndParseProject(jsonStringOrObj: unknown): ParseProjectR
     syntheticType: parsed.syntheticType,
     videoMetadata,
     videoMetadataCam2,
+    mediaRefCam1: sanitizeProjectMediaRef(
+      parsed.mediaRefCam1 || parsed.camera1?.mediaRef,
+      videoMetadata,
+      resolvedVideoNameCam1
+    ),
+    mediaRefCam2: is3D
+      ? sanitizeProjectMediaRef(
+          parsed.mediaRefCam2 || parsed.camera2?.mediaRef,
+          videoMetadataCam2,
+          resolvedVideoNameCam2
+        )
+      : undefined,
+    referenceSensorCsv:
+      parsed.referenceSensorCsv !== undefined
+        ? sanitizeReferenceSensorCsv(parsed.referenceSensorCsv)
+        : undefined,
     sixDofState: parsed.monocular6DoFConfig || parsed.sixDofState,
     monocular6DoFConfig: parsed.monocular6DoFConfig || parsed.sixDofState,
     virtualPoints: parsed.virtualPoints,
@@ -1462,6 +1939,11 @@ export function validateAndParseProject(jsonStringOrObj: unknown): ParseProjectR
       origin: camera1Origin,
       metric: parsed.cam1Metric || parsed.camera1?.metric || parsed.triangulation?.cam1Metric,
       videoMetadata,
+      mediaRef: sanitizeProjectMediaRef(
+        parsed.mediaRefCam1 || parsed.camera1?.mediaRef,
+        videoMetadata,
+        resolvedVideoNameCam1
+      ),
     },
     camera2:
       is3D && (camera2Cal || camera2Clip)
@@ -1476,6 +1958,11 @@ export function validateAndParseProject(jsonStringOrObj: unknown): ParseProjectR
             origin: camera2Origin,
             metric: parsed.cam2Metric || parsed.camera2?.metric || parsed.triangulation?.cam2Metric,
             videoMetadata: videoMetadataCam2,
+            mediaRef: sanitizeProjectMediaRef(
+              parsed.mediaRefCam2 || parsed.camera2?.mediaRef,
+              videoMetadataCam2,
+              resolvedVideoNameCam2
+            ),
           }
         : undefined,
     synchronization,
@@ -1488,9 +1975,57 @@ export function validateAndParseProject(jsonStringOrObj: unknown): ParseProjectR
     graphConfig: restoredGraphConfig,
   });
 
+  if (isPlainRecord(parsed.extensions) && Object.keys(parsed.extensions).length > 0) {
+    normalizedProject.extensions = parsed.extensions;
+  }
+
+  const mediaNeedsRelink =
+    !normalizedProject.isSynthetic &&
+    (!normalizedProject.camera1?.videoUrl ||
+      (normalizedProject.analysisMode === '3D' && !normalizedProject.camera2?.videoUrl));
+
+  if (checksumStatus === 'mismatch' && !options?.allowChecksumMismatch) {
+    const msg = formatProjectStageError(
+      'Checksum Verification',
+      `Project file SHA-256 integrity mismatch (file may have been externally edited or truncated). Expected ${expectedChecksumSha256?.slice(0, 16)}…, computed ${actualChecksumSha256?.slice(0, 16)}….`
+    );
+    return {
+      valid: false,
+      stage: 'Checksum Verification',
+      detectedFormat: 'native-json-trk',
+      checksumStatus: 'mismatch',
+      expectedChecksumSha256,
+      actualChecksumSha256,
+      mediaNeedsRelink,
+      recoverableData: normalizedProject,
+      migrationNotes: migrated.migrationNotes.length > 0 ? migrated.migrationNotes : undefined,
+      error: msg,
+      errors: [msg],
+      diagnosticReport: buildProjectDiagnosticReport({
+        stage: 'Checksum Verification',
+        detectedFormat: 'native-json-trk',
+        reason: msg,
+        expectedChecksumSha256,
+        actualChecksumSha256,
+      }),
+    };
+  }
+
+  if (checksumStatus === 'mismatch' && options?.allowChecksumMismatch) {
+    warnings.push(
+      'Loaded project with force-recover despite SHA-256 payload checksum mismatch.'
+    );
+  }
+
   return {
     valid: true,
     data: normalizedProject,
+    detectedFormat: 'native-json-trk',
+    checksumStatus,
+    expectedChecksumSha256,
+    actualChecksumSha256,
+    mediaNeedsRelink,
+    migrationNotes: migrated.migrationNotes.length > 0 ? migrated.migrationNotes : undefined,
     warnings: warnings.length > 0 ? warnings : undefined,
   };
 }
@@ -1753,9 +2288,9 @@ async function readFileAsUtf8Text(file: File): Promise<string> {
 
 /**
  * Universal Magic-Byte File Router (`ingestWorkstationFile`):
- * Inspects the first 16 bytes (`file.slice(0, 16)`) AND filename extension so `.trk`, `.json`,
- * `.zip`, and `.trz` files are NEVER routed to the video codec decoder, and binary `.zip` files
- * are NEVER passed to `JSON.parse()`.
+ * Inspects the first 512 bytes (`file.slice(0, 512)`) AND filename extension so `.trk`, `.json`,
+ * `.zip`, and `.trz` files (even with leading BOM/whitespace) are NEVER routed to the video codec
+ * decoder, and binary `.zip` files are NEVER passed to `JSON.parse()`.
  */
 export async function ingestWorkstationFile(file: File): Promise<IngestedWorkstationFileResult> {
   const fileName = file.name || '';
@@ -1763,7 +2298,7 @@ export async function ingestWorkstationFile(file: File): Promise<IngestedWorksta
 
   let magicBytes = new Uint8Array(0);
   try {
-    const buf = await file.slice(0, 16).arrayBuffer();
+    const buf = await file.slice(0, 512).arrayBuffer();
     magicBytes = new Uint8Array(buf);
   } catch (err: unknown) {
     if (lowerName.endsWith('.trk') || lowerName.endsWith('.json') || lowerName.endsWith('.zip') || lowerName.endsWith('.trz')) {
@@ -2134,7 +2669,14 @@ export async function saveWorkspaceToIndexedDB(
     try {
       const tx = db.transaction(IDB_STORE_PROJECT, 'readwrite');
       const store = tx.objectStore(IDB_STORE_PROJECT);
-      store.put(sanitizeProjectPayload(project), 'latest_session');
+      // Persist via the exact lossless versioned .trk serializer so IndexedDB recovery
+      // preserves isSynthetic, mediaRef, PointStep.tracking, and referenceSensorCsv identically.
+      const envelope = {
+        format: 'trk-json-v2',
+        savedAt: Date.now(),
+        payload: serializeProjectToTrk(project),
+      };
+      store.put(envelope, 'latest_session');
       tx.oncomplete = () => {
         db.close();
         resolve(true);
@@ -2143,7 +2685,8 @@ export async function saveWorkspaceToIndexedDB(
         db.close();
         resolve(false);
       };
-    } catch {
+    } catch (err: unknown) {
+      recordSwallowedException('projectPersistence.saveWorkspaceToIndexedDB', err);
       db.close();
       resolve(false);
     }
@@ -2160,9 +2703,19 @@ export async function loadWorkspaceFromIndexedDB(): Promise<SavedProjectData | n
       const getReq = store.get('latest_session');
       getReq.onsuccess = () => {
         db.close();
-        const res = getReq.result;
-        if (res && typeof res === 'object') {
+        const res = getReq.result as unknown;
+        if (typeof res === 'string') {
           const validated = validateAndParseProject(res);
+          resolve(validated.valid && validated.data ? validated.data : null);
+          return;
+        }
+        if (res && typeof res === 'object') {
+          const rec = res as { format?: unknown; payload?: unknown };
+          const source =
+            rec.format === 'trk-json-v2' && typeof rec.payload === 'string'
+              ? rec.payload
+              : res;
+          const validated = validateAndParseProject(source);
           resolve(validated.valid && validated.data ? validated.data : null);
         } else {
           resolve(null);
@@ -2172,7 +2725,8 @@ export async function loadWorkspaceFromIndexedDB(): Promise<SavedProjectData | n
         db.close();
         resolve(null);
       };
-    } catch {
+    } catch (err: unknown) {
+      recordSwallowedException('projectPersistence.loadWorkspaceFromIndexedDB', err);
       db.close();
       resolve(null);
     }

@@ -1,5 +1,9 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Navbar } from './components/Navbar';
+import { Navbar, RecentProjectItem } from './components/Navbar';
+import {
+  ProjectFileErrorModal,
+  ProjectFileErrorModalState,
+} from './components/ProjectFileErrorModal';
 import { Toolbar, ViewLayout } from './components/Toolbar';
 import { VideoPlayerView } from './components/VideoPlayerView';
 import { DualVideoPlayerView } from './components/DualVideoPlayerView';
@@ -25,6 +29,7 @@ import { Monocular6DoFModal } from './components/Monocular6DoFModal';
 import { AutoTrackerModal, AutoTrackerCommitPayload } from './components/AutoTrackerModal';
 import { MetrologyAuditModal } from './components/MetrologyAuditModal';
 import { BistVerificationModal } from './components/BistVerificationModal';
+import { PanelErrorBoundary } from './components/PanelErrorBoundary';
 import type { BistSuiteReport } from './utils/bistVerificationSuite';
 import type {
   UnifiedFrameSource,
@@ -58,8 +63,14 @@ import {
   AuditTrailEntry,
   MetrologicalTraceabilityRecord,
   ProvenanceHashRecord,
+  ReferenceSensorCsvDataset,
 } from './types';
 import { DEFAULT_GRAPH_CONFIG, deriveSixChannelSeries } from './utils/sixChannelGraphing';
+import { buildTelemetrySnapshot } from './utils/telemetrySnapshot';
+import {
+  applyContainerProbeToClip,
+  probeVideoFramerate,
+} from './utils/videoFramerateProbe';
 import { computeKinematics, pixelToWorld } from './utils/physics';
 import {
   computeKinematics3D,
@@ -113,6 +124,8 @@ import {
 import {
   serializeProject,
   serializeAndValidateTrk,
+  exportProjectToOspXml,
+  buildProjectDiagnosticReport,
   formatProjectStageError,
   validateAndParseProject,
   ingestWorkstationFile,
@@ -127,6 +140,16 @@ import {
   shouldBypassIndexedDBCache,
 } from './utils/projectPersistence';
 import { mediaDiagnostics } from './utils/mediaDiagnostics';
+import { performanceWatchdog } from './utils/performanceWatchdog';
+import {
+  IDLE_AUTOSAVE_DEBOUNCE_MS,
+  applyProjectMutationEvent,
+  createInitialProjectRevisionState,
+  hasUnsavedProjectChanges,
+  markProjectRevisionSaved,
+  shouldScheduleIdleAutoSave,
+  type ProjectRevisionState,
+} from './utils/projectRevision';
 import {
   CheckCircle2,
   AlertTriangle,
@@ -145,6 +168,70 @@ import {
   Table as TableIcon,
 } from 'lucide-react';
 
+interface ElectronProjectBridgeApi {
+  isAvailable: boolean;
+  saveProjectAtomic: (payload: {
+    content: string;
+    defaultFileName?: string;
+    targetPath?: string;
+    forceSaveAs?: boolean;
+    formatKind?: 'json' | 'xml';
+  }) => Promise<{
+    success: boolean;
+    cancelled?: boolean;
+    filePath?: string;
+    fileName?: string;
+    byteLength?: number;
+    fileSha256?: string;
+    error?: string;
+  }>;
+  openProjectDialog: () => Promise<{
+    success: boolean;
+    cancelled?: boolean;
+    filePath?: string;
+    fileName?: string;
+    arrayBuffer?: ArrayBuffer;
+    error?: string;
+  }>;
+  readRecentProject: (filePath: string) => Promise<{
+    success: boolean;
+    filePath?: string;
+    fileName?: string;
+    arrayBuffer?: ArrayBuffer;
+    error?: string;
+  }>;
+  setProjectDirtyState?: (payload: {
+    dirty: boolean;
+    recoveryJson?: string;
+    defaultFileName?: string;
+  }) => void;
+  onBeforeCloseSaveRequest?: (callback: () => void) => () => void;
+  respondCloseSaveResult?: (payload: { saved: boolean }) => void;
+  writeCrashLog?: (payload: { category: string; detail: unknown }) => void;
+}
+
+const RECENT_PROJECTS_STORAGE_KEY = 'tracker_recent_projects_v1';
+
+function getElectronProjectBridge(): ElectronProjectBridgeApi | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const w = window as Window & { electronProjectBridge?: ElectronProjectBridgeApi };
+  return w.electronProjectBridge?.isAvailable ? w.electronProjectBridge : undefined;
+}
+
+function loadRecentProjectsFromStorage(): RecentProjectItem[] {
+  try {
+    const raw = localStorage.getItem(RECENT_PROJECTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is RecentProjectItem => Boolean(item && typeof item.fileName === 'string'))
+      .slice(0, 8);
+  } catch {
+    return [];
+  }
+}
+
 export const App: React.FC = () => {
   // Strict hydration lock: prevents any auto-save useEffect from overwriting user work
   // before synchronous LocalStorage + asynchronous IndexedDB restoration finishes.
@@ -154,6 +241,28 @@ export const App: React.FC = () => {
   const [pendingRelinkCam2Name, setPendingRelinkCam2Name] = useState<string | null>(null);
   const relinkCam1InputRef = useRef<HTMLInputElement | null>(null);
   const relinkCam2InputRef = useRef<HTMLInputElement | null>(null);
+  const hiddenOpenProjectInputRef = useRef<HTMLInputElement | null>(null);
+  const currentProjectFilePathRef = useRef<string | null>(null);
+  const [projectFileError, setProjectFileError] = useState<ProjectFileErrorModalState | null>(null);
+  const [recentProjects, setRecentProjects] = useState<RecentProjectItem[]>(() =>
+    loadRecentProjectsFromStorage()
+  );
+
+  const recordRecentProject = useCallback((item: RecentProjectItem) => {
+    setRecentProjects((prev) => {
+      const key = item.filePath || item.fileName;
+      const next = [
+        item,
+        ...prev.filter((p) => (p.filePath || p.fileName) !== key),
+      ].slice(0, 8);
+      try {
+        localStorage.setItem(RECENT_PROJECTS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota
+      }
+      return next;
+    });
+  }, []);
 
   // Synchronously load any auto-saved session from localStorage so refreshing or reopening
   // never wipes user work or overwrites it with SAMPLE_EXPERIMENTS[0].
@@ -216,6 +325,8 @@ export const App: React.FC = () => {
   // Active uploaded local video File references (persisted in IndexedDB & bundled into .zip exports)
   const activeVideoFileCam1Ref = useRef<File | null>(null);
   const activeVideoFileCam2Ref = useRef<File | null>(null);
+  const lastProbedVideoUrlCam1Ref = useRef<string>('');
+  const lastProbedVideoUrlCam2Ref = useRef<string>('');
 
   // Analysis mode: 2D Single Video, 3D Stereo Video, or Monocular 6-DOF Store Separation
   const [analysisMode, setAnalysisMode] = useState<'2D' | '3D' | '6DOF'>(
@@ -449,6 +560,31 @@ export const App: React.FC = () => {
   const [currentFrameCam2, setCurrentFrameCam2] = useState<number>(
     initialSession?.currentFrameCam2 ?? initialSession?.triangulation?.clipCam2?.startFrame ?? 0
   );
+  const currentFrameRef = useRef<number>(currentFrame);
+  currentFrameRef.current = currentFrame;
+  const currentFrameCam2Ref = useRef<number>(currentFrameCam2);
+  currentFrameCam2Ref.current = currentFrameCam2;
+
+  const [isVideoPlaying, setIsVideoPlaying] = useState<boolean>(false);
+  const [isPointerDragging, setIsPointerDragging] = useState<boolean>(false);
+
+  // Dirty-state revision tracking: increments ONLY on real data mutations, NEVER on currentFrame ticks
+  const [revisionState, setRevisionState] = useState<ProjectRevisionState>(() =>
+    createInitialProjectRevisionState()
+  );
+  const revisionStateRef = useRef<ProjectRevisionState>(revisionState);
+  revisionStateRef.current = revisionState;
+  const skipNextRevisionBumpRef = useRef<boolean>(true);
+  const lastAutoSavedRevisionRef = useRef<number>(0);
+  const hasUnsavedChanges = hasUnsavedProjectChanges(revisionState);
+
+  useEffect(() => {
+    performanceWatchdog.start();
+    return () => {
+      performanceWatchdog.stop();
+    };
+  }, []);
+
   const [restoredFrameCam2, setRestoredFrameCam2] = useState<{ id: number; frame: number } | null>(
     initialSession?.currentFrameCam2 !== undefined
       ? { id: 0, frame: initialSession.currentFrameCam2 }
@@ -529,6 +665,11 @@ export const App: React.FC = () => {
     }
     return { ...DEFAULT_GRAPH_CONFIG };
   });
+
+  // Reference Sensor CSV Overlay state (shared across PlotView, TableView & PDF export)
+  const [referenceSensorCsv, setReferenceSensorCsv] = useState<ReferenceSensorCsvDataset | null>(
+    () => initialSession?.referenceSensorCsv ?? null
+  );
 
   const handleUpdateGraphConfig = useCallback(
     (updates: Partial<GraphConfig>) => {
@@ -679,6 +820,7 @@ export const App: React.FC = () => {
   // Vertical Splitter Drag Handler (18% Left / 82% Right to 85% Left / 15% Right)
   const handleStartVerticalSplitDrag = (e: React.MouseEvent) => {
     e.preventDefault();
+    setIsPointerDragging(true);
     const handleMouseMove = (moveEvent: MouseEvent) => {
       if (!mainStageRef.current) return;
       const rect = mainStageRef.current.getBoundingClientRect();
@@ -689,6 +831,7 @@ export const App: React.FC = () => {
       updateLeftPaneWidth(targetPct);
     };
     const handleMouseUp = () => {
+      setIsPointerDragging(false);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
@@ -699,6 +842,7 @@ export const App: React.FC = () => {
   // Horizontal Splitter Drag Handler (Right Telemetry Pane: Graph vs Table)
   const handleStartRightHorizontalDrag = (e: React.MouseEvent) => {
     e.preventDefault();
+    setIsPointerDragging(true);
     const handleMouseMove = (moveEvent: MouseEvent) => {
       if (!rightPaneRef.current) return;
       const rect = rightPaneRef.current.getBoundingClientRect();
@@ -707,6 +851,7 @@ export const App: React.FC = () => {
       updateTopRightHeight((relY / rect.height) * 100);
     };
     const handleMouseUp = () => {
+      setIsPointerDragging(false);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
@@ -717,6 +862,7 @@ export const App: React.FC = () => {
   // Horizontal Splitter Drag Handler (Left Visual Pane in Quad Mode: Video vs 3D Viewport)
   const handleStartLeftHorizontalDrag = (e: React.MouseEvent) => {
     e.preventDefault();
+    setIsPointerDragging(true);
     const handleMouseMove = (moveEvent: MouseEvent) => {
       if (!leftPaneRef.current) return;
       const rect = leftPaneRef.current.getBoundingClientRect();
@@ -725,6 +871,7 @@ export const App: React.FC = () => {
       updateLeftTopHeight((relY / rect.height) * 100);
     };
     const handleMouseUp = () => {
+      setIsPointerDragging(false);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
@@ -997,6 +1144,8 @@ export const App: React.FC = () => {
 
   // Handle Experiment Selection
   const handleSelectExperiment = (exp: SampleExperiment) => {
+    skipNextRevisionBumpRef.current = true;
+    setRevisionState((prev) => markProjectRevisionSaved(prev));
     mediaDiagnostics.setSession(exp.id);
     replaceFrameLoader('cam1', null);
     replaceFrameLoader('cam2', null);
@@ -1009,6 +1158,10 @@ export const App: React.FC = () => {
     setCurrentExp(exp);
     setVideoUrl(exp.videoUrl);
     setVideoUrlCam2(exp.videoUrlCam2 || '');
+    lastProbedVideoUrlCam1Ref.current = '';
+    lastProbedVideoUrlCam2Ref.current = '';
+    activeVideoFileCam1Ref.current = null;
+    activeVideoFileCam2Ref.current = null;
     setIsSynthetic(Boolean(exp.syntheticType));
     setCalibration(exp.calibration);
     setAxes(exp.axes);
@@ -1135,7 +1288,7 @@ export const App: React.FC = () => {
       return;
     }
 
-    const fpsVal = Math.max(1, Math.round(result.fps || 30));
+    const fpsVal = Math.max(1, result.fps && Number.isFinite(result.fps) ? result.fps : 30);
     const totalFramesVal = Math.max(1, result.totalFrames || 1);
     const maxIdx = Math.max(0, totalFramesVal - 1);
     const keepTrims = preserveClipTrims || (preserveExistingTracks && clip.userTrimmed === true);
@@ -1157,6 +1310,16 @@ export const App: React.FC = () => {
             : maxIdx,
           stepSize: preserveExistingTracks ? clip.stepSize : 1,
           fps: preserveExistingTracks ? clip.fps : fpsVal,
+          captureFps: preserveExistingTracks ? clip.captureFps ?? clip.fps : fpsVal,
+          captureFpsManual: preserveExistingTracks ? Boolean(clip.captureFpsManual) : false,
+          playbackFps: preserveExistingTracks ? clip.playbackFps ?? clip.containerFps ?? fpsVal : fpsVal,
+          containerFps: preserveExistingTracks ? clip.containerFps ?? clip.playbackFps ?? fpsVal : fpsVal,
+          containerFpsAuto: preserveExistingTracks ? clip.containerFpsAuto !== false : true,
+          containerFpsSource: preserveExistingTracks
+            ? clip.containerFpsSource
+            : result.frameLoader
+              ? 'avi-strh'
+              : 'default',
           startTime: preserveExistingTracks ? clip.startTime : 0.0,
           frameDt: preserveExistingTracks ? clip.frameDt : 1 / fpsVal,
           dt: preserveExistingTracks ? clip.dt : 1 / fpsVal,
@@ -1454,16 +1617,28 @@ export const App: React.FC = () => {
     replaceFrameLoader('cam1', null);
     setCodecDiagnosticCam1(null);
 
+    // Launch deterministic Tier-1 (Electron ffprobe) -> Tier-2 (MP4/AVI/WebM binary header) container FPS probe
+    const triggerPrimaryContainerProbe = (targetFile: File): void => {
+      void probeVideoFramerate(targetFile).then((probe) => {
+        if (activeVideoFileCam1Ref.current !== targetFile) return;
+        setClip((prev) => applyContainerProbeToClip(prev, probe));
+      });
+    };
+
     try {
       const result = await loadUniversalVideoFile(file, (percent, statusText) => {
         setTranscodeProgress({ percent, text: statusText });
       });
       setTranscodeProgress(null);
       commitUnifiedResultToPrimary(result, file.name, preserveExistingTracks, preserveClipTrims);
+      if (!result.frameLoader || result.container === 'AVI') {
+        triggerPrimaryContainerProbe(file);
+      }
       return;
     } catch (universalErr) {
       setTranscodeProgress(null);
       console.warn('Universal video loader fallback to standard probe:', universalErr);
+      triggerPrimaryContainerProbe(file);
     }
 
     // Fallback native probe only if loadUniversalVideoFile threw unexpectedly
@@ -1798,6 +1973,24 @@ export const App: React.FC = () => {
       !result.frameLoader
     ) {
       const targetFile = activeSlotFile;
+      void probeVideoFramerate(targetFile).then((probe) => {
+        if (slot === 'cam1') {
+          if (activeVideoFileCam1Ref.current !== targetFile) return;
+          setClip((prev) => applyContainerProbeToClip(prev, probe));
+        } else {
+          if (activeVideoFileCam2Ref.current !== targetFile) return;
+          setTriangulation((prev) => {
+            const baseClip2 = prev.clipCam2;
+            if (!baseClip2) return prev;
+            const updated = applyContainerProbeToClip(baseClip2, probe);
+            return {
+              ...prev,
+              fpsCam2: updated.fps,
+              clipCam2: updated,
+            };
+          });
+        }
+      });
       void extractMp4PtsFromFile(targetFile).then((mp4Pts) => {
         if (!mp4Pts || mp4Pts.timestampsSec.length < 2) return;
         if (slot === 'cam1') {
@@ -1819,6 +2012,26 @@ export const App: React.FC = () => {
                 frameTimestampsSec: mp4Pts.timestampsSec,
                 ptsSource: mp4Pts.source,
               },
+            };
+          });
+        }
+      });
+    } else if (activeSlotFile && !result.frameLoader) {
+      const targetFile = activeSlotFile;
+      void probeVideoFramerate(targetFile).then((probe) => {
+        if (slot === 'cam1') {
+          if (activeVideoFileCam1Ref.current !== targetFile) return;
+          setClip((prev) => applyContainerProbeToClip(prev, probe));
+        } else {
+          if (activeVideoFileCam2Ref.current !== targetFile) return;
+          setTriangulation((prev) => {
+            const baseClip2 = prev.clipCam2;
+            if (!baseClip2) return prev;
+            const updated = applyContainerProbeToClip(baseClip2, probe);
+            return {
+              ...prev,
+              fpsCam2: updated.fps,
+              clipCam2: updated,
             };
           });
         }
@@ -2290,8 +2503,8 @@ export const App: React.FC = () => {
     (trk: Track, clipCam1: ClipSettings, triCfg: TriangulationConfig) => {
       const cam2Clip = resolveEffectiveClipCam2(triCfg, clipCam1);
       const { cam1Metric, cam2Metric } = resolveCameraMetricsForTri(triCfg);
-      const stepsCam1 = trk.stepsCam1 || [];
-      const stepsCam2 = trk.stepsCam2 || [];
+      const stepsCam1 = (trk.stepsCam1 || []).filter((o) => o.valid !== false);
+      const stepsCam2 = (trk.stepsCam2 || []).filter((o) => o.valid !== false);
       return fuseStereoCameraStreams({
         stepsCam1,
         stepsCam2,
@@ -2465,6 +2678,9 @@ export const App: React.FC = () => {
               ptsTable && pt.frame >= 0 && pt.frame < ptsTable.length
                 ? ptsTable[pt.frame]
                 : undefined,
+            confidence: pt.tracking?.confidence ?? pt.znccScore,
+            valid: pt.valid !== false,
+            ...(pt.tracking ? { tracking: pt.tracking } : {}),
           }));
 
           const filterExisting = (list: CameraObservationStep[]) =>
@@ -2484,12 +2700,20 @@ export const App: React.FC = () => {
             );
           }
 
+          // Pass only valid non-occluded camera observations into DLT stereo triangulation
+          const validCam1 = existingCam1.filter((o) => o.valid !== false);
+          const validCam2 = existingCam2.filter((o) => o.valid !== false);
+
           const nextTrack: Track = {
             ...trk,
             stepsCam1: existingCam1,
             stepsCam2: existingCam2,
           };
-          const fused = fuseTrackStereoStreams(nextTrack, clip, triangulation);
+          const fused = fuseTrackStereoStreams(
+            { ...nextTrack, stepsCam1: validCam1, stepsCam2: validCam2 },
+            clip,
+            triangulation
+          );
           activeDiag = {
             metricParity: fused.metricParity,
             cadenceCam1: fused.cadenceCam1,
@@ -2520,7 +2744,7 @@ export const App: React.FC = () => {
             showToast('3D Calibration Required', diag.calibrationWarning, 'warning');
           } else {
             showToast(
-              `ZNCC Auto-Tracker Applied (${payload.points.length} pts)`,
+              `Auto-Tracker Applied (${payload.points.length} pts)`,
               `${targetTrack.name} · ${payload.camera === 'cam1' ? 'Camera 1' : 'Camera 2'} stream fused`
             );
           }
@@ -2528,10 +2752,17 @@ export const App: React.FC = () => {
         return;
       }
 
-      // 2D / 6-DOF track commit
+      // 2D / 6-DOF track commit — strictly separate true capture FPS (e.g. 1000 fps Photron)
+      // from container playback FPS (e.g. 30 fps MP4) so container PTS never stretches physical time.
       const fpsSafe = Math.max(1, clip.fps || 30);
+      const playbackFpsSafe = Math.max(1, clip.playbackFps || fpsSafe);
+      const isHighSpeedRateSeparated =
+        Math.abs(fpsSafe - playbackFpsSafe) / Math.max(1, playbackFpsSafe) > 0.02;
       const startTimeOffset = clip.startTime || 0;
-      const ptsTable = clip.frameTimestampsSec;
+      const ptsTable =
+        !isHighSpeedRateSeparated || clip.ptsSource === 'irig-b'
+          ? clip.frameTimestampsSec
+          : undefined;
       const basePts =
         ptsTable && clip.startFrame >= 0 && clip.startFrame < ptsTable.length
           ? ptsTable[clip.startFrame]
@@ -2556,6 +2787,7 @@ export const App: React.FC = () => {
             Number.isFinite(ptsTable[pt.frame])
               ? ptsTable[pt.frame] - basePts + startTimeOffset
               : (pt.frame - clip.startFrame) / fpsSafe + startTimeOffset;
+          const isValid = pt.valid !== false && pt.tracking?.status !== 'occluded' && pt.tracking?.status !== 'failed';
           return {
             frame: pt.frame,
             time,
@@ -2563,6 +2795,14 @@ export const App: React.FC = () => {
             py: pt.v,
             x: world.x,
             y: world.y,
+            valid: isValid,
+            ...(isValid
+              ? {}
+              : {
+                  rejected: true,
+                  rejectionReason: pt.tracking?.warning ?? 'Target occluded during auto-tracking',
+                }),
+            ...(pt.tracking ? { tracking: pt.tracking } : {}),
           };
         });
 
@@ -2575,7 +2815,7 @@ export const App: React.FC = () => {
 
       setTracks(nextTracks);
       showToast(
-        `ZNCC Auto-Tracker Applied (${payload.points.length} pts)`,
+        `Auto-Tracker Applied (${payload.points.length} pts)`,
         `Committed sub-pixel trajectory to ${targetTrack.name}`
       );
     },
@@ -3036,21 +3276,49 @@ export const App: React.FC = () => {
       topRightHeightPct,
       leftTopHeightPct,
     };
+    const cam1File = activeVideoFileCam1Ref.current;
+    const cam2File = activeVideoFileCam2Ref.current;
+    const cam1Meta = aviLoader?.metadata
+      ? {
+          fileName: cam1File?.name || aviLoader.metadata.fileName || currentExp.title,
+          fileSize: cam1File?.size,
+          duration: aviLoader.metadata.durationSec,
+          width: aviLoader.metadata.width,
+          height: aviLoader.metadata.height,
+          sensorFps: aviLoader.metadata.fps || clip.fps,
+          totalFrames: aviLoader.metadata.totalFrames || clip.totalFrames,
+        }
+      : undefined;
+    const cam2Meta = aviLoaderCam2?.metadata
+      ? {
+          fileName: cam2File?.name || aviLoaderCam2.metadata.fileName,
+          fileSize: cam2File?.size,
+          duration: aviLoaderCam2.metadata.durationSec,
+          width: aviLoaderCam2.metadata.width,
+          height: aviLoaderCam2.metadata.height,
+          sensorFps: aviLoaderCam2.metadata.fps || triangulation.fpsCam2 || clip.fps,
+          totalFrames: aviLoaderCam2.metadata.totalFrames,
+        }
+      : undefined;
+
     return serializeProject({
       analysisMode,
       experimentTitle: currentExp.title,
       currentExpId: currentExp.id,
       activeTrackId,
-      currentFrame,
-      currentFrameCam2,
+      currentFrame: currentFrameRef.current,
+      currentFrameCam2: currentFrameCam2Ref.current,
       isSynthetic,
       syntheticType: currentExp.syntheticType,
       videoUrl,
       videoUrlCam2,
-      videoNameCam1: activeVideoFileCam1Ref.current?.name || currentExp.title,
-      videoNameCam2: activeVideoFileCam2Ref.current?.name,
-      videoFileCam1: activeVideoFileCam1Ref.current,
-      videoFileCam2: activeVideoFileCam2Ref.current,
+      videoNameCam1: cam1File?.name || pendingRelinkCam1Name || currentExp.title,
+      videoNameCam2: cam2File?.name || pendingRelinkCam2Name || undefined,
+      videoFileCam1: cam1File,
+      videoFileCam2: cam2File,
+      videoMetadata: cam1Meta,
+      videoMetadataCam2: cam2Meta,
+      referenceSensorCsv,
       triangulation,
       calibration,
       axes,
@@ -3069,11 +3337,14 @@ export const App: React.FC = () => {
     analysisMode,
     currentExp,
     activeTrackId,
-    currentFrame,
-    currentFrameCam2,
     isSynthetic,
     videoUrl,
     videoUrlCam2,
+    aviLoader,
+    aviLoaderCam2,
+    pendingRelinkCam1Name,
+    pendingRelinkCam2Name,
+    referenceSensorCsv,
     triangulation,
     calibration,
     axes,
@@ -3091,32 +3362,8 @@ export const App: React.FC = () => {
     leftTopHeightPct,
   ]);
 
-  // Requirement 7 & 9: Export & Save Project (.trk JSON & LocalStorage + IndexedDB)
-  const handleExportJSON = useCallback(() => {
-    const projectData = buildCurrentProjectSnapshot();
-
-    // Pre-download self-validation gate: never download a .trk that cannot be reopened cleanly
-    const validated = serializeAndValidateTrk(projectData);
-    if (!validated.valid) {
-      showToast(
-        'Save Aborted — Project Self-Validation Failed',
-        validated.error ||
-          formatProjectStageError(
-            validated.stage || 'Schema Validation',
-            'Generated .trk payload failed pre-download verification.'
-          ),
-        'warning'
-      );
-      return;
-    }
-
-    saveSessionToLocalStorage(projectData, true);
-    void saveWorkspaceToIndexedDB(projectData, true);
-
-    const safeTitle = (currentExp.title || currentExp.id || 'tracker_project')
-      .replace(/[^a-zA-Z0-9_-]/g, '_');
-    const filename = safeTitle.toLowerCase().endsWith('.trk') ? safeTitle : `${safeTitle}.trk`;
-    const blob = new Blob([validated.trkString], { type: 'application/json' });
+  const triggerTextFileDownload = useCallback((content: string, filename: string, mimeType: string) => {
+    const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
@@ -3132,18 +3379,183 @@ export const App: React.FC = () => {
         // ignore
       }
     }, 5000);
+  }, []);
 
-    const totalPts = tracks.reduce((acc, t) => acc + t.steps.length, 0);
-    showToast(
-      'Project Saved & Verified (Ctrl+S)',
-      `${totalPts} points recorded • ${filename} passed round-trip self-check`
+  // Requirement 7 & 9: Export & Save Project (.trk JSON via Electron atomic write or browser download)
+  const saveProjectTrkInternal = useCallback(
+    async (forceSaveAs = false): Promise<boolean> => {
+      const projectData = buildCurrentProjectSnapshot();
+      const safeTitle = (currentExp.title || currentExp.id || 'tracker_project').replace(
+        /[^a-zA-Z0-9_-]/g,
+        '_'
+      );
+      const filename = safeTitle.toLowerCase().endsWith('.trk') ? safeTitle : `${safeTitle}.trk`;
+
+      // Pre-write self-validation gate: never save a .trk that fails parse/schema/checksum verification
+      const validated = serializeAndValidateTrk(projectData);
+      if (!validated.valid) {
+        setProjectFileError({
+          operation: 'save',
+          fileName: filename,
+          stage: validated.stage || 'Schema Validation',
+          detectedFormat: 'native-json-trk',
+          error:
+            validated.error ||
+            formatProjectStageError(
+              validated.stage || 'Schema Validation',
+              'Generated .trk payload failed pre-save verification.'
+            ),
+          validationIssues: validated.validationIssues,
+          diagnosticReport: validated.diagnosticReport,
+        });
+        return false;
+      }
+
+      saveSessionToLocalStorage(projectData, true);
+      void saveWorkspaceToIndexedDB(projectData, true);
+
+      const bridge = getElectronProjectBridge();
+      if (bridge) {
+        const res = await bridge.saveProjectAtomic({
+          content: validated.trkString,
+          defaultFileName: filename,
+          targetPath: forceSaveAs ? undefined : currentProjectFilePathRef.current ?? undefined,
+          forceSaveAs,
+          formatKind: 'json',
+        });
+        if (res.cancelled) return false;
+        if (!res.success) {
+          const errMsg = formatProjectStageError(
+            'File Read',
+            res.error || 'Atomic write or read-back verification failed.'
+          );
+          setProjectFileError({
+            operation: 'save',
+            fileName: filename,
+            stage: 'File Read',
+            detectedFormat: 'native-json-trk',
+            error: errMsg,
+            diagnosticReport: buildProjectDiagnosticReport({
+              stage: 'File Read',
+              fileName: filename,
+              detectedFormat: 'native-json-trk',
+              reason: errMsg,
+            }),
+          });
+          return false;
+        }
+        if (res.filePath) {
+          currentProjectFilePathRef.current = res.filePath;
+        }
+        const savedFileName = res.fileName || filename;
+        recordRecentProject({
+          fileName: savedFileName,
+          filePath: res.filePath,
+          title: currentExp.title,
+          savedAt: new Date().toISOString(),
+        });
+        lastAutoSavedRevisionRef.current = revisionStateRef.current.projectRevision;
+        setRevisionState((prev) => markProjectRevisionSaved(prev));
+        bridge.setProjectDirtyState?.({ dirty: false, defaultFileName: savedFileName });
+        const totalPts = tracks.reduce((acc, t) => acc + t.steps.length, 0);
+        showToast(
+          'Project Saved Atomically & Verified',
+          `${totalPts} pts • ${savedFileName} • SHA-256 ${validated.checksumSha256.slice(0, 12)}…`
+        );
+        return true;
+      }
+
+      triggerTextFileDownload(validated.trkString, filename, 'application/json');
+      recordRecentProject({
+        fileName: filename,
+        title: currentExp.title,
+        savedAt: new Date().toISOString(),
+      });
+      lastAutoSavedRevisionRef.current = revisionStateRef.current.projectRevision;
+      setRevisionState((prev) => markProjectRevisionSaved(prev));
+
+      const totalPts = tracks.reduce((acc, t) => acc + t.steps.length, 0);
+      showToast(
+        'Project Saved & Verified (Ctrl+S)',
+        `${totalPts} points • ${filename} • SHA-256 ${validated.checksumSha256.slice(0, 12)}…`
+      );
+      return true;
+    },
+    [
+      buildCurrentProjectSnapshot,
+      currentExp,
+      recordRecentProject,
+      showToast,
+      tracks,
+      triggerTextFileDownload,
+    ]
+  );
+
+  const handleExportJSON = useCallback(() => {
+    void saveProjectTrkInternal(false);
+  }, [saveProjectTrkInternal]);
+
+  const handleSaveAsJSON = useCallback(() => {
+    void saveProjectTrkInternal(true);
+  }, [saveProjectTrkInternal]);
+
+  const handleExportOspXml = useCallback(async () => {
+    const projectData = buildCurrentProjectSnapshot();
+    const safeTitle = (currentExp.title || currentExp.id || 'tracker_project').replace(
+      /[^a-zA-Z0-9_-]/g,
+      '_'
     );
-  }, [
-    buildCurrentProjectSnapshot,
-    currentExp,
-    showToast,
-    tracks,
-  ]);
+    const filename = `${safeTitle}_osp.trk`;
+    const xmlString = exportProjectToOspXml(projectData);
+    const check = validateAndParseProject(xmlString);
+    if (!check.valid) {
+      setProjectFileError({
+        operation: 'save',
+        fileName: filename,
+        stage: check.stage || 'Schema Validation',
+        detectedFormat: 'osp-xml-trk',
+        error: check.error || 'Generated OSP Tracker XML failed round-trip verification.',
+        diagnosticReport: check.diagnosticReport,
+      });
+      return;
+    }
+
+    const bridge = getElectronProjectBridge();
+    if (bridge) {
+      const res = await bridge.saveProjectAtomic({
+        content: xmlString,
+        defaultFileName: filename,
+        forceSaveAs: true,
+        formatKind: 'xml',
+      });
+      if (res.cancelled) return;
+      if (!res.success) {
+        const errMsg = formatProjectStageError(
+          'File Read',
+          res.error || 'Failed to write OSP XML file.'
+        );
+        setProjectFileError({
+          operation: 'save',
+          fileName: filename,
+          stage: 'File Read',
+          detectedFormat: 'osp-xml-trk',
+          error: errMsg,
+          diagnosticReport: buildProjectDiagnosticReport({
+            stage: 'File Read',
+            fileName: filename,
+            detectedFormat: 'osp-xml-trk',
+            reason: errMsg,
+          }),
+        });
+        return;
+      }
+      showToast('OSP Tracker XML Exported', `${res.fileName || filename} verified & written atomically`);
+      return;
+    }
+
+    triggerTextFileDownload(xmlString, filename, 'application/xml');
+    showToast('OSP Tracker XML Exported', `${filename} passed round-trip self-check`);
+  }, [buildCurrentProjectSnapshot, currentExp, showToast, triggerTextFileDownload]);
 
   // Requirement 7 & 9: Save Project to Local Folder or Self-Contained ZIP Bundle (including video)
   const handleSaveToFolder = useCallback(async () => {
@@ -3459,7 +3871,7 @@ export const App: React.FC = () => {
       setCurrentFrameCam2(targetFrameCam2);
       setRestoredFrameCam2({ id: Date.now(), frame: targetFrameCam2 });
 
-      // 4. Restore Graph Configuration
+      // 4. Restore Graph Configuration & Reference Sensor CSV Overlay
       if (data.graphConfig) {
         const restoredGraph = { ...DEFAULT_GRAPH_CONFIG, ...data.graphConfig };
         setGraphConfig(restoredGraph);
@@ -3469,6 +3881,7 @@ export const App: React.FC = () => {
           // ignore
         }
       }
+      setReferenceSensorCsv(data.referenceSensorCsv ?? null);
 
       // 5. Restore Experiment Metadata & Video Streams (Sample / Bundled / IndexedDB Cache)
       // Explicitly clear pending MRAW/codec diagnostics from any previously opened project
@@ -3512,13 +3925,15 @@ export const App: React.FC = () => {
           setPendingRelinkCam1Name(null);
           await restoreVideoFileToSlot(cachedCam1File, 'cam1', data.clip);
         } else {
-          // Fix C11: Explicitly clear any ghost video from the previously loaded project
+          // Fix C11 + isSynthetic preservation: Clear ghost video WITHOUT mutating isSynthetic=true
+          // so auto-save never corrupts a real-video project into a synthetic project.
           activeVideoFileCam1Ref.current = null;
           replaceFrameLoader('cam1', null);
           registerBlobUrl('', 'cam1');
           setVideoUrl('');
-          setIsSynthetic(true);
+          setIsSynthetic(Boolean(data.isSynthetic));
           const relinkName =
+            data.mediaRefCam1?.fileName ||
             data.videoMetadata?.fileName ||
             data.camera1?.videoName ||
             (data.isSynthetic ? null : data.experimentTitle || 'source_video.mp4');
@@ -3591,6 +4006,10 @@ export const App: React.FC = () => {
       // Post-Restore Auto-Save & IndexedDB Commit (immediate F5 refresh resilience)
       saveSessionToLocalStorage(data, true);
       await saveWorkspaceToIndexedDB(data, true);
+      skipNextRevisionBumpRef.current = true;
+      setRevisionState((prev) => markProjectRevisionSaved(prev));
+      lastAutoSavedRevisionRef.current = revisionStateRef.current.projectRevision;
+      getElectronProjectBridge()?.setProjectDirtyState?.({ dirty: false });
 
       const modeDisplay = data.analysisMode === '6DOF' ? '6-DOF' : data.analysisMode || '2D';
       const trackCount = (data.tracks || []).length;
@@ -3621,7 +4040,7 @@ export const App: React.FC = () => {
 
   // Requirement 7 & 9: Open & Restore Saved Project (.trk / .json / .zip / .trz) via Magic-Byte Router
   const handleOpenProjectFile = useCallback(
-    async (file: File) => {
+    async (file: File, diskFilePath?: string) => {
       try {
         const routed = await ingestWorkstationFile(file);
         if (routed.kind === 'video' || routed.kind === 'image-sequence') {
@@ -3629,32 +4048,135 @@ export const App: React.FC = () => {
           return;
         }
         if (!routed.valid || !routed.data) {
-          showToast(
-            'Project Load Failed',
+          const pr = routed.projectResult;
+          const stage = pr?.stage || routed.stage || 'Schema Validation';
+          const errMsg =
+            pr?.error ||
             routed.error ||
-              formatProjectStageError(
-                routed.stage || 'Schema Validation',
-                routed.errors?.join('; ') || 'Could not parse .trk / .zip project file'
-              ),
-            'warning'
-          );
+            formatProjectStageError(
+              stage,
+              pr?.errors?.join('; ') ||
+                routed.errors?.join('; ') ||
+                'Could not parse .trk / .zip project file'
+            );
+          setProjectFileError({
+            operation: 'open',
+            fileName: file.name,
+            stage,
+            detectedFormat: pr?.detectedFormat || routed.detectedFormat,
+            error: errMsg,
+            validationIssues: pr?.validationIssues || routed.validationIssues,
+            checksumStatus: pr?.checksumStatus || routed.checksumStatus,
+            expectedChecksumSha256: pr?.expectedChecksumSha256 || routed.expectedChecksumSha256,
+            actualChecksumSha256: pr?.actualChecksumSha256 || routed.actualChecksumSha256,
+            diagnosticReport:
+              pr?.diagnosticReport ||
+              routed.diagnosticReport ||
+              buildProjectDiagnosticReport({
+                stage,
+                fileName: file.name,
+                detectedFormat: pr?.detectedFormat || routed.detectedFormat,
+                reason: errMsg,
+                validationIssues: pr?.validationIssues || routed.validationIssues,
+              }),
+            recoverableData: pr?.recoverableData || routed.recoverableData,
+          });
           return;
         }
+        currentProjectFilePathRef.current = diskFilePath || null;
         await applyRestoredProjectData(
           routed.data,
           routed.videoFileCam1,
           routed.videoFileCam2,
           file.name
         );
-      } catch (err: any) {
-        showToast(
-          'Project Load Failed',
-          formatProjectStageError('File Read', err?.message || 'Could not parse project file format.'),
-          'warning'
-        );
+        recordRecentProject({
+          fileName: file.name,
+          filePath: diskFilePath,
+          title: routed.data.experimentTitle || file.name,
+          savedAt: new Date().toISOString(),
+        });
+      } catch (err: unknown) {
+        const reason = err instanceof Error ? err.message : 'Could not parse project file format.';
+        const errMsg = formatProjectStageError('File Read', reason);
+        setProjectFileError({
+          operation: 'open',
+          fileName: file.name,
+          stage: 'File Read',
+          error: errMsg,
+          diagnosticReport: buildProjectDiagnosticReport({
+            stage: 'File Read',
+            fileName: file.name,
+            reason: errMsg,
+          }),
+        });
       }
     },
-    [applyRestoredProjectData, showToast]
+    [applyRestoredProjectData, recordRecentProject]
+  );
+
+  const handleOpenProjectDialog = useCallback(async () => {
+    const bridge = getElectronProjectBridge();
+    if (bridge) {
+      const res = await bridge.openProjectDialog();
+      if (res.cancelled) return;
+      if (!res.success || !res.arrayBuffer || !res.fileName) {
+        const errMsg = formatProjectStageError('File Read', res.error || 'Could not open project file.');
+        setProjectFileError({
+          operation: 'open',
+          fileName: res.fileName,
+          stage: 'File Read',
+          error: errMsg,
+          diagnosticReport: buildProjectDiagnosticReport({
+            stage: 'File Read',
+            fileName: res.fileName,
+            reason: errMsg,
+          }),
+        });
+        return;
+      }
+      const file = new File([res.arrayBuffer], res.fileName);
+      await handleOpenProjectFile(file, res.filePath);
+      return;
+    }
+    hiddenOpenProjectInputRef.current?.click();
+  }, [handleOpenProjectFile]);
+
+  const handleOpenRecentProject = useCallback(
+    async (item: RecentProjectItem) => {
+      const bridge = getElectronProjectBridge();
+      if (bridge && item.filePath) {
+        const res = await bridge.readRecentProject(item.filePath);
+        if (!res.success || !res.arrayBuffer || !res.fileName) {
+          const errMsg = formatProjectStageError(
+            'File Read',
+            res.error || `Could not open recent project "${item.fileName}".`
+          );
+          setProjectFileError({
+            operation: 'open',
+            fileName: item.fileName,
+            stage: 'File Read',
+            error: errMsg,
+            diagnosticReport: buildProjectDiagnosticReport({
+              stage: 'File Read',
+              fileName: item.fileName,
+              reason: errMsg,
+            }),
+          });
+          return;
+        }
+        const file = new File([res.arrayBuffer], res.fileName);
+        await handleOpenProjectFile(file, res.filePath);
+        return;
+      }
+      showToast(
+        `Select "${item.fileName}" to Open`,
+        'Browser security requires re-selecting local files via the file picker.',
+        'warning'
+      );
+      hiddenOpenProjectInputRef.current?.click();
+    },
+    [handleOpenProjectFile, showToast]
   );
 
   // Reset / Clear Saved Session back to default benchmark experiment
@@ -3710,9 +4232,9 @@ export const App: React.FC = () => {
               setPendingRelinkCam1Name(null);
               await restoreVideoFileToSlot(cachedCam1File, 'cam1', activeSession.clip);
             } else if (!activeSession.isSynthetic) {
-              setIsSynthetic(true);
               setPendingRelinkCam1Name(
-                activeSession.videoMetadata?.fileName ||
+                activeSession.mediaRefCam1?.fileName ||
+                  activeSession.videoMetadata?.fileName ||
                   activeSession.camera1?.videoName ||
                   activeSession.experimentTitle ||
                   null
@@ -3750,25 +4272,152 @@ export const App: React.FC = () => {
     })();
   }, [applyRestoredProjectData, initialSession, restoreVideoFileToSlot]);
 
-  // Auto-save session debounced (400ms) — strictly guarded by isHydratedRef & isRestoringSession
+  // Live refs so auto-save, unload flush, Electron close guard, and global keydown NEVER tear down per frame
+  const buildCurrentProjectSnapshotRef = useRef(buildCurrentProjectSnapshot);
+  buildCurrentProjectSnapshotRef.current = buildCurrentProjectSnapshot;
+  const saveProjectTrkInternalRef = useRef(saveProjectTrkInternal);
+  saveProjectTrkInternalRef.current = saveProjectTrkInternal;
+
+  // Increment projectRevision ONLY on real persisted project mutations — NEVER on currentFrame playback ticks
   useEffect(() => {
     if (!isHydratedRef.current || isRestoringSession) return;
-    const timer = setTimeout(() => {
-      if (!isHydratedRef.current) return;
-      const snapshot = buildCurrentProjectSnapshot();
-      saveSessionToLocalStorage(snapshot, isHydratedRef.current);
-      void saveWorkspaceToIndexedDB(snapshot, isHydratedRef.current);
-    }, 400);
-    return () => clearTimeout(timer);
-  }, [buildCurrentProjectSnapshot, isRestoringSession]);
+    if (skipNextRevisionBumpRef.current) {
+      skipNextRevisionBumpRef.current = false;
+      return;
+    }
+    setRevisionState((prev) => applyProjectMutationEvent(prev, 'track_edit'));
+  }, [
+    isRestoringSession,
+    analysisMode,
+    tracks,
+    calibration,
+    axes,
+    clip,
+    triangulation,
+    graphConfig,
+    sixDofState,
+    metrologyProfile,
+    traceability,
+    ambientEnvironment,
+    referenceSensorCsv,
+  ]);
 
-  // Immediate synchronous flush on beforeunload, pagehide, and visibilitychange (hidden)
+  // Zero-Stall Idle Auto-Save (>= 2500ms debounce, skipped while playing, auto-tracking, or dragging)
+  useEffect(() => {
+    const canSchedule = shouldScheduleIdleAutoSave({
+      isHydrated: isHydratedRef.current,
+      isRestoringSession,
+      isVideoPlaying,
+      isAutoTracking: isAutoTrackerOpen,
+      isPointerDragging,
+      projectRevision: revisionState.projectRevision,
+      lastAutoSavedRevision: lastAutoSavedRevisionRef.current,
+    });
+    if (!canSchedule) return;
+
+    let idleHandle: number | null = null;
+    const cancelIdle = () => {
+      if (idleHandle === null) return;
+      const w = window as Window & { cancelIdleCallback?: (id: number) => void };
+      if (typeof w.cancelIdleCallback === 'function') {
+        w.cancelIdleCallback(idleHandle);
+      } else {
+        clearTimeout(idleHandle);
+      }
+      idleHandle = null;
+    };
+
+    const timer = window.setTimeout(() => {
+      if (!isHydratedRef.current) return;
+      const runPersist = () => {
+        idleHandle = null;
+        if (!isHydratedRef.current) return;
+        const snapshot = buildCurrentProjectSnapshotRef.current();
+        saveSessionToLocalStorage(snapshot, true);
+        void saveWorkspaceToIndexedDB(snapshot, true);
+        lastAutoSavedRevisionRef.current = revisionStateRef.current.projectRevision;
+
+        const bridge = getElectronProjectBridge();
+        if (bridge?.setProjectDirtyState) {
+          const dirty = hasUnsavedProjectChanges(revisionStateRef.current);
+          const safeTitle = (snapshot.experimentTitle || 'tracker_project').replace(
+            /[^a-zA-Z0-9_-]/g,
+            '_'
+          );
+          let recoveryJson = '';
+          if (dirty) {
+            try {
+              recoveryJson = JSON.stringify(snapshot);
+            } catch (err) {
+              console.warn('[AUTOSAVE] Recovery JSON stringify warning:', err);
+            }
+          }
+          bridge.setProjectDirtyState({
+            dirty,
+            recoveryJson,
+            defaultFileName: safeTitle.toLowerCase().endsWith('.trk')
+              ? safeTitle
+              : `${safeTitle}.trk`,
+          });
+        }
+      };
+
+      const w = window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      };
+      if (typeof w.requestIdleCallback === 'function') {
+        idleHandle = w.requestIdleCallback(runPersist, { timeout: 1500 });
+      } else {
+        idleHandle = window.setTimeout(runPersist, 0);
+      }
+    }, IDLE_AUTOSAVE_DEBOUNCE_MS);
+
+    return () => {
+      window.clearTimeout(timer);
+      cancelIdle();
+    };
+  }, [
+    isRestoringSession,
+    isVideoPlaying,
+    isAutoTrackerOpen,
+    isPointerDragging,
+    revisionState.projectRevision,
+  ]);
+
+  // Sync Electron dirty flag immediately when unsaved status flips & handle Save-Before-Close IPC
+  useEffect(() => {
+    const bridge = getElectronProjectBridge();
+    if (!bridge) return;
+    bridge.setProjectDirtyState?.({
+      dirty: hasUnsavedChanges,
+      defaultFileName: `${(currentExp.title || 'tracker_project').replace(/[^a-zA-Z0-9_-]/g, '_')}.trk`,
+    });
+  }, [hasUnsavedChanges, currentExp.title]);
+
+  useEffect(() => {
+    const bridge = getElectronProjectBridge();
+    if (!bridge?.onBeforeCloseSaveRequest) return;
+    const unsubscribe = bridge.onBeforeCloseSaveRequest(() => {
+      void saveProjectTrkInternalRef
+        .current(false)
+        .then((saved) => {
+          bridge.respondCloseSaveResult?.({ saved: Boolean(saved) });
+        })
+        .catch((err) => {
+          console.warn('[CLOSE-SAVE] Save before close failed:', err);
+          bridge.respondCloseSaveResult?.({ saved: false });
+        });
+    });
+    return unsubscribe;
+  }, []);
+
+  // Immediate synchronous flush on beforeunload, pagehide, and visibilitychange (stable, never tears down per frame)
   useEffect(() => {
     const flushSessionOnUnload = () => {
       if (!isHydratedRef.current) return;
-      const snapshot = buildCurrentProjectSnapshot();
-      saveSessionToLocalStorage(snapshot, isHydratedRef.current);
-      void saveWorkspaceToIndexedDB(snapshot, isHydratedRef.current);
+      const snapshot = buildCurrentProjectSnapshotRef.current();
+      saveSessionToLocalStorage(snapshot, true);
+      void saveWorkspaceToIndexedDB(snapshot, true);
     };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
@@ -3783,20 +4432,74 @@ export const App: React.FC = () => {
       window.removeEventListener('pagehide', flushSessionOnUnload);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [buildCurrentProjectSnapshot]);
+  }, []);
 
-  // Keyboard shortcut listener for Tracker-style efficiency (Frame nav, Undo, Delete, Tool toggles, Save)
+  // Stable Keyboard shortcut listener (reads live refs so frame playback never tears down window listeners)
+  const keydownStateRef = useRef({
+    activeTrackId,
+    clipStartFrame: clip.startFrame,
+    clipEndFrame: clip.endFrame,
+    clipStepSize: clip.stepSize,
+    tracks,
+    handleExportJSON,
+    handleSaveAsJSON,
+    handleOpenProjectDialog,
+    handleLayoutChange,
+    handleUndoLastPoint,
+    handleRedoLastPoint,
+    handleNudgeCurrentPoint,
+    handleDeletePoint,
+    handleClearTrackPoints: () => handleClearTrackPoints(),
+    handleCaptureCurrentVideoSnapshotItem,
+    showToast,
+  });
+  keydownStateRef.current = {
+    activeTrackId,
+    clipStartFrame: clip.startFrame,
+    clipEndFrame: clip.endFrame,
+    clipStepSize: clip.stepSize,
+    tracks,
+    handleExportJSON,
+    handleSaveAsJSON,
+    handleOpenProjectDialog,
+    handleLayoutChange,
+    handleUndoLastPoint,
+    handleRedoLastPoint,
+    handleNudgeCurrentPoint,
+    handleDeletePoint,
+    handleClearTrackPoints: () => handleClearTrackPoints(),
+    handleCaptureCurrentVideoSnapshotItem,
+    showToast,
+  };
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Don't intercept when user is typing in form inputs, textareas, or selects
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) {
+      const targetEl = e.target as HTMLElement | null;
+      if (
+        targetEl &&
+        (['INPUT', 'TEXTAREA', 'SELECT'].includes(targetEl.tagName) || targetEl.isContentEditable)
+      ) {
         return;
       }
 
-      // Save Project (Ctrl+S or Cmd+S)
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      const st = keydownStateRef.current;
+      const curFrame = currentFrameRef.current;
+
+      // Open Project (Ctrl+O or Cmd+O)
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'o') {
         e.preventDefault();
-        handleExportJSON();
+        void st.handleOpenProjectDialog();
+        return;
+      }
+
+      // Save Project As (Ctrl+Shift+S or Cmd+Shift+S) vs Save Project (Ctrl+S or Cmd+S)
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          st.handleSaveAsJSON();
+        } else {
+          st.handleExportJSON();
+        }
         return;
       }
 
@@ -3805,14 +4508,14 @@ export const App: React.FC = () => {
         (e.altKey && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) ||
         (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown'))
       ) {
-        const activeTrk = tracks.find((t) => t.id === activeTrackId);
-        if (activeTrk?.steps.some((s) => s.frame === currentFrame)) {
+        const activeTrk = st.tracks.find((t) => t.id === st.activeTrackId);
+        if (activeTrk?.steps.some((s) => s.frame === curFrame)) {
           e.preventDefault();
           const delta = e.shiftKey ? 0.1 : 0.5;
-          if (e.key === 'ArrowLeft') handleNudgeCurrentPoint(-delta, 0);
-          else if (e.key === 'ArrowRight') handleNudgeCurrentPoint(delta, 0);
-          else if (e.key === 'ArrowUp') handleNudgeCurrentPoint(0, -delta);
-          else if (e.key === 'ArrowDown') handleNudgeCurrentPoint(0, delta);
+          if (e.key === 'ArrowLeft') st.handleNudgeCurrentPoint(-delta, 0);
+          else if (e.key === 'ArrowRight') st.handleNudgeCurrentPoint(delta, 0);
+          else if (e.key === 'ArrowUp') st.handleNudgeCurrentPoint(0, -delta);
+          else if (e.key === 'ArrowDown') st.handleNudgeCurrentPoint(0, delta);
           return;
         }
       }
@@ -3820,24 +4523,24 @@ export const App: React.FC = () => {
       // 1b. Frame-by-frame navigation
       if (e.key === 'ArrowRight') {
         e.preventDefault();
-        const step = e.shiftKey ? clip.stepSize * 5 : clip.stepSize;
-        setCurrentFrame((curr) => Math.min(clip.endFrame, curr + step));
+        const step = e.shiftKey ? st.clipStepSize * 5 : st.clipStepSize;
+        setCurrentFrame((curr) => Math.min(st.clipEndFrame, curr + step));
         return;
       }
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        const step = e.shiftKey ? clip.stepSize * 5 : clip.stepSize;
-        setCurrentFrame((curr) => Math.max(clip.startFrame, curr - step));
+        const step = e.shiftKey ? st.clipStepSize * 5 : st.clipStepSize;
+        setCurrentFrame((curr) => Math.max(st.clipStartFrame, curr - step));
         return;
       }
       if (e.key === 'Home') {
         e.preventDefault();
-        setCurrentFrame(clip.startFrame);
+        setCurrentFrame(st.clipStartFrame);
         return;
       }
       if (e.key === 'End') {
         e.preventDefault();
-        setCurrentFrame(clip.endFrame);
+        setCurrentFrame(st.clipEndFrame);
         return;
       }
 
@@ -3847,34 +4550,34 @@ export const App: React.FC = () => {
         (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))
       ) {
         e.preventDefault();
-        handleRedoLastPoint();
+        st.handleRedoLastPoint();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        handleUndoLastPoint();
+        st.handleUndoLastPoint();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'Delete' || e.key === 'Backspace')) {
         e.preventDefault();
-        handleClearTrackPoints();
+        st.handleClearTrackPoints();
         return;
       }
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
-        handleDeletePoint(currentFrame);
+        st.handleDeletePoint(curFrame);
         return;
       }
 
       // 3. Tab to cycle tracks
-      if (e.key === 'Tab' && tracks.length > 1) {
+      if (e.key === 'Tab' && st.tracks.length > 1) {
         e.preventDefault();
-        const trackIdx = tracks.findIndex((t) => t.id === activeTrackId);
+        const trackIdx = st.tracks.findIndex((t) => t.id === st.activeTrackId);
         if (trackIdx !== -1) {
           const nextIdx = e.shiftKey
-            ? (trackIdx - 1 + tracks.length) % tracks.length
-            : (trackIdx + 1) % tracks.length;
-          setActiveTrackId(tracks[nextIdx].id);
+            ? (trackIdx - 1 + st.tracks.length) % st.tracks.length
+            : (trackIdx + 1) % st.tracks.length;
+          setActiveTrackId(st.tracks[nextIdx].id);
         }
         return;
       }
@@ -3893,15 +4596,15 @@ export const App: React.FC = () => {
         return;
       }
 
-      // 4c. Quick Capture Active Viewport to PDF Report Queue (Ctrl+Shift+S / Cmd+Shift+S)
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+      // 4c. Quick Capture Active Viewport to PDF Report Queue (Ctrl+Alt+S / Cmd+Alt+S)
+      if ((e.ctrlKey || e.metaKey) && e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        void handleCaptureCurrentVideoSnapshotItem().then((snap) => {
+        void st.handleCaptureCurrentVideoSnapshotItem().then((snap) => {
           if (snap) {
             setReportSnapshots((prev) => [...prev, snap]);
-            showToast(
-              `Snapshot Queued (Frame ${snap.frameIndex ?? currentFrame})`,
-              'Added via Ctrl+Shift+S — open PDF Report Builder to review.'
+            st.showToast(
+              `Snapshot Queued (Frame ${snap.frameIndex ?? curFrame})`,
+              'Added via Ctrl+Alt+S — open PDF Report Builder to review.'
             );
           }
         });
@@ -3928,38 +4631,23 @@ export const App: React.FC = () => {
           setShowTrails((prev) => !prev);
         } else if (key === '1') {
           e.preventDefault();
-          handleLayoutChange('video-only');
+          st.handleLayoutChange('video-only');
         } else if (key === '2') {
           e.preventDefault();
-          handleLayoutChange('video-plot');
+          st.handleLayoutChange('video-plot');
         } else if (key === '3') {
           e.preventDefault();
-          handleLayoutChange('split');
+          st.handleLayoutChange('split');
         } else if (key === '4') {
           e.preventDefault();
-          handleLayoutChange('split-3d');
+          st.handleLayoutChange('split-3d');
         }
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [
-    currentFrame,
-    activeTrackId,
-    analysisMode,
-    clip.startFrame,
-    clip.endFrame,
-    clip.stepSize,
-    tracks,
-    handleExportJSON,
-    handleLayoutChange,
-    handleUndoLastPoint,
-    handleRedoLastPoint,
-    handleNudgeCurrentPoint,
-    handleCaptureCurrentVideoSnapshotItem,
-    showToast,
-  ]);
+  }, []);
 
   // Global Ctrl+V Clipboard Image Paste into Active Viewport (2D/6-DOF or Last Focused 3D Stereo Camera)
   const pasteDispatchRef = useRef<{
@@ -4399,6 +5087,54 @@ export const App: React.FC = () => {
     [commitStereoSyncAndRefuse]
   );
 
+  // Automatic Container FPS Probe for ALL video sources (built-in samples, presets, .trk restores, relinks, URLs)
+  useEffect(() => {
+    if (isSynthetic || aviLoader || !videoUrl) return;
+    if (lastProbedVideoUrlCam1Ref.current === videoUrl && clip.containerFpsMeta && clip.containerFpsSource && clip.containerFpsSource !== 'default') {
+      return;
+    }
+    let cancelled = false;
+    lastProbedVideoUrlCam1Ref.current = videoUrl;
+    const probeTarget: File | string =
+      videoUrl.startsWith('blob:') && activeVideoFileCam1Ref.current
+        ? activeVideoFileCam1Ref.current
+        : videoUrl;
+    void probeVideoFramerate(probeTarget, { videoUrl }).then((probe) => {
+      if (cancelled) return;
+      setClip((prev) => applyContainerProbeToClip(prev, probe, { keepTrims: prev.userTrimmed === true }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [videoUrl, isSynthetic, aviLoader, clip.containerFpsMeta, clip.containerFpsSource]);
+
+  useEffect(() => {
+    if (isSynthetic || aviLoaderCam2 || !videoUrlCam2) return;
+    const cam2Clip = triangulation.clipCam2;
+    if (lastProbedVideoUrlCam2Ref.current === videoUrlCam2 && cam2Clip?.containerFpsMeta && cam2Clip?.containerFpsSource && cam2Clip.containerFpsSource !== 'default') {
+      return;
+    }
+    let cancelled = false;
+    lastProbedVideoUrlCam2Ref.current = videoUrlCam2;
+    const probeTarget: File | string =
+      videoUrlCam2.startsWith('blob:') && activeVideoFileCam2Ref.current
+        ? activeVideoFileCam2Ref.current
+        : videoUrlCam2;
+    void probeVideoFramerate(probeTarget, { videoUrl: videoUrlCam2 }).then((probe) => {
+      if (cancelled) return;
+      setTriangulation((prev) => {
+        const baseCam2 = resolveEffectiveClipCam2(prev, clip);
+        return {
+          ...prev,
+          clipCam2: applyContainerProbeToClip(baseCam2, probe, { keepTrims: baseCam2.userTrimmed === true }),
+        };
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [videoUrlCam2, isSynthetic, aviLoaderCam2, triangulation.clipCam2?.containerFpsMeta, triangulation.clipCam2?.containerFpsSource]);
+
   // Track management
   const handleAddTrack = (name: string, color: string, mass: number) => {
     const newTrack: Track = {
@@ -4537,6 +5273,29 @@ export const App: React.FC = () => {
     ambientEnvironment,
     localSoundSpeedMps,
   ]);
+
+  // Single Source of Truth TelemetryRunSnapshot shared across PlotView, TableView, CSV, and PDF
+  const activeTelemetrySnapshot = React.useMemo(
+    () =>
+      buildTelemetrySnapshot({
+        track: activeTrackObj,
+        graphConfig,
+        analysisMode,
+        clip,
+        calibration,
+        soundSpeedMps: localSoundSpeedMps,
+        referenceSensor: referenceSensorCsv,
+      }),
+    [
+      activeTrackObj,
+      graphConfig,
+      analysisMode,
+      clip,
+      calibration,
+      localSoundSpeedMps,
+      referenceSensorCsv,
+    ]
+  );
 
   // Reusable 24px Panel Header Bar with Maximize / Restore, Collapse, and Quick Swap
   const renderPanelHeader = (
@@ -4698,6 +5457,16 @@ export const App: React.FC = () => {
         </div>
       )}
       <div className="flex-1 min-h-0 overflow-hidden">
+        <PanelErrorBoundary
+          panelName={analysisMode === '3D' ? 'Stereo Video Feed' : 'Video Player'}
+          onEmergencyExportTrk={handleExportJSON}
+          onErrorCaught={(err, _stack, panel) => {
+            getElectronProjectBridge()?.writeCrashLog?.({
+              category: 'PANEL_ERROR',
+              detail: { panel, message: err.message },
+            });
+          }}
+        >
         {analysisMode === '3D' ? (
           <DualVideoPlayerView
             tracks={tracks}
@@ -4711,6 +5480,7 @@ export const App: React.FC = () => {
             onRegisterPlaybackAbort={(fn) => {
               activeDualPlaybackAbortRef.current = fn;
             }}
+            onPlayingChange={setIsVideoPlaying}
             onDeletePoint={handleDeletePoint}
             clip={clip}
             onUpdateClip={(updates) => handleSaveClipAndSyncSettings(updates)}
@@ -4770,7 +5540,7 @@ export const App: React.FC = () => {
             onAttachMrawSidecar={(cihFile) => resolvePendingMraw('cam1', cihFile)}
             onApplyMrawManualSpecs={(specs) => resolvePendingMraw('cam1', null, specs)}
             onDismissPendingMraw={() => setPendingMrawCam1(null)}
-            isSynthetic={isSynthetic}
+            isSynthetic={isSynthetic || (!videoUrl && !aviLoader && Boolean(pendingRelinkCam1Name))}
             syntheticType={currentExp.syntheticType || currentExp.id}
             fileName={currentExp.title}
             onUploadVideo={handleUploadVideo}
@@ -4785,9 +5555,21 @@ export const App: React.FC = () => {
             axes={axes}
             onUpdateAxes={handleUpdateAxes}
             clip={clip}
-            onUpdateClip={(updates) => setClip((prev) => ({ ...prev, ...updates }))}
+            onUpdateClip={(updates) => {
+              if (
+                updates.fps !== undefined ||
+                updates.captureFps !== undefined ||
+                updates.containerFps !== undefined ||
+                updates.containerFpsAuto !== undefined
+              ) {
+                handleSaveClipAndSyncSettings(updates);
+              } else {
+                setClip((prev) => ({ ...prev, ...updates }));
+              }
+            }}
             currentFrame={currentFrame}
             onFrameChange={setCurrentFrame}
+            onPlayingChange={setIsVideoPlaying}
             showTrails={showTrails}
             showVectors={showVectors}
             showLoupe={showLoupe}
@@ -4808,6 +5590,7 @@ export const App: React.FC = () => {
             onSnapToReport={handleSnapToReport}
           />
         )}
+        </PanelErrorBoundary>
       </div>
     </div>
   );
@@ -4829,8 +5612,13 @@ export const App: React.FC = () => {
         onSelectExperiment={handleSelectExperiment}
         onUploadVideo={handleUploadVideo}
         onOpenProject={handleOpenProjectFile}
+        onOpenProjectDialog={() => void handleOpenProjectDialog()}
         onExportJSON={handleExportJSON}
+        onSaveAsJSON={handleSaveAsJSON}
+        onExportOspXml={() => void handleExportOspXml()}
         onSaveToFolder={handleSaveToFolder}
+        recentProjects={recentProjects}
+        onOpenRecentProject={(item) => void handleOpenRecentProject(item)}
         onExportCSV={handleExportCSV}
         onOpenPdfReport={handleOpenReportModal}
         onOpenHelp={() => setIsHelpOpen(true)}
@@ -4884,6 +5672,7 @@ export const App: React.FC = () => {
         }}
         onOpenBistModal={() => setIsBistModalOpen(true)}
         onResetWorkspace={handleResetWorkspace}
+        hasUnsavedChanges={hasUnsavedChanges}
       />
 
       {/* Save / Project Notification Floating Toast */}
@@ -4976,6 +5765,7 @@ export const App: React.FC = () => {
           setMetrologyAuditPanel('panel1');
           setIsMetrologyAuditOpen(true);
         }}
+        onOpenAutoTracker={() => setIsAutoTrackerOpen(true)}
       />
 
       {/* ======================== INTERACTIVE DRAGGABLE SPLIT-PANE WORKSPACE STAGE ======================== */}
@@ -5009,6 +5799,7 @@ export const App: React.FC = () => {
                   <Compass className="w-3.5 h-3.5" />
                 )}
                 <div className="flex-1 min-h-0">
+                  <PanelErrorBoundary panelName="3D Spatial Viewport" onEmergencyExportTrk={handleExportJSON}>
                   <ThreeDTrajectoryView
                     tracks={tracks}
                     activeTrackId={activeTrackId}
@@ -5021,6 +5812,7 @@ export const App: React.FC = () => {
                       spatial3DSnapshotGetterRef.current = getter;
                     }}
                   />
+                  </PanelErrorBoundary>
                 </div>
               </>
             )}
@@ -5039,6 +5831,7 @@ export const App: React.FC = () => {
                   <Activity className="w-3.5 h-3.5" />
                 )}
                 <div className="flex-1 min-h-0">
+                  <PanelErrorBoundary panelName="Telemetry Plots" onEmergencyExportTrk={handleExportJSON}>
                   <PlotView
                     tracks={tracks}
                     activeTrackId={activeTrackId}
@@ -5058,6 +5851,9 @@ export const App: React.FC = () => {
                     ambientEnvironment={ambientEnvironment}
                     provenanceHashes={provenanceHashes}
                     auditTrail={auditTrail}
+                    telemetrySnapshot={activeTelemetrySnapshot}
+                    referenceSensor={referenceSensorCsv}
+                    onChangeReferenceSensor={setReferenceSensorCsv}
                     onOpenMetrologyAudit={(panel) => {
                       setMetrologyAuditPanel(panel);
                       setIsMetrologyAuditOpen(true);
@@ -5067,6 +5863,7 @@ export const App: React.FC = () => {
                       graphSnapshotGetterRef.current = getter;
                     }}
                   />
+                  </PanelErrorBoundary>
                 </div>
               </>
             )}
@@ -5079,13 +5876,16 @@ export const App: React.FC = () => {
                   <TableIcon className="w-3.5 h-3.5" />
                 )}
                 <div className="flex-1 min-h-0">
+                  <PanelErrorBoundary panelName="Data Table" onEmergencyExportTrk={handleExportJSON}>
                   <TableView
                     tracks={tracks}
                     activeTrackId={activeTrackId}
                     currentFrame={currentFrame}
+                    isPlaying={isVideoPlaying}
                     clip={clip}
                     analysisMode={analysisMode}
                     graphConfig={graphConfig}
+                    onUpdateGraphConfig={handleUpdateGraphConfig}
                     triangulation={triangulation}
                     calibration={calibration}
                     irigOriginIso={
@@ -5097,6 +5897,8 @@ export const App: React.FC = () => {
                     ambientEnvironment={ambientEnvironment}
                     provenanceHashes={provenanceHashes}
                     auditTrail={auditTrail}
+                    telemetrySnapshot={activeTelemetrySnapshot}
+                    referenceSensor={referenceSensorCsv}
                     onExportCsvComplete={({ csvSha256, fileName }) => {
                       setProvenanceHashes((prev) => ({
                         ...prev,
@@ -5113,6 +5915,7 @@ export const App: React.FC = () => {
                     }
                     onDeletePoint={handleDeletePoint}
                   />
+                  </PanelErrorBoundary>
                 </div>
               </>
             )}
@@ -5157,6 +5960,7 @@ export const App: React.FC = () => {
                       () => setIsLeftPaneCollapsed(true)
                     )}
                     <div className="flex-1 min-h-0">
+                      <PanelErrorBoundary panelName="3D Spatial Viewport" onEmergencyExportTrk={handleExportJSON}>
                       <ThreeDTrajectoryView
                         tracks={tracks}
                         activeTrackId={activeTrackId}
@@ -5169,6 +5973,7 @@ export const App: React.FC = () => {
                           spatial3DSnapshotGetterRef.current = getter;
                         }}
                       />
+                      </PanelErrorBoundary>
                     </div>
                   </div>
                 ) : layout === 'split-3d' ? (
@@ -5210,6 +6015,7 @@ export const App: React.FC = () => {
                         <Compass className="w-3.5 h-3.5" />
                       )}
                       <div className="flex-1 min-h-0">
+                        <PanelErrorBoundary panelName="3D Spatial Viewport" onEmergencyExportTrk={handleExportJSON}>
                         <ThreeDTrajectoryView
                           tracks={tracks}
                           activeTrackId={activeTrackId}
@@ -5222,6 +6028,7 @@ export const App: React.FC = () => {
                             spatial3DSnapshotGetterRef.current = getter;
                           }}
                         />
+                        </PanelErrorBoundary>
                       </div>
                     </div>
                   </>
@@ -5279,13 +6086,16 @@ export const App: React.FC = () => {
                       () => setIsRightPaneCollapsed(true)
                     )}
                     <div className="flex-1 min-h-0">
+                      <PanelErrorBoundary panelName="Data Table" onEmergencyExportTrk={handleExportJSON}>
                       <TableView
                         tracks={tracks}
                         activeTrackId={activeTrackId}
                         currentFrame={currentFrame}
+                        isPlaying={isVideoPlaying}
                         clip={clip}
                         analysisMode={analysisMode}
                         graphConfig={graphConfig}
+                        onUpdateGraphConfig={handleUpdateGraphConfig}
                         triangulation={triangulation}
                         calibration={calibration}
                         irigOriginIso={
@@ -5297,6 +6107,8 @@ export const App: React.FC = () => {
                         ambientEnvironment={ambientEnvironment}
                         provenanceHashes={provenanceHashes}
                         auditTrail={auditTrail}
+                        telemetrySnapshot={activeTelemetrySnapshot}
+                        referenceSensor={referenceSensorCsv}
                         onExportCsvComplete={({ csvSha256, fileName }) => {
                           setProvenanceHashes((prev) => ({
                             ...prev,
@@ -5313,6 +6125,7 @@ export const App: React.FC = () => {
                         }
                         onDeletePoint={handleDeletePoint}
                       />
+                      </PanelErrorBoundary>
                     </div>
                   </div>
                 ) : (
@@ -5340,6 +6153,7 @@ export const App: React.FC = () => {
                         () => setIsRightPaneCollapsed(true)
                       )}
                       <div className="flex-1 min-h-0">
+                        <PanelErrorBoundary panelName="Telemetry Plots" onEmergencyExportTrk={handleExportJSON}>
                         <PlotView
                           tracks={tracks}
                           activeTrackId={activeTrackId}
@@ -5359,6 +6173,9 @@ export const App: React.FC = () => {
                           ambientEnvironment={ambientEnvironment}
                           provenanceHashes={provenanceHashes}
                           auditTrail={auditTrail}
+                          telemetrySnapshot={activeTelemetrySnapshot}
+                          referenceSensor={referenceSensorCsv}
+                          onChangeReferenceSensor={setReferenceSensorCsv}
                           onOpenMetrologyAudit={(panel) => {
                             setMetrologyAuditPanel(panel);
                             setIsMetrologyAuditOpen(true);
@@ -5368,6 +6185,7 @@ export const App: React.FC = () => {
                             graphSnapshotGetterRef.current = getter;
                           }}
                         />
+                        </PanelErrorBoundary>
                       </div>
                     </div>
 
@@ -5396,13 +6214,16 @@ export const App: React.FC = () => {
                             () => setIsTableCollapsed(true)
                           )}
                           <div className="flex-1 min-h-0">
+                            <PanelErrorBoundary panelName="Data Table" onEmergencyExportTrk={handleExportJSON}>
                             <TableView
                               tracks={tracks}
                               activeTrackId={activeTrackId}
                               currentFrame={currentFrame}
+                              isPlaying={isVideoPlaying}
                               clip={clip}
                               analysisMode={analysisMode}
                               graphConfig={graphConfig}
+                              onUpdateGraphConfig={handleUpdateGraphConfig}
                               triangulation={triangulation}
                               calibration={calibration}
                               irigOriginIso={
@@ -5414,6 +6235,8 @@ export const App: React.FC = () => {
                               ambientEnvironment={ambientEnvironment}
                               provenanceHashes={provenanceHashes}
                               auditTrail={auditTrail}
+                              telemetrySnapshot={activeTelemetrySnapshot}
+                              referenceSensor={referenceSensorCsv}
                               onExportCsvComplete={({ csvSha256, fileName }) => {
                                 setProvenanceHashes((prev) => ({
                                   ...prev,
@@ -5430,6 +6253,7 @@ export const App: React.FC = () => {
                               }
                               onDeletePoint={handleDeletePoint}
                             />
+                            </PanelErrorBoundary>
                           </div>
                         </div>
                       </>
@@ -5502,7 +6326,17 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {/* Modals */}
+      {/* Modals (Isolated inside PanelErrorBoundary so a modal error never crashes the workspace) */}
+      <PanelErrorBoundary
+        panelName="Workstation Modals"
+        onEmergencyExportTrk={handleExportJSON}
+        onErrorCaught={(err, _stack, panel) => {
+          getElectronProjectBridge()?.writeCrashLog?.({
+            category: 'MODAL_ERROR',
+            detail: { panel, message: err.message },
+          });
+        }}
+      >
       <CalibrationModal
         isOpen={isCalModalOpen}
         onClose={() => setIsCalModalOpen(false)}
@@ -5581,6 +6415,9 @@ export const App: React.FC = () => {
         analysisMode={analysisMode}
         triangulation={triangulation}
         graphConfig={graphConfig}
+        onUpdateGraphConfig={(patch) => setGraphConfig((prev) => ({ ...prev, ...patch }))}
+        telemetrySnapshot={activeTelemetrySnapshot}
+        referenceSensor={referenceSensorCsv}
         media={
           {
             fileNameCam1: currentExp.title,
@@ -5703,6 +6540,14 @@ export const App: React.FC = () => {
         videoUrlCam2={videoUrlCam2}
         isSynthetic={isSynthetic}
         onCommitTrackedPoints={handleCommitAutoTrackedPoints}
+        onUpdateClip={(camera, updates) => {
+          if (camera === 'cam1') {
+            handleSaveClipAndSyncSettings(updates);
+          } else {
+            const baseCam2 = resolveEffectiveClipCam2(triangulation, clip);
+            handleSaveClipAndSyncSettings({}, { clipCam2: { ...baseCam2, ...updates } });
+          }
+        }}
       />
 
       <MetrologyAuditModal
@@ -5728,6 +6573,7 @@ export const App: React.FC = () => {
         onBistExecuted={handleBistExecuted}
         onBistExported={handleBistExported}
       />
+      </PanelErrorBoundary>
 
       {/* Client-side Video Format Warning Toast */}
       <FormatWarningToast
@@ -5736,6 +6582,30 @@ export const App: React.FC = () => {
         onOpenPrepTips={() => {
           handleOpenFormatsModal('video-prep');
           setFormatWarningProbe(null);
+        }}
+      />
+
+      {/* Hidden Project File Input for Browser Ctrl+O / Open Project Dialog */}
+      <input
+        ref={hiddenOpenProjectInputRef}
+        type="file"
+        accept=".trk,.json,.xml,.zip,.trz,application/json,application/xml,text/xml,application/zip"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) {
+            void handleOpenProjectFile(file);
+            e.target.value = '';
+          }
+        }}
+      />
+
+      {/* Actionable Project Save / Load & Checksum Mismatch Error Modal */}
+      <ProjectFileErrorModal
+        errorState={projectFileError}
+        onClose={() => setProjectFileError(null)}
+        onForceRecover={(data, fileName) => {
+          void applyRestoredProjectData(data, undefined, undefined, fileName || 'Recovered Project');
         }}
       />
     </div>

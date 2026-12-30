@@ -59,6 +59,7 @@ import {
   type EventTimeAnchorPair,
 } from '../utils/stereoSync';
 import { ACCEPTED_VIDEO_ACCEPT_STRING, normalizeVideoUrl } from '../utils/videoFormats';
+import { resolveEffectiveContainerFps } from '../utils/videoFramerateProbe';
 import { formatHighSpeedTime } from '../utils/highSpeedCameras';
 import { mediaDiagnostics } from '../utils/mediaDiagnostics';
 import {
@@ -141,6 +142,7 @@ interface DualVideoPlayerViewProps {
   onRegisterBatchFrameExtractor?: (extractor: (frameIndex: number) => Promise<string | null>) => void;
   onSnapToReport?: (snap: Omit<ReportSnapshotItem, 'id' | 'included' | 'layout'>) => void;
   calibration?: Calibration;
+  onPlayingChange?: (playing: boolean) => void;
 }
 
 type DualLayout = 'side-by-side' | 'cam1-focus' | 'cam2-focus';
@@ -248,6 +250,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   onRegisterBatchFrameExtractor,
   onSnapToReport,
   calibration,
+  onPlayingChange,
 }) => {
   // Video, Canvas, Container, and Input references
   const containerRefCam1 = useRef<HTMLDivElement | null>(null);
@@ -308,6 +311,18 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   const [isPlayingBoth, setIsPlayingBoth] = useState<boolean>(false);
   const [isPlayingCam1, setIsPlayingCam1] = useState<boolean>(false);
   const [isPlayingCam2, setIsPlayingCam2] = useState<boolean>(false);
+  const spaceUsedForPanRef = useRef<boolean>(false);
+  const handleTogglePlayBothRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    onPlayingChange?.(isPlayingBoth || isPlayingCam1 || isPlayingCam2);
+  }, [isPlayingBoth, isPlayingCam1, isPlayingCam2, onPlayingChange]);
+
+  useEffect(() => {
+    return () => {
+      onPlayingChange?.(false);
+    };
+  }, [onPlayingChange]);
 
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
   const [isLooping, setIsLooping] = useState<boolean>(true);
@@ -345,6 +360,12 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
               stepSize: rawCam2.stepSize,
               fps: rawCam2.fps,
               playbackFps: rawCam2.playbackFps,
+              containerFps: rawCam2.containerFps,
+              containerFpsAuto: rawCam2.containerFpsAuto,
+              containerFpsSource: rawCam2.containerFpsSource,
+              captureFps: rawCam2.captureFps,
+              captureFpsManual: rawCam2.captureFpsManual,
+              isVfr: rawCam2.isVfr,
               totalFrames: rawCam2.totalFrames,
               startTime: rawCam2.startTime,
               userTrimmed: rawCam2.userTrimmed,
@@ -359,6 +380,12 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
       rawCam2?.stepSize,
       rawCam2?.fps,
       rawCam2?.playbackFps,
+      rawCam2?.containerFps,
+      rawCam2?.containerFpsAuto,
+      rawCam2?.containerFpsSource,
+      rawCam2?.captureFps,
+      rawCam2?.captureFpsManual,
+      rawCam2?.isVfr,
       rawCam2?.totalFrames,
       rawCam2?.startTime,
       rawCam2?.userTrimmed,
@@ -652,9 +679,9 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
   const timeCam1 = frameToPhysicalTestTime(currentFrame, anchorCam1, fpsCam1);
   const timeCam2 = frameToPhysicalTestTime(currentFrameCam2, anchorCam2, fpsCam2);
 
-  // Decoupled container playback rate (e.g. 30fps container for high-speed sensor)
-  const containerFps1 = clip.playbackFps || (fpsCam1 > 240 ? 30 : fpsCam1);
-  const containerFps2 = clipCam2.playbackFps || (fpsCam2 > 240 ? 30 : fpsCam2);
+  // Decoupled container playback rate (governs video stepping/seeking independently of Capture FPS)
+  const containerFps1 = resolveEffectiveContainerFps(clip);
+  const containerFps2 = resolveEffectiveContainerFps(clipCam2);
   const containerFps1Ref = useRef<number>(containerFps1);
   containerFps1Ref.current = containerFps1;
   const containerFps2Ref = useRef<number>(containerFps2);
@@ -787,14 +814,29 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     };
   }, [resetZoomAndPanCam1, resetZoomAndPanCam2, dualLayout]);
 
-  // Monitor Shift, Space, and 'F' (Fit to Viewport) keys
+  // Monitor Shift, Space (tap = Play/Pause stereo, Space+Drag = Pan), and 'F' (Fit to Viewport) keys
   useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      return (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target.isContentEditable
+      );
+    };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Shift') setIsShiftPressed(true);
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) {
+      if (isEditableTarget(e.target)) {
         return;
       }
-      if (e.code === 'Space') setIsSpacePressed(true);
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (!e.repeat) {
+          spaceUsedForPanRef.current = false;
+        }
+        setIsSpacePressed(true);
+      }
       if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         resetZoomAndPanCam1();
@@ -803,7 +845,14 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     };
     const handleKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'Shift') setIsShiftPressed(false);
-      if (e.code === 'Space') setIsSpacePressed(false);
+      if (e.code === 'Space') {
+        setIsSpacePressed(false);
+        if (!isEditableTarget(e.target) && !spaceUsedForPanRef.current) {
+          e.preventDefault();
+          handleTogglePlayBothRef.current();
+        }
+        spaceUsedForPanRef.current = false;
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
@@ -1401,6 +1450,7 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     endFrameCam2,
     onFrameChange,
   ]);
+  handleTogglePlayBothRef.current = handleTogglePlayBoth;
 
   const handleTogglePlayCam1 = useCallback(() => {
     if (isPlayingCam1) {
@@ -1759,29 +1809,24 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     onFrameChange,
   ]);
 
-  // Route HTML5 <video> seeks during paused scrubbing or solo playback (Play Both uses DualFrameDecodeBarrier directly)
+  // Route HTML5 <video> seeks independently per camera during paused scrubbing or solo playback
+  // (Play Both uses DualFrameDecodeBarrier directly; splitting prevents reciprocal cross-camera seeks)
   useEffect(() => {
     if (isPlayingBoth) return;
     if (!isChunkedCam1 && videoUrlCam1 && videoRefCam1.current) {
       const seekTime1 = Math.max(0.0005, currentFrame / containerFps1);
       void seekControllerCam1Ref.current.seek(seekTime1);
     }
+    lastReportedFrameRef.current = currentFrame;
+  }, [isPlayingBoth, currentFrame, containerFps1, videoUrlCam1, isChunkedCam1]);
+
+  useEffect(() => {
+    if (isPlayingBoth) return;
     if (!isChunkedCam2 && videoUrlCam2 && videoRefCam2.current) {
       const seekTime2 = Math.max(0.0005, currentFrameCam2 / containerFps2);
       void seekControllerCam2Ref.current.seek(seekTime2);
     }
-    lastReportedFrameRef.current = currentFrame;
-  }, [
-    isPlayingBoth,
-    currentFrame,
-    currentFrameCam2,
-    containerFps1,
-    containerFps2,
-    videoUrlCam1,
-    videoUrlCam2,
-    isChunkedCam1,
-    isChunkedCam2,
-  ]);
+  }, [isPlayingBoth, currentFrameCam2, containerFps2, videoUrlCam2, isChunkedCam2]);
 
   // Safe video reload ONLY when videoUrlCam1 changes (never re-runs on frame or FPS changes)
   useEffect(() => {
@@ -2048,9 +2093,18 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           ctx.strokeStyle = activeTrack.color || '#3b82f6';
           ctx.lineWidth = 1.5;
           ctx.beginPath();
-          sortedCamObs.forEach((obs, i) => {
-            if (i === 0) ctx.moveTo(obs.px, obs.py);
-            else ctx.lineTo(obs.px, obs.py);
+          let startedRaw = false;
+          sortedCamObs.forEach((obs) => {
+            if (obs.valid === false || obs.tracking?.status === 'occluded') {
+              startedRaw = false;
+              return;
+            }
+            if (!startedRaw) {
+              ctx.moveTo(obs.px, obs.py);
+              startedRaw = true;
+            } else {
+              ctx.lineTo(obs.px, obs.py);
+            }
           });
           ctx.stroke();
         } else if (steps.length > 1) {
@@ -2060,7 +2114,10 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           let started = false;
           for (const s of steps) {
             const pt = camId === 'cam1' ? s.cam1 : s.cam2;
-            if (!pt) continue;
+            if (!pt || s.valid === false) {
+              started = false;
+              continue;
+            }
             if (!started) {
               ctx.moveTo(pt.px, pt.py);
               started = true;
@@ -2077,8 +2134,19 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
       if (hasRawStream) {
         rawCamObs!.forEach((obs) => {
           const isCur = obs.frame === activeCamFrame;
-          ctx.strokeStyle = isCur ? '#ef4444' : activeTrack.color || '#3b82f6';
-          ctx.lineWidth = isCur ? 2 : 1.25;
+          const trkDiag = obs.tracking;
+          const statusColor =
+            trkDiag?.source === 'manual'
+              ? '#06b6d4'
+              : trkDiag?.status === 'occluded' || trkDiag?.status === 'failed' || obs.valid === false
+                ? '#ef4444'
+                : trkDiag?.status === 'low_conf'
+                  ? '#f59e0b'
+                  : trkDiag?.status === 'ok'
+                    ? '#10b981'
+                    : activeTrack.color || '#3b82f6';
+          ctx.strokeStyle = isCur && !trkDiag ? '#ef4444' : statusColor;
+          ctx.lineWidth = isCur ? 2.2 : 1.3;
           ctx.setLineDash([]);
           ctx.beginPath();
           ctx.arc(obs.px, obs.py, isCur ? 6.5 : 4, 0, Math.PI * 2);
@@ -2098,9 +2166,17 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
           ctx.stroke();
 
           if (isCur) {
-            ctx.fillStyle = '#ef4444';
+            ctx.fillStyle = statusColor;
             ctx.font = 'bold 10px monospace';
-            ctx.fillText(`F#${obs.frame}`, obs.px + 10, obs.py - 10);
+            const statusSuffix =
+              trkDiag?.status === 'occluded'
+                ? ' [OCCL]'
+                : trkDiag?.status === 'low_conf'
+                  ? ' [LOW]'
+                  : trkDiag?.source === 'manual'
+                    ? ' [MAN]'
+                    : '';
+            ctx.fillText(`F#${obs.frame}${statusSuffix}`, obs.px + 10, obs.py - 10);
           }
         });
       }
@@ -2589,6 +2665,9 @@ export const DualVideoPlayerView: React.FC<DualVideoPlayerViewProps> = ({
     if (e.button === 2 || e.button === 1 || isSpacePressed) {
       e.preventDefault();
       e.stopPropagation();
+      if (isSpacePressed) {
+        spaceUsedForPanRef.current = true;
+      }
       if (camId === 'cam1') {
         setIsPanningCam1(true);
         panStartCam1Ref.current = { x: e.clientX - curPan.x, y: e.clientY - curPan.y };

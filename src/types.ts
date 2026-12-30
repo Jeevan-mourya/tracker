@@ -1,3 +1,45 @@
+export type TrackingQualityStatus = 'ok' | 'low_conf' | 'occluded' | 'failed';
+
+export type TrackingPointSource = 'auto' | 'manual' | 'predicted_hold';
+
+export type SubPixelRefinementMethod =
+  | 'saddle_quadratic'
+  | 'dual_axis_tls'
+  | 'saddle_tls_blend'
+  | 'ic_lk_gauss_newton'
+  | 'zncc_parabolic'
+  | 'zncc_bicubic'
+  | 'circular_centroid'
+  | 'manual_override'
+  | 'predicted_hold';
+
+export interface TrackingDiagnostics {
+  source: TrackingPointSource;
+  confidence: number;
+  zncc: number;
+  psr: number;
+  saddleScore: number;
+  angleDeg: number;
+  radiusPx: number;
+  status: TrackingQualityStatus;
+  subpixelMethod: SubPixelRefinementMethod;
+  /** Forward-Backward tracking consistency discrepancy (pixels) */
+  fbErrorPx?: number;
+  /** Reverse Forward-Backward normalized correlation score in [-1, 1] */
+  fbCorr?: number;
+  /** Forward-Backward verification outcome */
+  fbStatus?: 'checked' | 'skipped_oob' | 'ill_conditioned' | 'low_corr';
+  /** 2x2 IC-LK template Hessian condition number (lower = better 2D corner/blob localization) */
+  hessianCond?: number;
+  /** True when static-camera median background suppression was active on this frame */
+  bgSubActive?: boolean;
+  /** Zero-phase local polynomial kinematic consistency residual (pixels) */
+  kinematicResidualPx?: number;
+  /** True when flagged as an isolated kinematic spike by the post-run consistency audit */
+  isKinematicOutlier?: boolean;
+  warning?: string;
+}
+
 export interface PointStep {
   frame: number;
   time: number; // in seconds
@@ -125,6 +167,8 @@ export interface PointStep {
   // True when only one stereo camera has an observation at this event time (preserves Cam 1 marks before Cam 2 overlap)
   isMonocularOnly?: boolean;
   monocularCamera?: 'cam1' | 'cam2';
+  /** Per-frame sub-pixel auto-tracking & manual override provenance diagnostics */
+  tracking?: TrackingDiagnostics;
 }
 
 export interface VirtualPoint3D {
@@ -158,6 +202,9 @@ export interface CameraObservationStep {
   metricX?: number;
   metricY?: number;
   confidence?: number;
+  valid?: boolean;
+  /** Per-frame sub-pixel auto-tracking & manual override provenance diagnostics */
+  tracking?: TrackingDiagnostics;
 }
 
 export interface CameraMetricCalibration {
@@ -279,16 +326,82 @@ export interface CoordinateAxes {
   gridVisible: boolean;
 }
 
+export type ContainerFpsSource =
+  | 'ffprobe'
+  | 'mp4-stts'
+  | 'mp4-moof'
+  | 'avi-strh'
+  | 'avi-avih'
+  | 'webm-ebml'
+  | 'measured-rvfc'
+  | 'manual'
+  | 'default';
+
+export interface ContainerFpsTimingMeta {
+  /** Human-readable detection method label (e.g. 'ISO BMFF (moov/mdhd/stts)', 'Electron Offline FFprobe', 'Empirical RVFC') */
+  detectionMethod: string;
+  /** Byte offset of the parsed MP4 moov box when applicable */
+  moovOffset?: number;
+  /** ISO BMFF mdhd timescale (ticks/sec) */
+  timescale?: number;
+  /** Dominant ISO BMFF stts / trun sample duration delta in timescale ticks */
+  sampleDelta?: number;
+  /** Number of stts run-length entries in MP4 */
+  sttsEntryCount?: number;
+  /** Optional ISO BMFF elst edit-list media offset in timescale ticks */
+  elstOffsetTicks?: number;
+  /** RIFF/AVI strh dwRate */
+  dwRate?: number;
+  /** RIFF/AVI strh dwScale */
+  dwScale?: number;
+  /** WebM/MKV EBML DefaultDuration in nanoseconds */
+  defaultDurationNs?: number;
+  /** Number of frame deltas measured by RVFC */
+  rvfcSampleCount?: number;
+  /** Median frame delta in milliseconds measured by RVFC */
+  rvfcMedianDeltaMs?: number;
+  /** Exact detected rational/measured FPS */
+  exactFps?: number;
+  /** Nominal container r_frame_rate when available */
+  rFrameRate?: number;
+  /** Average container avg_frame_rate when available */
+  avgFrameRate?: number;
+  /** Total frame count reported by container */
+  frameCount?: number | null;
+  /** Total duration in seconds reported by container */
+  durationSec?: number | null;
+  /** True if container has variable frame rate (VFR) */
+  isVfr?: boolean;
+  /** Exact reason if all automated detection tiers fell back to 30 fps Default */
+  failureReason?: string;
+}
+
 export interface ClipSettings {
   startFrame: number;
   endFrame: number;
   stepSize: number;
-  fps: number; // Capture sensor frame rate (e.g. 1000, 10000, 100000 fps)
+  fps: number; // Effective physics capture frame rate (defaults 1:1 to containerFps unless user manually sets high-speed Capture FPS)
   startTime: number; // Start time in seconds (t0)
   frameDt: number; // Time step per frame step (dt = stepSize / fps)
   dt: number; // Alias for backward compatibility
   totalFrames: number;
-  playbackFps?: number; // Container video playback rate (defaults to 30 fps)
+  playbackFps?: number; // Container video playback rate (synced with containerFps)
+  /** Exact container playback FPS used strictly for video stepping, seeking, and auto-track advancement */
+  containerFps?: number;
+  /** Default true: automatically extract Container FPS from ffprobe / binary container headers / RVFC */
+  containerFpsAuto?: boolean;
+  /** Provenance of detected or overridden Container FPS */
+  containerFpsSource?: ContainerFpsSource;
+  /** Honest confidence tier for Container FPS measurement */
+  containerFpsConfidence?: 'exact' | 'measured' | 'fallback';
+  /** Raw container timing atom values for the Timing Proof Inspector popover */
+  containerFpsMeta?: ContainerFpsTimingMeta;
+  /** True if container uses Variable Frame Rate (VFR) sample durations */
+  isVfr?: boolean;
+  /** Strictly manual High-Speed Capture FPS for physics Δt (never guessed from filenames or tags) */
+  captureFps?: number;
+  /** True only when user explicitly entered a manual Capture FPS (otherwise tracks containerFps 1:1) */
+  captureFpsManual?: boolean;
   cameraModel?: string; // e.g. "Photron FASTCAM SA-Z", "Phantom v2512"
   timeUnit?: 'auto' | 's' | 'ms' | 'us' | 'ns'; // Unit for display
   shutterSpeed?: string; // e.g. "1/100,000 s" or "5 µs"
@@ -335,6 +448,16 @@ export type PlotVariable =
   | 'gForce'
   | 'slantRange'
   | 'errorPct'
+  | 'xGlobal'
+  | 'yGlobal'
+  | 'zGlobal'
+  | 'dropDepth'
+  | 'gx'
+  | 'gy'
+  | 'gz'
+  | 'flightPathAngle'
+  | 'headingAngle'
+  | 'sensorResidual'
   | 'reprojResidualPx'
   | 'triangulationSkewMm';
 
@@ -342,7 +465,15 @@ export type GraphAxisVariable = 't' | PlotVariable;
 
 export type GraphTransformMode = 'signed' | 'abs' | 'magnitude' | 'path_length';
 
-export type GraphViewLayout = 'dual-sync' | 'overlay' | 'single' | 'multi-stack' | 'telemetry-6dof';
+export type GraphViewLayout = 'dual-sync' | 'overlay' | 'single' | 'multi-stack' | 'telemetry-6dof' | 'sensor-strip';
+
+export type PlotStyleMode = 'sensor' | 'normalized' | 'standard';
+
+export type NormalizedScaleMode = 'pct_peak' | 'unit_0_1';
+
+export type ReleaseBoundaryMode = 'free' | 'rest_clamped';
+
+export type SaeCfcClass = 60 | 180 | 600 | 1000;
 
 export type AngleWrapMode = 'unwrapped' | 'shortest';
 
@@ -350,15 +481,81 @@ export type AngleUnit = 'deg' | 'rad';
 
 export type AerospaceCoordConvention = 'ENU_Z_UP' | 'NED_Z_DOWN';
 
+export type CoordinateConventionPreset =
+  | 'AEROSPACE_NED'
+  | 'RANGE_ENU'
+  | 'OPTICAL_2D_Y_DOWN'
+  | 'OPTICAL_2D_Y_UP'
+  | 'CUSTOM';
+
+export interface CoordinateConventionConfig {
+  preset: CoordinateConventionPreset;
+  signX: 1 | -1;
+  signY: 1 | -1;
+  signZ: 1 | -1;
+  verticalAxis: 'Y' | 'Z';
+  positiveDown: boolean;
+  label: string;
+  shortTag: string;
+}
+
+export type AccelFrameMode = 'kinematic' | 'specific_force_imu';
+
+export type TestProfileId = 'drop_test' | 'ballistic' | 'six_dof';
+
 export type RelativeReferenceFrameMode = 'M_wrt_L' | 'M_wrt_A' | 'L_wrt_A' | 'camera_world';
 
-export type SignalFilterType = 'raw' | 'savgol' | 'butterworth';
+export type SignalFilterType = 'raw' | 'savgol' | 'butterworth' | 'butterworth_zp' | 'cfc_j211';
 
 export interface SignalFilterConfig {
   type: SignalFilterType;
   windowSize: number; // e.g. 5, 7, 9, 11, 15, 21 for Savitzky-Golay
   polyOrder: 2 | 3; // 2 or 3 for Savitzky-Golay
   cutoffHz: number; // Cutoff frequency in Hz for 4th-order zero-phase Butterworth
+  /** SAE J211/1 Channel Frequency Class when type === 'cfc_j211' (fc = 1.6667 * CFC) */
+  cfcClass?: SaeCfcClass;
+}
+
+export interface ReferenceSensorColumnMap {
+  timeCol: string;
+  valueCol: string;
+  targetChannel: PlotVariable;
+  unit: string;
+  scaleFactor?: number;
+}
+
+export interface ReferenceSensorCsvDataset {
+  id: string;
+  name: string;
+  rawCsvText: string;
+  headers: string[];
+  rows: Array<Record<string, number>>;
+  timeOffsetSec: number;
+  columnMap: ReferenceSensorColumnMap;
+  active: boolean;
+}
+
+export interface SensorComparisonMetrics {
+  channel: PlotVariable;
+  unit: string;
+  sensorName: string;
+  timeOffsetSec: number;
+  overlapCount: number;
+  rmse: number;
+  maxAbsError: number;
+  peakTimingLagMs: number;
+  rSquared: number;
+  opticalPeakValue: number;
+  opticalPeakTimeSec: number;
+  sensorPeakValue: number;
+  sensorPeakTimeSec: number;
+  alignedPoints: Array<{
+    timeSec: number;
+    frame: number;
+    opticalValue: number;
+    sensorValue: number;
+    residual: number;
+  }>;
 }
 
 export type PublicationPlotTheme = 'publication-light' | 'tactical-dark';
@@ -566,9 +763,29 @@ export interface GraphConfig {
   referenceFrameT0?: number | null;
   relativeToOrigin?: boolean;
   useRelativeTime?: boolean;
+  /** Explicit release boundary condition: 'free' (2nd-order finite diff, never clamped) or 'rest_clamped' (v(t0)=0 with spike-free quadratic boundary accel) */
+  releaseMode?: ReleaseBoundaryMode;
+  /** Legacy boolean alias synchronized with releaseMode === 'rest_clamped' */
+  releaseFromRestAtT0?: boolean;
+  /** Live plot presentation: 'sensor' (engineering SI trace), 'normalized' (% peak / 0-1), or legacy 'standard' */
+  plotStyleMode?: PlotStyleMode;
+  /** Scaling mode when plotStyleMode === 'normalized' */
+  normalizedScaleMode?: NormalizedScaleMode;
+  /** Show faint unfiltered RAW trace behind active filtered engineering trace */
+  showRawOverlay?: boolean;
+  /** Number of trailing samples averaged for impact-window terminal speed (default 3) */
+  terminalWindowSamples?: number;
   angleWrapMode?: AngleWrapMode;
   angleUnit?: AngleUnit;
   coordConvention?: AerospaceCoordConvention;
+  /** Unified flexible coordinate & sign convention preset + custom overrides */
+  coordinateConvention?: CoordinateConventionConfig;
+  /** Acceleration reference mode: 'kinematic' (inertial a) or 'specific_force_imu' (a - g_vec, matching raw onboard IMU) */
+  accelFrameMode?: AccelFrameMode;
+  /** One-click test-type workflow profile synchronizing tare, release mode, sign convention, and report graphs */
+  testProfile?: TestProfileId;
+  /** Show theoretical vacuum free-fall reference curves (1/2 g t^2 and sqrt(2 g h)) on drop/speed-vs-drop plots */
+  showTheoreticalFreeFallRef?: boolean;
   channelSignConfig?: SixDofSignMatrixConfig;
   signConventionMatrix?: Record<string, any>;
   referenceFrameMode?: RelativeReferenceFrameMode;
@@ -641,6 +858,19 @@ export interface CameraClipConfig {
 
 export type WorkspaceAnalysisMode = '2D' | '3D' | '6DOF';
 
+export interface ProjectMediaRef {
+  fileName: string;
+  expectedFileSize?: number;
+  durationSec?: number;
+  frameCount?: number;
+  width?: number;
+  height?: number;
+  sensorFps?: number;
+  sha256Partial?: string;
+  relativePath?: string;
+  absolutePath?: string;
+}
+
 export interface VideoTelemetryMetadata {
   fileName: string;
   fileSize?: number;
@@ -655,9 +885,12 @@ export interface VideoTelemetryMetadata {
 }
 
 export interface SavedProjectData {
-  format?: 'TRACKER_6DOF_PROJECT';
+  format?: 'TRACKER_6DOF_PROJECT' | 'tracker-video-analysis-project';
   schemaVersion?: 1 | 2;
   version: string; // '2.2.0'
+  appVersion?: string;
+  savedAtIST?: string;
+  payloadChecksumSha256?: string;
   analysisMode: WorkspaceAnalysisMode;
   timestamp: string;
   experimentTitle: string;
@@ -669,6 +902,10 @@ export interface SavedProjectData {
   syntheticType?: string;
   videoMetadata?: VideoTelemetryMetadata;
   videoMetadataCam2?: VideoTelemetryMetadata;
+  mediaRefCam1?: ProjectMediaRef;
+  mediaRefCam2?: ProjectMediaRef;
+  referenceSensorCsv?: ReferenceSensorCsvDataset | null;
+  extensions?: Record<string, unknown>;
   sixDofState?: {
     referenceFrameMode?: RelativeReferenceFrameMode;
     activeVirtualPointId?: string;
@@ -724,6 +961,7 @@ export interface SavedProjectData {
     origin: { x: number; y: number };
     metric?: CameraMetricCalibration;
     videoMetadata?: VideoTelemetryMetadata;
+    mediaRef?: ProjectMediaRef;
   };
   camera2?: {
     videoName?: string;
@@ -733,6 +971,7 @@ export interface SavedProjectData {
     origin: { x: number; y: number };
     metric?: CameraMetricCalibration;
     videoMetadata?: VideoTelemetryMetadata;
+    mediaRef?: ProjectMediaRef;
   };
   synchronization?: StereoSyncConfig;
   triangulation?: TriangulationConfig;

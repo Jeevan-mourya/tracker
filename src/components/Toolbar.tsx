@@ -13,6 +13,7 @@ import {
   Undo2,
   Redo2,
   Crosshair,
+  BoxSelect,
   ShieldCheck,
 } from 'lucide-react';
 
@@ -65,9 +66,10 @@ interface ToolbarProps {
   graphConfig?: GraphConfig;
   onUpdateGraphConfig?: (updates: Partial<GraphConfig>) => void;
   onOpenMetrologyAudit?: () => void;
+  onOpenAutoTracker?: () => void;
 }
 
-export const Toolbar: React.FC<ToolbarProps> = ({
+export const Toolbar: React.FC<ToolbarProps> = React.memo(({
   tracks,
   activeTrackId,
   onSelectTrack,
@@ -106,6 +108,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   graphConfig,
   onUpdateGraphConfig,
   onOpenMetrologyAudit,
+  onOpenAutoTracker,
 }) => {
   const activeTrack = tracks.find((t) => t.id === activeTrackId) || tracks[0];
   const refFrameMode = graphConfig?.referenceFrameMode || 'M_wrt_L';
@@ -333,6 +336,19 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <Crosshair className="w-3.5 h-3.5" />
             <span>{requireShiftToMark ? 'Shift+Click Mark' : 'Click Mark'}</span>
           </button>
+
+          {onOpenAutoTracker && (
+            <button
+              id="btn-toolbar-auto-tracker"
+              type="button"
+              onClick={onOpenAutoTracker}
+              className="flex items-center gap-1 px-2 h-[26px] rounded-[3px] bg-white hover:bg-[#EFF6FF] text-[#0F172A] hover:text-[#1D4ED8] border border-[#CBD5E1] hover:border-[#93C5FD] font-medium transition-colors whitespace-nowrap shrink-0"
+              title="Auto-Track Studio: Draw a selection box around a 4-quadrant sticker, circular dot, or feature to auto-snap its exact center across every frame"
+            >
+              <BoxSelect className="w-3.5 h-3.5 text-[#2563EB]" />
+              <span>Auto-Track</span>
+            </button>
+          )}
 
           <button
             id="btn-video-cuts"
@@ -580,4 +596,5 @@ export const Toolbar: React.FC<ToolbarProps> = ({
       </div>
     </div>
   );
-};
+});
+Toolbar.displayName = 'Toolbar';

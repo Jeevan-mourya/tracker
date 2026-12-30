@@ -36,14 +36,26 @@ import { ACCEPTED_VIDEO_ACCEPT_STRING } from '../utils/videoFormats';
 import { FormatsModalTab } from './SupportedFormatsModal';
 import { ViewLayout } from './Toolbar';
 
+export interface RecentProjectItem {
+  fileName: string;
+  filePath?: string;
+  title?: string;
+  savedAt?: string;
+}
+
 interface NavbarProps {
   currentExperimentId: string;
   currentExperimentTitle: string;
   onSelectExperiment: (exp: SampleExperiment) => void;
   onUploadVideo: (files: File | File[]) => void;
   onOpenProject?: (file: File) => void;
+  onOpenProjectDialog?: () => void;
   onExportJSON: () => void;
+  onSaveAsJSON?: () => void;
+  onExportOspXml?: () => void;
   onSaveToFolder?: () => void;
+  recentProjects?: RecentProjectItem[];
+  onOpenRecentProject?: (item: RecentProjectItem) => void;
   onExportCSV: () => void;
   onCopyTSV?: () => void;
   onTriggerExportPlot?: () => void;
@@ -93,18 +105,24 @@ interface NavbarProps {
   onOpenMetrologyAudit?: () => void;
   onOpenBistModal?: () => void;
   onResetWorkspace?: () => void;
+  hasUnsavedChanges?: boolean;
 }
 
 type MenuKey = 'file' | 'track' | 'calibrate' | '6dof' | 'view' | 'export' | 'help' | null;
 
-export const Navbar: React.FC<NavbarProps> = ({
+export const Navbar: React.FC<NavbarProps> = React.memo(({
   currentExperimentId,
   currentExperimentTitle,
   onSelectExperiment,
   onUploadVideo,
   onOpenProject,
+  onOpenProjectDialog,
   onExportJSON,
+  onSaveAsJSON,
+  onExportOspXml,
   onSaveToFolder,
+  recentProjects = [],
+  onOpenRecentProject,
   onExportCSV,
   onCopyTSV,
   onTriggerExportPlot,
@@ -153,6 +171,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenMetrologyAudit,
   onOpenBistModal,
   onResetWorkspace,
+  hasUnsavedChanges = false,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const projectFileInputRef = useRef<HTMLInputElement>(null);
@@ -292,7 +311,15 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               id="btn-open-project"
               type="button"
-              onClick={() => closeAndRun(() => projectFileInputRef.current?.click())}
+              onClick={() =>
+                closeAndRun(() => {
+                  if (onOpenProjectDialog) {
+                    onOpenProjectDialog();
+                  } else {
+                    projectFileInputRef.current?.click();
+                  }
+                })
+              }
               className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white flex items-center justify-between transition-colors"
             >
               <span className="flex items-center gap-2">
@@ -301,6 +328,34 @@ export const Navbar: React.FC<NavbarProps> = ({
               </span>
               <kbd className="text-[10px] font-mono text-[#94A3B8]">Ctrl+O</kbd>
             </button>
+
+            {recentProjects.length > 0 && onOpenRecentProject && (
+              <>
+                <div className="my-1 border-t border-[#2A2E37]" />
+                <div className="px-3 py-1 text-[10px] font-mono uppercase tracking-wider text-[#94A3B8] flex items-center justify-between">
+                  <span>Recent Projects</span>
+                  <ChevronRight className="w-3 h-3" />
+                </div>
+                <div className="max-h-32 overflow-y-auto bg-[#181B20]/60 border-y border-[#2A2E37] py-0.5">
+                  {recentProjects.map((item, idx) => (
+                    <button
+                      key={`${item.filePath || item.fileName}-${idx}`}
+                      type="button"
+                      onClick={() => closeAndRun(() => onOpenRecentProject(item))}
+                      className="w-full px-4 py-1 text-left flex flex-col text-[11px] text-[#CBD5E1] hover:bg-[#2563EB] hover:text-white transition-colors"
+                      title={item.filePath || item.fileName}
+                    >
+                      <span className="truncate font-medium">{item.fileName}</span>
+                      {item.title && item.title !== item.fileName && (
+                        <span className="truncate text-[9.5px] text-[#94A3B8]">
+                          {item.title}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
 
             <div className="my-1 border-t border-[#2A2E37]" />
 
@@ -342,6 +397,35 @@ export const Navbar: React.FC<NavbarProps> = ({
               </span>
               <kbd className="text-[10px] font-mono text-[#94A3B8]">Ctrl+S</kbd>
             </button>
+
+            {onSaveAsJSON && (
+              <button
+                id="btn-save-as-trk"
+                type="button"
+                onClick={() => closeAndRun(onSaveAsJSON)}
+                className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white flex items-center justify-between transition-colors"
+              >
+                <span className="flex items-center gap-2">
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Save Project As (.trk)...</span>
+                </span>
+                <kbd className="text-[10px] font-mono text-[#94A3B8]">Ctrl+Shift+S</kbd>
+              </button>
+            )}
+
+            {onExportOspXml && (
+              <button
+                id="btn-export-osp-xml"
+                type="button"
+                onClick={() => closeAndRun(onExportOspXml)}
+                className="w-full px-3 py-1.5 text-left hover:bg-[#2563EB] hover:text-white flex items-center justify-between transition-colors"
+              >
+                <span className="flex items-center gap-2">
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export OSP Tracker XML (.trk)...</span>
+                </span>
+              </button>
+            )}
 
             {onSaveToFolder && (
               <button
@@ -1154,7 +1238,7 @@ export const Navbar: React.FC<NavbarProps> = ({
       <input
         ref={projectFileInputRef}
         type="file"
-        accept=".trk,.json,.zip,.trz,application/json,application/zip"
+        accept=".trk,.json,.xml,.zip,.trz,application/json,application/xml,text/xml,application/zip"
         className="hidden"
         onChange={(e) => {
           const file = e.target.files?.[0];
@@ -1193,10 +1277,14 @@ export const Navbar: React.FC<NavbarProps> = ({
           type="button"
           onClick={onExportJSON}
           className="flex items-center gap-1 px-2 h-[22px] rounded-[2px] text-[11px] font-semibold text-[#E2E8F0] bg-[#262A33] hover:bg-[#2563EB] hover:text-white border border-[#333842] transition-colors cursor-pointer"
-          title="Save full Tracker project file (.trk) [Ctrl+S]"
+          title={
+            hasUnsavedChanges
+              ? 'Unsaved project changes — click to save (.trk) [Ctrl+S]'
+              : 'Save full Tracker project file (.trk) [Ctrl+S]'
+          }
         >
           <Save className="w-3 h-3" />
-          <span>Save (.trk)</span>
+          <span>Save (.trk){hasUnsavedChanges ? ' *' : ''}</span>
         </button>
 
         {onOpenShortcuts && (
@@ -1213,4 +1301,5 @@ export const Navbar: React.FC<NavbarProps> = ({
       </div>
     </header>
   );
-};
+});
+Navbar.displayName = 'Navbar';

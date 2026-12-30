@@ -11,6 +11,8 @@ import {
   AuditTrailEntry,
   MetrologicalTraceabilityRecord,
   ProvenanceHashRecord,
+  ReferenceSensorCsvDataset,
+  ReleaseBoundaryMode,
 } from '../types';
 import {
   NABL141_DEFAULT_PROFILE,
@@ -32,14 +34,22 @@ import {
 import { Copy, Download, Trash2, Check, Shield, Clock } from 'lucide-react';
 import { formatHighSpeedTime } from '../utils/highSpeedCameras';
 import {
-  conditionStepsForGraphing,
   getChannelPolaritySign,
   isChannelRectifiedPositive,
   formatSignMatrixSummary,
   deriveSixChannelSeries,
   getStepUniqueKey,
+  getStepEventTime,
   DEFAULT_GRAPH_CONFIG,
+  resolveReleaseBoundaryMode,
 } from '../utils/sixChannelGraphing';
+import {
+  buildTelemetrySnapshot,
+  type TelemetryRunSnapshot,
+} from '../utils/telemetrySnapshot';
+import {
+  formatOfficialParameterSummaryTSV,
+} from '../utils/telemetryParametersSummary';
 import {
   DECISION_RULE_17025_STATEMENT,
   SOFTWARE_CLASSIFICATION_STATEMENT,
@@ -65,6 +75,7 @@ interface TableViewProps {
   clip?: ClipSettings;
   analysisMode?: AnalysisMode;
   graphConfig?: GraphConfig;
+  onUpdateGraphConfig?: (updates: Partial<GraphConfig>) => void;
   triangulation?: TriangulationConfig;
   calibration?: Calibration;
   irigOriginIso?: string;
@@ -73,10 +84,13 @@ interface TableViewProps {
   ambientEnvironment?: AmbientRangeEnvironment;
   provenanceHashes?: ProvenanceHashRecord;
   auditTrail?: AuditTrailEntry[];
+  telemetrySnapshot?: TelemetryRunSnapshot | null;
+  referenceSensor?: ReferenceSensorCsvDataset | null;
   onExportCsvComplete?: (info: { csvSha256: string; fileName: string }) => void;
   onSelectFrame: (frame: number) => void;
   onSelectEventTime?: (tauSec: number, cam1Frame?: number, cam2Frame?: number) => void;
   onDeletePoint: (frame: number) => void;
+  isPlaying?: boolean;
 }
 
 /**
@@ -111,30 +125,34 @@ export function buildCertifiedDefenseTelemetryCSV(
     cutoffHz: 45,
   };
   const activeVirtPtId = graphConfig?.activeVirtualPointId;
-
-  const steps = conditionStepsForGraphing(
-    rawSteps,
-    filterCfg,
-    refFrameMode,
-    activeVirtPtId,
-    localSoundSpeedMps
-  );
-  const sorted = [...steps].sort((a, b) => {
-    if (a.eventTimeSec !== undefined || b.eventTimeSec !== undefined) {
-      const dt = (a.eventTimeSec ?? a.time) - (b.eventTimeSec ?? b.time);
-      if (Math.abs(dt) > 1e-9) return dt;
-    }
-    return a.frame - b.frame;
+  const effectivePrepCfg: GraphConfig = {
+    ...DEFAULT_GRAPH_CONFIG,
+    ...graphConfig,
+    filterConfig: filterCfg,
+    referenceFrameMode: refFrameMode,
+    activeVirtualPointId: activeVirtPtId,
+  };
+  const snapshot = buildTelemetrySnapshot({
+    track: activeTrack,
+    graphConfig: effectivePrepCfg,
+    analysisMode,
+    clip,
+    calibration,
+    soundSpeedMps: localSoundSpeedMps,
   });
-  const refT0Frame = graphConfig?.referenceFrameT0 ?? sorted[0]?.frame ?? 0;
-  const refStep = sorted.find((s) => s.frame === refT0Frame) || sorted[0];
+  if (!snapshot || snapshot.activeSteps.length === 0) return '';
+  const sorted = snapshot.activeSteps;
+  const refStep =
+    sorted.find((s) => s.frame === snapshot.origin.frame0) ?? sorted[0];
 
   const filterLabel =
     filterCfg.type === 'savgol'
       ? `Savitzky-Golay (window=${filterCfg.windowSize || 7}, polyOrder=${filterCfg.polyOrder || 2})`
-      : filterCfg.type === 'butterworth'
-      ? `Zero-Phase 4th-Order Butterworth LP (cutoff=${filterCfg.cutoffHz || 45} Hz)`
-      : 'Raw (Unfiltered)';
+      : filterCfg.type === 'butterworth' || filterCfg.type === 'butterworth_zp'
+      ? `Zero-Phase 4th-Order Butterworth LP (cutoff=${snapshot.filter.effectiveCutoffHz?.toFixed(1) ?? filterCfg.cutoffHz ?? 45} Hz)`
+      : filterCfg.type === 'cfc_j211'
+      ? `SAE J211/1 CFC ${filterCfg.cfcClass ?? 60} (fc=${snapshot.filter.effectiveCutoffHz?.toFixed(1) ?? '100.0'} Hz)`
+      : 'Raw (Unfiltered 2nd-Order)';
 
   const minClearanceLine = activeTrack.overallMinClearance
     ? `${activeTrack.overallMinClearance.virtualPointName}: ${(
@@ -346,9 +364,18 @@ export function buildCertifiedDefenseTelemetryCSV(
     `# Software Classification: ${SOFTWARE_CLASSIFICATION_STATEMENT}`,
     `# Track Name: ${activeTrack.name} (ID: ${activeTrack.id})`,
     `# Active Workspace Mode: ${analysisMode}`,
+    `# Coordinate & Sign Convention: ${snapshot.coordinateConvention.label} (${snapshot.coordinateConvention.shortTag})`,
+    `# Acceleration Reference Frame: ${
+      snapshot.accelFrameMode === 'specific_force_imu'
+        ? 'Onboard IMU Specific Force (a - g)'
+        : 'Inertial Kinematic Acceleration (a)'
+    }`,
     ...modeSpecificHeaderLines,
-    `# Event-Zero Tare Frame (t0): Frame #${refStep.frame} (t0 = ${refStep.time.toFixed(6)} s)`,
-    `# Derivative Conditioning Filter: ${filterLabel}`,
+    `# Event-Zero Tare Frame (t0): Frame #${snapshot.origin.frame0} (t0 = ${snapshot.origin.t0.toFixed(6)} s) | Snapshot: ${snapshot.snapshotHash}`,
+    ...(snapshot.releaseMode === 'rest_clamped'
+      ? [`# Release-From-Rest Boundary Condition: ACTIVE (v(t0) = 0.0000 m/s enforced at Frame #${snapshot.origin.frame0})`]
+      : [`# Release Boundary Mode: FREE (2nd-Order Forward Difference at Frame #${snapshot.origin.frame0})`]),
+    `# Derivative Conditioning Filter: ${filterLabel}${snapshot.filter.nyquistWarning ? ` [NYQUIST: ${snapshot.filter.nyquistWarning}]` : ''}`,
     `# Sample Rate: ${clip?.fps || 500} fps`,
     ...irigHeaderLines,
     ...provenanceHeaderLines,
@@ -400,6 +427,8 @@ export function buildCertifiedDefenseTelemetryCSV(
       'dY_m',
       'dZ_m',
       'Euclidean_Distance_m',
+      'Path_Distance_m',
+      'Drop_Depth_m',
       'Roll_phi_deg',
       'Pitch_theta_deg',
       'Yaw_psi_deg',
@@ -411,6 +440,9 @@ export function buildCertifiedDefenseTelemetryCSV(
       'ay_mps2',
       'az_mps2',
       'Accel_mps2',
+      'Gx',
+      'Gy',
+      'Gz',
       'omega_roll_dps',
       'omega_pitch_dps',
       'omega_yaw_dps',
@@ -434,30 +466,24 @@ export function buildCertifiedDefenseTelemetryCSV(
     const safeFmt = (val: number | null | undefined, digits: number): string =>
       val !== null && val !== undefined && Number.isFinite(val) ? val.toFixed(digits) : '';
 
-    const rows = sorted.map((s) => {
-      const tVal = s.eventTimeSec ?? s.time;
-      const refTVal = refStep.eventTimeSec ?? refStep.time;
-      const relTime = tVal - refTVal;
-      const isBad = Boolean(s.rejected) || s.valid === false || !Number.isFinite(s.x) || !Number.isFinite(s.y);
-      if (isBad) {
+    const rows = snapshot.rows.map((snapRow) => {
+      const s = snapRow.activeStep;
+      const tVal = snapRow.rawTimeSec;
+      const relTime = snapRow.rawTimeSec - snapshot.origin.t0;
+      if (!snapRow.valid) {
         return [
-          s.frame.toString(),
+          snapRow.frame.toString(),
           formatStepTime(tVal),
           safeFmt(relTime, 6),
-          ...new Array(33).fill(''),
+          ...new Array(38).fill(''),
         ];
       }
-      const dx = applyChannelRule(s.x - (Number.isFinite(refStep.x) ? refStep.x : 0), 'x');
-      const dy = applyChannelRule(s.y - (Number.isFinite(refStep.y) ? refStep.y : 0), 'y');
-      const hasZVal = !s.isMonocularOnly && s.z !== undefined && Number.isFinite(s.z);
-      const dz = hasZVal
-        ? applyChannelRule(s.z! - (Number.isFinite(refStep.z ?? NaN) ? refStep.z! : 0), 'z')
-        : null;
-      const dist3d = Math.hypot(
-        s.x - (Number.isFinite(refStep.x) ? refStep.x : 0),
-        s.y - (Number.isFinite(refStep.y) ? refStep.y : 0),
-        hasZVal ? s.z! - (Number.isFinite(refStep.z ?? NaN) ? refStep.z! : 0) : 0
-      );
+      const dx = snapRow.dx;
+      const dy = snapRow.dy;
+      const dz = snapRow.dz;
+      const dist3d = snapRow.displacementMag;
+      const pathLen = snapRow.pathLength;
+      const dropDepth = snapRow.dropDepth;
       const roll = applyChannelRule(
         (s.roll ?? s.rollDeg ?? 0) - (refStep.roll ?? refStep.rollDeg ?? 0),
         'roll'
@@ -470,41 +496,46 @@ export function buildCertifiedDefenseTelemetryCSV(
         (s.yaw ?? s.azimuthDeg ?? 0) - (refStep.yaw ?? refStep.azimuthDeg ?? 0),
         'yaw'
       );
-      const vx = s.vx != null && Number.isFinite(s.vx) ? applyChannelRule(s.vx, 'vx') : null;
-      const vy = s.vy != null && Number.isFinite(s.vy) ? applyChannelRule(s.vy, 'vy') : null;
-      const vz = !s.isMonocularOnly && s.vz != null && Number.isFinite(s.vz) ? applyChannelRule(s.vz, 'vz') : null;
-      const ax = s.ax != null && Number.isFinite(s.ax) ? applyChannelRule(s.ax, 'ax') : null;
-      const ay = s.ay != null && Number.isFinite(s.ay) ? applyChannelRule(s.ay, 'ay') : null;
-      const az = !s.isMonocularOnly && s.az != null && Number.isFinite(s.az) ? applyChannelRule(s.az, 'az') : null;
+      const vx = snapRow.vx;
+      const vy = snapRow.vy;
+      const vz = !snapRow.isMonocularOnly ? snapRow.vz : null;
+      const ax = snapRow.ax;
+      const ay = snapRow.ay;
+      const az = !snapRow.isMonocularOnly ? snapRow.az : null;
       const omegaRoll = applyChannelRule(s.omegaRoll ?? 0, 'omegaRoll');
       const omegaPitch = applyChannelRule(s.omegaPitch ?? 0, 'omegaPitch');
       const omegaYaw = applyChannelRule(s.omegaYaw ?? 0, 'omegaYaw');
       const rmsPx = s.triangulationResidual ?? s.residual ?? 0;
 
       return [
-        s.frame.toString(),
+        snapRow.frame.toString(),
         formatStepTime(tVal),
         safeFmt(relTime, 6),
         safeFmt(dx, 5),
         safeFmt(dy, 5),
         safeFmt(dz, 5),
         safeFmt(dist3d, 5),
+        safeFmt(pathLen, 5),
+        safeFmt(dropDepth, 5),
         safeFmt(roll, 3),
         safeFmt(pitch, 3),
         safeFmt(yaw, 3),
         safeFmt(vx, 4),
         safeFmt(vy, 4),
         safeFmt(vz, 4),
-        safeFmt(s.v, 4),
+        safeFmt(snapRow.speed, 4),
         safeFmt(ax, 4),
         safeFmt(ay, 4),
         safeFmt(az, 4),
-        safeFmt(s.a, 4),
+        safeFmt(snapRow.accelMag, 4),
+        safeFmt(snapRow.gx, 4),
+        safeFmt(snapRow.gy, 4),
+        safeFmt(snapRow.gz, 4),
         safeFmt(omegaRoll, 3),
         safeFmt(omegaPitch, 3),
         safeFmt(omegaYaw, 3),
-        safeFmt(s.machNumber, 4),
-        safeFmt(s.gForce, 3),
+        safeFmt(snapRow.mach, 4),
+        safeFmt(snapRow.gForce, 4),
         (s.markerCountA ?? '').toString(),
         (s.markerCountL ?? '').toString(),
         (s.markerCountM ?? '').toString(),
@@ -515,17 +546,17 @@ export function buildCertifiedDefenseTelemetryCSV(
         safeFmt(s.sigmaRoll ?? 0, 4),
         safeFmt(s.sigmaPitch ?? 0, 4),
         safeFmt(s.sigmaYaw ?? 0, 4),
-        safeFmt(frameErrorLookup.get(s.frame)?.errorPct ?? 0, 4),
-        safeFmt(frameErrorLookup.get(s.frame)?.accuracyPct ?? 100, 4),
-        safeFmt(frameErrorLookup.get(s.frame)?.absoluteUncertainty ?? 0, 5),
+        safeFmt(frameErrorLookup.get(snapRow.frame)?.errorPct ?? 0, 4),
+        safeFmt(frameErrorLookup.get(snapRow.frame)?.accuracyPct ?? 100, 4),
+        safeFmt(frameErrorLookup.get(snapRow.frame)?.absoluteUncertainty ?? 0, 5),
       ];
     });
 
     return [...metadataHeaderLines, headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
   }
 
-  // Standard Kinematics CSV with metadata header
-  const hasZ = sorted.some((s) => s.z !== undefined);
+  // Standard Kinematics CSV with metadata header (1:1 synchronized with TelemetryRunSnapshot)
+  const hasZ = snapshot.summary.is3D || snapshot.rows.some((r) => r.zGlobal !== null);
   const headers = hasZ
     ? [
         'Frame',
@@ -534,6 +565,9 @@ export function buildCertifiedDefenseTelemetryCSV(
         'x_m',
         'y_m',
         'z_m',
+        'Drop_Depth_m',
+        'Net_Disp_m',
+        'Path_Distance_m',
         'u1_px',
         'v1_px',
         'u2_px',
@@ -548,6 +582,10 @@ export function buildCertifiedDefenseTelemetryCSV(
         'ay_mps2',
         'az_mps2',
         'a_mps2',
+        'Gx',
+        'Gy',
+        'Gz',
+        'G_Force',
         'KE_J',
         'PE_J',
         'Error_Pct',
@@ -560,12 +598,18 @@ export function buildCertifiedDefenseTelemetryCSV(
         'time_seconds',
         'x_m',
         'y_m',
+        'Drop_Depth_m',
+        'Net_Disp_m',
+        'Path_Distance_m',
         'vx_mps',
         'vy_mps',
         'v_mps',
         'ax_mps2',
         'ay_mps2',
         'a_mps2',
+        'Gx',
+        'Gy',
+        'G_Force',
         'KE_J',
         'PE_J',
         'Error_Pct',
@@ -573,19 +617,27 @@ export function buildCertifiedDefenseTelemetryCSV(
         'Residual_Abs',
       ];
 
-  const rows = sorted.map((s) => {
-    const fmErr = frameErrorLookup.get(s.frame);
-    const tVal = s.eventTimeSec ?? s.time;
-    const isBad = Boolean(s.rejected) || s.valid === false || !Number.isFinite(s.x) || !Number.isFinite(s.y);
+  const rows = snapshot.rows.map((snapRow) => {
+    const s = snapRow.activeStep;
+    const fmErr = frameErrorLookup.get(snapRow.frame);
+    const tVal = snapRow.rawTimeSec;
+    const isBad = !snapRow.valid;
     const base = [
-      s.frame.toString(),
+      snapRow.frame.toString(),
       formatStepTime(tVal),
       Number.isFinite(tVal) ? tVal.toExponential(6) : '',
-      !isBad && Number.isFinite(s.x) ? s.x.toFixed(5) : '',
-      !isBad && Number.isFinite(s.y) ? s.y.toFixed(5) : '',
+      !isBad ? snapRow.xDisplay.toFixed(5) : '',
+      !isBad ? snapRow.yDisplay.toFixed(5) : '',
     ];
     if (hasZ) {
-      base.push(!isBad && !s.isMonocularOnly && s.z !== undefined && Number.isFinite(s.z) ? s.z.toFixed(5) : '');
+      base.push(!isBad && !snapRow.isMonocularOnly && snapRow.zDisplay !== null ? snapRow.zDisplay.toFixed(5) : '');
+    }
+    base.push(
+      !isBad ? snapRow.dropDepth.toFixed(5) : '',
+      !isBad ? snapRow.displacementMag.toFixed(5) : '',
+      !isBad ? snapRow.pathLength.toFixed(5) : ''
+    );
+    if (hasZ) {
       base.push(
         s.cam1?.px != null ? s.cam1.px.toString() : s.cam1Px != null ? s.cam1Px.toString() : '',
         s.cam1?.py != null ? s.cam1.py.toString() : s.cam1Py != null ? s.cam1Py.toString() : '',
@@ -599,18 +651,33 @@ export function buildCertifiedDefenseTelemetryCSV(
         s.reconstructionError3D != null ? s.reconstructionError3D.toFixed(5) : ''
       );
     }
-    base.push(s.vx?.toFixed(5) ?? '', s.vy?.toFixed(5) ?? '');
+    base.push(
+      !isBad && snapRow.vx !== null ? snapRow.vx.toFixed(5) : '',
+      !isBad && snapRow.vy !== null ? snapRow.vy.toFixed(5) : ''
+    );
     if (hasZ) {
-      base.push(s.vz?.toFixed(5) ?? '');
-    }
-    base.push(s.v?.toFixed(5) ?? '', s.ax?.toFixed(5) ?? '', s.ay?.toFixed(5) ?? '');
-    if (hasZ) {
-      base.push(s.az?.toFixed(5) ?? '');
+      base.push(!isBad && !snapRow.isMonocularOnly && snapRow.vz !== null ? snapRow.vz.toFixed(5) : '');
     }
     base.push(
-      s.a?.toFixed(5) ?? '',
-      s.kineticEnergy?.toFixed(5) ?? '',
-      s.potentialEnergy?.toFixed(5) ?? '',
+      !isBad && snapRow.speed !== null ? snapRow.speed.toFixed(5) : '',
+      !isBad && snapRow.ax !== null ? snapRow.ax.toFixed(5) : '',
+      !isBad && snapRow.ay !== null ? snapRow.ay.toFixed(5) : ''
+    );
+    if (hasZ) {
+      base.push(!isBad && !snapRow.isMonocularOnly && snapRow.az !== null ? snapRow.az.toFixed(5) : '');
+    }
+    base.push(
+      !isBad && snapRow.accelMag !== null ? snapRow.accelMag.toFixed(5) : '',
+      !isBad && snapRow.gx !== null ? snapRow.gx.toFixed(4) : '',
+      !isBad && snapRow.gy !== null ? snapRow.gy.toFixed(4) : ''
+    );
+    if (hasZ) {
+      base.push(!isBad && !snapRow.isMonocularOnly && snapRow.gz !== null ? snapRow.gz.toFixed(4) : '');
+    }
+    base.push(
+      !isBad && snapRow.gForce !== null ? snapRow.gForce.toFixed(4) : '',
+      !isBad && snapRow.kineticEnergy !== null ? snapRow.kineticEnergy.toFixed(5) : '',
+      !isBad && snapRow.potentialEnergy !== null ? snapRow.potentialEnergy.toFixed(5) : '',
       (fmErr?.errorPct ?? 0).toFixed(4),
       (fmErr?.accuracyPct ?? 100).toFixed(4),
       (fmErr?.absoluteUncertainty ?? 0).toFixed(5)
@@ -623,13 +690,14 @@ export function buildCertifiedDefenseTelemetryCSV(
 
 export const buildDefenseTelemetryCSV = buildCertifiedDefenseTelemetryCSV;
 
-export const TableView: React.FC<TableViewProps> = ({
+export const TableView: React.FC<TableViewProps> = React.memo(({
   tracks,
   activeTrackId,
   currentFrame,
   clip,
   analysisMode = '2D',
   graphConfig,
+  onUpdateGraphConfig,
   triangulation,
   calibration,
   irigOriginIso,
@@ -638,34 +706,62 @@ export const TableView: React.FC<TableViewProps> = ({
   ambientEnvironment,
   provenanceHashes,
   auditTrail,
+  telemetrySnapshot: externalSnapshot,
+  referenceSensor,
   onExportCsvComplete,
   onSelectFrame,
   onSelectEventTime,
   onDeletePoint,
+  isPlaying = false,
 }) => {
   const [copied, setCopied] = useState(false);
-  const [viewMode, setViewMode] = useState<'standard' | 'defense'>('defense'); // Default to defense for high-speed & ballistics
+  const [viewMode, setViewMode] = useState<'standard' | 'defense' | 'summary'>('defense');
   const [tableTimeUnit, setTableTimeUnit] = useState<'auto' | 's' | 'ms' | 'us' | 'ns'>(clip?.timeUnit || 'auto');
 
   const activeTrack = tracks.find((t) => t.id === activeTrackId) || tracks[0];
   const localSoundSpeedMps = resolveSoundSpeedMps(ambientEnvironment);
-  const steps = React.useMemo(() => {
-    const raw = activeTrack ? activeTrack.steps : [];
-    if (raw.length === 0) return [];
-    return conditionStepsForGraphing(
-      raw,
-      graphConfig?.filterConfig ?? { type: 'raw', windowSize: 7, polyOrder: 2, cutoffHz: 45 },
-      graphConfig?.referenceFrameMode ?? 'M_wrt_L',
-      graphConfig?.activeVirtualPointId,
-      localSoundSpeedMps
-    );
+  const resolvedGraphConfig = React.useMemo<GraphConfig>(
+    () => ({
+      ...DEFAULT_GRAPH_CONFIG,
+      ...graphConfig,
+    }),
+    [graphConfig]
+  );
+
+  const relativeToOrigin = resolvedGraphConfig.relativeToOrigin ?? true;
+  const useRelativeTime = resolvedGraphConfig.useRelativeTime ?? true;
+  const releaseMode = resolveReleaseBoundaryMode(resolvedGraphConfig);
+  const releaseFromRestAtT0 = releaseMode === 'rest_clamped';
+
+  const activeSnapshot = React.useMemo<TelemetryRunSnapshot | null>(() => {
+    if (externalSnapshot && activeTrack && externalSnapshot.trackId === activeTrack.id) {
+      return externalSnapshot;
+    }
+    return buildTelemetrySnapshot({
+      track: activeTrack,
+      graphConfig: resolvedGraphConfig,
+      analysisMode,
+      clip,
+      calibration,
+      soundSpeedMps: localSoundSpeedMps,
+      referenceSensor: referenceSensor ?? null,
+    });
   }, [
+    externalSnapshot,
     activeTrack,
-    graphConfig?.filterConfig,
-    graphConfig?.referenceFrameMode,
-    graphConfig?.activeVirtualPointId,
+    resolvedGraphConfig,
+    analysisMode,
+    clip,
+    calibration,
     localSoundSpeedMps,
+    referenceSensor,
   ]);
+
+  const steps = activeSnapshot?.activeSteps ?? [];
+  const { x0, y0, z0, t0 } = activeSnapshot?.origin ?? { x0: 0, y0: 0, z0: 0, t0: 0, frame0: 0 };
+  const officialSummary = activeSnapshot?.summary ?? null;
+  const sensorComparison = activeSnapshot?.sensorComparison ?? null;
+
   const fps = clip?.fps || 30;
 
   const errorReport = React.useMemo(() => {
@@ -746,15 +842,29 @@ export const TableView: React.FC<TableViewProps> = ({
         : 's'
       : tableTimeUnit;
 
-  const timeHeader = effectiveUnit === 'us' ? 't (µs)' : effectiveUnit === 'ms' ? 't (ms)' : 't (s)';
+  const timeHeader =
+    effectiveUnit === 'us'
+      ? useRelativeTime
+        ? 'Δt (µs)'
+        : 't (µs)'
+      : effectiveUnit === 'ms'
+      ? useRelativeTime
+        ? 'Δt (ms)'
+        : 't (ms)'
+      : useRelativeTime
+      ? 'Δt (s)'
+      : 't (s)';
 
   const formatStepTime = (tSec: number): string => {
+    const clean = Math.abs(tSec) < 1e-12 ? 0 : tSec;
     if (effectiveUnit === 'us') {
-      return (tSec * 1e6).toFixed(2);
+      return (clean * 1e6).toFixed(2);
     } else if (effectiveUnit === 'ms') {
-      return (tSec * 1000).toFixed(3);
+      return (clean * 1000).toFixed(3);
     } else {
-      return tSec < 0.001 ? tSec.toExponential(4) : tSec.toFixed(5);
+      return Math.abs(clean) > 0 && Math.abs(clean) < 0.001
+        ? clean.toExponential(4)
+        : clean.toFixed(5);
     }
   };
 
@@ -768,12 +878,19 @@ export const TableView: React.FC<TableViewProps> = ({
 
   const copyToClipboard = () => {
     if (!activeTrack || steps.length === 0) return;
+    if (viewMode === 'summary' && officialSummary) {
+      const tsv = formatOfficialParameterSummaryTSV(officialSummary);
+      navigator.clipboard.writeText(tsv);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+      return;
+    }
     const csvStr = buildCertifiedDefenseTelemetryCSV(
       activeTrack,
       clip,
       analysisMode,
-      graphConfig,
-      viewMode,
+      resolvedGraphConfig,
+      viewMode === 'standard' ? 'standard' : 'defense',
       effectiveUnit,
       triangulation,
       irigOriginIso,
@@ -788,18 +905,21 @@ export const TableView: React.FC<TableViewProps> = ({
 
   const exportCSV = () => {
     if (!activeTrack || steps.length === 0) return;
-    const csvStr = buildCertifiedDefenseTelemetryCSV(
-      activeTrack,
-      clip,
-      analysisMode,
-      graphConfig,
-      viewMode,
-      effectiveUnit,
-      triangulation,
-      irigOriginIso,
-      calibration,
-      provenanceOpts
-    );
+    const csvStr =
+      viewMode === 'summary' && officialSummary
+        ? formatOfficialParameterSummaryTSV(officialSummary).replace(/\t/g, ',')
+        : buildCertifiedDefenseTelemetryCSV(
+            activeTrack,
+            clip,
+            analysisMode,
+            resolvedGraphConfig,
+            viewMode === 'standard' ? 'standard' : 'defense',
+            effectiveUnit,
+            triangulation,
+            irigOriginIso,
+            calibration,
+            provenanceOpts
+          );
 
     const fileName = `${activeTrack?.name || 'tracker'}_${viewMode}_telemetry.csv`;
     const blob = new Blob([csvStr], { type: 'text/csv;charset=utf-8;' });
@@ -817,6 +937,19 @@ export const TableView: React.FC<TableViewProps> = ({
   };
 
   const hasZ = steps.some((s) => s.z !== undefined);
+  // Pre-index active step key match so row rendering during playback does O(1) lookup (no O(N^2) steps.some per row!)
+  const hasSelectedKeyAtCurrentFrame = React.useMemo(() => {
+    if (!selectedStepKey) return false;
+    return steps.some(
+      (st, stIdx) =>
+        getStepUniqueKey(st, stIdx) === selectedStepKey &&
+        ((st.sourceCam1Frame ?? st.frame) === currentFrame || st.frame === currentFrame)
+    );
+  }, [selectedStepKey, steps, currentFrame]);
+
+  // Note: intentionally never auto-scroll (`scrollIntoView`) during active video playback (`isPlaying === true`)
+  // so 30-60 fps playback incurs zero layout-reflow jank in the Data Table pane.
+  void isPlaying;
 
   return (
     <div id="table-view-container" className="flex flex-col h-full bg-white text-xs">
@@ -831,6 +964,7 @@ export const TableView: React.FC<TableViewProps> = ({
           {/* Mode Switcher */}
           <div className="flex items-center bg-white border border-[#CBD5E1] rounded-[3px] p-0.5">
             <button
+              id="btn-table-mode-defense"
               type="button"
               onClick={() => setViewMode('defense')}
               className={`px-2 py-0.5 rounded-[2px] font-semibold text-[10px] transition-colors flex items-center gap-1 cursor-pointer ${
@@ -843,6 +977,7 @@ export const TableView: React.FC<TableViewProps> = ({
               <span>Defense Telemetry</span>
             </button>
             <button
+              id="btn-table-mode-standard"
               type="button"
               onClick={() => setViewMode('standard')}
               className={`px-2 py-0.5 rounded-[2px] font-semibold text-[10px] transition-colors cursor-pointer ${
@@ -853,7 +988,60 @@ export const TableView: React.FC<TableViewProps> = ({
             >
               Kinematics
             </button>
+            <button
+              id="btn-table-mode-summary"
+              type="button"
+              onClick={() => setViewMode('summary')}
+              className={`px-2 py-0.5 rounded-[2px] font-semibold text-[10px] transition-colors cursor-pointer ${
+                viewMode === 'summary'
+                  ? 'bg-[#0F172A] text-white'
+                  : 'text-[#334155] hover:bg-[#F1F3F5]'
+              }`}
+              title="Official Flight-Test & Drop-Test Parameter Summary Table (Release, Mean, Min, Peak, Terminal, Net Δ)"
+            >
+              Summary Table
+            </button>
           </div>
+
+          {onUpdateGraphConfig && (
+            <div className="flex items-center gap-1.5 font-mono text-[10px] text-[#334155]">
+              <button
+                id="btn-table-origin-tare"
+                type="button"
+                onClick={() =>
+                  onUpdateGraphConfig({
+                    relativeToOrigin: !relativeToOrigin,
+                    useRelativeTime: !relativeToOrigin,
+                  })
+                }
+                className="px-1.5 py-0.5 bg-white hover:bg-[#E2E8F0] border border-[#CBD5E1] rounded-[2px] cursor-pointer"
+                title="Toggle Event-Zero (t₀) Origin Tare (0,0,0) vs Raw World Coordinates (synced with Plots & PDF)"
+              >
+                Origin:{' '}
+                <strong className={relativeToOrigin ? 'text-[#2563EB]' : 'text-[#475569]'}>
+                  {relativeToOrigin ? 't₀ (0,0)' : 'World'}
+                </strong>
+              </button>
+              <button
+                id="btn-table-release-rest"
+                type="button"
+                onClick={() => {
+                  const nextMode: ReleaseBoundaryMode = releaseFromRestAtT0 ? 'free' : 'rest_clamped';
+                  onUpdateGraphConfig({
+                    releaseMode: nextMode,
+                    releaseFromRestAtT0: nextMode === 'rest_clamped',
+                  });
+                }}
+                className="px-1.5 py-0.5 bg-white hover:bg-[#E2E8F0] border border-[#CBD5E1] rounded-[2px] cursor-pointer"
+                title="Release Boundary Condition (independent of Origin Tare): Free (2nd-order diff) vs Rest-Clamped v(t₀)=0 with spike-free quadratic release acceleration"
+              >
+                Release:{' '}
+                <strong className={releaseFromRestAtT0 ? 'text-[#15803D]' : 'text-[#64748B]'}>
+                  {releaseFromRestAtT0 ? 'Rest v(t₀)=0' : 'Free'}
+                </strong>
+              </button>
+            </div>
+          )}
 
           {/* Time Unit Selector */}
           <div className="flex items-center gap-1 ml-1 bg-white border border-[#CBD5E1] rounded-[3px] px-1 py-0.5">
@@ -944,9 +1132,332 @@ export const TableView: React.FC<TableViewProps> = ({
         </div>
       </div>
 
+      {/* Always-Visible Live Kinematics KPI Summary Bar */}
+      {officialSummary && (
+        <div
+          id="table-live-kpi-bar"
+          className="bg-[#F8FAFC] border-b border-[#CBD5E1] px-2.5 py-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 font-mono tabular-nums text-[10.5px] text-[#334155]"
+        >
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span>
+              Release |v₀|:{' '}
+              <strong className={officialSummary.releaseSpeedMps === 0 ? 'text-[#15803D]' : 'text-[#0F172A]'}>
+                {officialSummary.releaseSpeedMps.toFixed(3)} m/s
+              </strong>
+            </span>
+            <span className="text-[#CBD5E1]">·</span>
+            <span>
+              Mean |v|:{' '}
+              <strong className="text-[#1D4ED8]">{officialSummary.meanSpeedMps.toFixed(3)} m/s</strong>
+            </span>
+            <span className="text-[#CBD5E1]">·</span>
+            <button
+              type="button"
+              onClick={() => {
+                if (officialSummary.peakSpeedFrame !== null) {
+                  onSelectFrame(officialSummary.peakSpeedFrame);
+                }
+              }}
+              className="hover:underline cursor-pointer text-left"
+              title="Click to jump playhead to Peak Resultant Speed frame"
+            >
+              Peak |v|:{' '}
+              <strong className="text-[#B45309]">{officialSummary.peakSpeedMps.toFixed(3)} m/s</strong>
+              {officialSummary.peakSpeedTimeSec !== null && (
+                <span className="text-[#64748B]"> @{officialSummary.peakSpeedTimeSec.toFixed(3)}s</span>
+              )}
+            </button>
+            <span className="text-[#CBD5E1]">·</span>
+            <span>
+              End |v|:{' '}
+              <strong className="text-[#0F172A]">{officialSummary.terminalSpeedMps.toFixed(3)} m/s</strong>
+            </span>
+            <span className="text-[#CBD5E1]">·</span>
+            <span>
+              Drop ({officialSummary.gravityAxis}):{' '}
+              <strong className="text-[#0F172A]">{officialSummary.dropHeightM.toFixed(3)} m</strong>
+            </span>
+            <span className="text-[#CBD5E1]">·</span>
+            <span>
+              Drift:{' '}
+              <strong className="text-[#0F172A]">{officialSummary.horizontalDriftM.toFixed(3)} m</strong>
+            </span>
+            <span className="text-[#CBD5E1]">·</span>
+            <span>
+              Path s:{' '}
+              <strong className="text-[#0F172A]">{officialSummary.pathLengthM.toFixed(3)} m</strong>
+            </span>
+            <span className="text-[#CBD5E1]">·</span>
+            <button
+              type="button"
+              onClick={() => {
+                if (officialSummary.peakAccelFrame !== null) {
+                  onSelectFrame(officialSummary.peakAccelFrame);
+                }
+              }}
+              className="hover:underline cursor-pointer text-left"
+              title="Click to jump playhead to Peak G-Load frame"
+            >
+              Peak G:{' '}
+              <strong className="text-[#B91C1C]">{officialSummary.peakGForce.toFixed(2)} g</strong>
+            </button>
+            <span className="text-[#CBD5E1]">·</span>
+            <span>
+              Δt: <strong className="text-[#0F172A]">{officialSummary.durationSec.toFixed(3)} s</strong>
+            </span>
+          </div>
+          {viewMode !== 'summary' && (
+            <button
+              type="button"
+              onClick={() => setViewMode('summary')}
+              className="text-[10px] font-sans font-semibold text-[#2563EB] hover:underline cursor-pointer shrink-0"
+            >
+              Full Summary Table →
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Table Content with Fixed Header & Alternating Zebra Striping */}
       <div className="flex-1 overflow-auto bg-white">
-        {steps.length > 0 ? (
+        {viewMode === 'summary' && officialSummary ? (
+          <div id="official-parameter-summary-panel" className="p-2.5 flex flex-col gap-3">
+            {/* Table A: Consolidated Channel Kinematics Summary */}
+            <div>
+              <div className="flex items-center justify-between border-b border-[#CBD5E1] pb-1 mb-1.5 flex-wrap gap-1">
+                <div className="font-bold text-[#0F172A] text-[11px]">
+                  Official Flight-Test Channel Summary — {officialSummary.trackName}
+                </div>
+                <div className="font-mono text-[10px] text-[#475569]">
+                  {officialSummary.coordinateConvention.shortTag} ·{' '}
+                  {officialSummary.accelFrameMode === 'specific_force_imu' ? 'IMU (a−g)' : 'Kinematic'} ·{' '}
+                  {officialSummary.originTareActive
+                    ? `Origin t₀ = F#${officialSummary.t0Frame} (0, 0${officialSummary.is3D ? ', 0' : ''})`
+                    : 'World Coordinates'}{' '}
+                  · {officialSummary.releaseFromRestActive ? 'Rest-Clamped v(t₀)=0' : 'Free 2nd-Order Diff'} · Basis: {officialSummary.filterBasisLabel}
+                  {activeSnapshot ? ` · ${activeSnapshot.snapshotHash}` : ''}
+                </div>
+              </div>
+
+              {/* Distinct Kinematics Scalar Readout (never conflating Net Displacement vs Path or Avg Velocity vs Mean Speed) */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-1.5 mb-2 font-mono tabular-nums text-[10px]">
+                <div className="bg-[#F8FAFC] border border-[#CBD5E1] px-2 py-1">
+                  <div className="text-[#64748B] font-sans text-[9.5px]">Net Displacement |Δr| vs Path L(t)</div>
+                  <div className="font-bold text-[#0F172A]">
+                    |Δr|={officialSummary.netDisplacementM.toFixed(4)}m · s={officialSummary.pathLengthM.toFixed(4)}m
+                  </div>
+                </div>
+                <div className="bg-[#F8FAFC] border border-[#CBD5E1] px-2 py-1">
+                  <div className="text-[#64748B] font-sans text-[9.5px]">Avg |Δr|/Δt vs Mean |v|</div>
+                  <div className="font-bold text-[#1D4ED8]">
+                    {officialSummary.avgVelocityMagMps.toFixed(3)} vs {officialSummary.meanSpeedMps.toFixed(3)} m/s
+                  </div>
+                </div>
+                <div className="bg-[#F8FAFC] border border-[#CBD5E1] px-2 py-1">
+                  <div className="text-[#64748B] font-sans text-[9.5px]">Terminal vs Impact-Win ({officialSummary.terminalWindowSamples}f)</div>
+                  <div className="font-bold text-[#0F172A]">
+                    {officialSummary.terminalSpeedMps.toFixed(3)} / {officialSummary.terminalWindowMeanSpeedMps.toFixed(3)} m/s
+                  </div>
+                </div>
+                <div className="bg-[#F8FAFC] border border-[#CBD5E1] px-2 py-1">
+                  <div className="text-[#64748B] font-sans text-[9.5px]">RMS |a| · Click-Jitter ±σv</div>
+                  <div className="font-bold text-[#B91C1C]">
+                    {officialSummary.rmsAccelMps2.toFixed(2)} m/s² ·{' '}
+                    {officialSummary.velocityJitterUncertaintyMps != null
+                      ? `±${officialSummary.velocityJitterUncertaintyMps.toFixed(3)} m/s`
+                      : 'N/A'}
+                  </div>
+                </div>
+              </div>
+
+              {sensorComparison && (
+                <div className="mb-2 bg-[#FAF5FF] border border-[#D8B4FE] px-2.5 py-1.5 font-mono tabular-nums text-[10.5px] flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-sans font-bold text-[#6B21A8]">
+                    Reference Sensor Agreement ({sensorComparison.sensorName} · CH: {sensorComparison.channel})
+                  </span>
+                  <div className="flex flex-wrap items-center gap-3 text-[#0F172A]">
+                    <span>RMSE: <strong className="text-[#7E22CE]">{sensorComparison.rmse.toFixed(4)} {sensorComparison.unit}</strong></span>
+                    <span>Max Abs Err: <strong>{sensorComparison.maxAbsError.toFixed(4)} {sensorComparison.unit}</strong></span>
+                    <span>Peak Lag: <strong>{sensorComparison.peakTimingLagMs >= 0 ? '+' : ''}{sensorComparison.peakTimingLagMs.toFixed(2)} ms</strong></span>
+                    <span>R²: <strong className="text-[#059669]">{sensorComparison.rSquared.toFixed(4)}</strong></span>
+                    <span>N={sensorComparison.overlapCount}</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="overflow-x-auto border border-[#CBD5E1]">
+                <table className="w-full text-left font-mono tabular-nums border-collapse text-[11px]">
+                  <thead className="bg-[#E2E8F0] border-b border-[#CBD5E1] text-[#0F172A] font-bold whitespace-nowrap">
+                    <tr>
+                      <th className="py-1.5 px-2 border-r border-[#CBD5E1]">Parameter</th>
+                      <th className="py-1.5 px-2 border-r border-[#CBD5E1] text-center">Unit</th>
+                      <th className="py-1.5 px-2 border-r border-[#CBD5E1] text-right">Initial (t₀)</th>
+                      <th className="py-1.5 px-2 border-r border-[#CBD5E1] text-right bg-[#EFF6FF] text-[#1D4ED8]">
+                        Mean
+                      </th>
+                      <th className="py-1.5 px-2 border-r border-[#CBD5E1] text-right">RMS</th>
+                      <th className="py-1.5 px-2 border-r border-[#CBD5E1] text-right">Min (@ t / F)</th>
+                      <th className="py-1.5 px-2 border-r border-[#CBD5E1] text-right bg-amber-50 text-[#B45309]">
+                        Peak (@ t / F)
+                      </th>
+                      <th className="py-1.5 px-2 border-r border-[#CBD5E1] text-right">Terminal</th>
+                      <th className="py-1.5 px-2 border-r border-[#CBD5E1] text-right">Net Δ</th>
+                      <th className="py-1.5 px-2 text-center">Basis</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E2E8F0] whitespace-nowrap">
+                    {officialSummary.rows.map((row, rIdx) => {
+                      const fmt = (v: number | null) =>
+                        v !== null && Number.isFinite(v) ? v.toFixed(row.decimals) : '—';
+                      return (
+                        <tr
+                          key={row.id}
+                          className={
+                            row.highlight
+                              ? 'bg-[#EFF6FF] font-semibold text-[#0F172A]'
+                              : rIdx % 2 === 0
+                              ? 'bg-white text-[#1E293B]'
+                              : 'bg-[#F8FAFC] text-[#1E293B]'
+                          }
+                        >
+                          <td className="py-1 px-2 border-r border-[#E2E8F0] font-sans font-semibold text-[#0F172A]">
+                            {row.label}
+                          </td>
+                          <td className="py-1 px-2 border-r border-[#E2E8F0] text-center text-[#64748B]">
+                            {row.unit}
+                          </td>
+                          <td className="py-1 px-2 border-r border-[#E2E8F0] text-right">
+                            {fmt(row.initial)}
+                          </td>
+                          <td className="py-1 px-2 border-r border-[#E2E8F0] text-right font-bold text-[#1D4ED8]">
+                            {fmt(row.mean)}
+                          </td>
+                          <td className="py-1 px-2 border-r border-[#E2E8F0] text-right text-[#334155]">
+                            {fmt(row.rms)}
+                          </td>
+                          <td className="py-1 px-2 border-r border-[#E2E8F0] text-right">
+                            {row.min !== null ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (row.minFrame !== null) onSelectFrame(row.minFrame);
+                                }}
+                                className="hover:underline cursor-pointer"
+                                title={
+                                  row.minFrame !== null
+                                    ? `Jump to Min frame F#${row.minFrame}`
+                                    : undefined
+                                }
+                              >
+                                <span>{fmt(row.min)}</span>
+                                {row.minTimeSec !== null && (
+                                  <span className="text-[9.5px] text-[#64748B] ml-1">
+                                    @{row.minTimeSec.toFixed(3)}s{row.minFrame !== null ? `/F${row.minFrame}` : ''}
+                                  </span>
+                                )}
+                              </button>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                          <td className="py-1 px-2 border-r border-[#E2E8F0] text-right font-bold text-[#B45309]">
+                            {row.peak !== null ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (row.peakFrame !== null) onSelectFrame(row.peakFrame);
+                                }}
+                                className="hover:underline cursor-pointer"
+                                title={
+                                  row.peakFrame !== null
+                                    ? `Jump to Peak frame F#${row.peakFrame}`
+                                    : undefined
+                                }
+                              >
+                                <span>{fmt(row.peak)}</span>
+                                {row.peakTimeSec !== null && (
+                                  <span className="text-[9.5px] text-[#64748B] font-normal ml-1">
+                                    @{row.peakTimeSec.toFixed(3)}s{row.peakFrame !== null ? `/F${row.peakFrame}` : ''}
+                                  </span>
+                                )}
+                              </button>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                          <td className="py-1 px-2 border-r border-[#E2E8F0] text-right">
+                            {fmt(row.terminal)}
+                          </td>
+                          <td className="py-1 px-2 border-r border-[#E2E8F0] text-right text-[#334155]">
+                            {fmt(row.netDelta)}
+                          </td>
+                          <td className="py-1 px-2 text-center text-[10px] text-[#475569]">
+                            {row.basis}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Table B: Official Drop-Test & Ballistic Performance Metrics */}
+            <div>
+              <div className="font-bold text-[#0F172A] text-[11px] border-b border-[#CBD5E1] pb-1 mb-1.5">
+                Drop-Test &amp; Trajectory Flight-Test Metrics (Synchronized 1:1 with Exported PDF)
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-1 border border-[#CBD5E1] bg-[#F8FAFC] p-2 font-mono tabular-nums text-[10.5px]">
+                <div className="flex justify-between border-b border-[#E2E8F0] py-0.5">
+                  <span className="font-sans text-[#475569]">Observation Window / Samples</span>
+                  <strong className="text-[#0F172A]">
+                    {officialSummary.durationSec.toFixed(4)} s ({officialSummary.validCount} valid / {officialSummary.totalCount} total)
+                  </strong>
+                </div>
+                <div className="flex justify-between border-b border-[#E2E8F0] py-0.5">
+                  <span className="font-sans text-[#475569]">Vertical Drop ({officialSummary.gravityAxis}) · Horizontal Drift</span>
+                  <strong className="text-[#0F172A]">
+                    {officialSummary.dropHeightM.toFixed(4)} m · {officialSummary.horizontalDriftM.toFixed(4)} m
+                  </strong>
+                </div>
+                <div className="flex justify-between border-b border-[#E2E8F0] py-0.5">
+                  <span className="font-sans text-[#475569]">Net Displacement |Δr| vs. Path L(t)</span>
+                  <strong className="text-[#0F172A]">
+                    {officialSummary.netDisplacementM.toFixed(4)} m / {officialSummary.pathLengthM.toFixed(4)} m
+                  </strong>
+                </div>
+                <div className="flex justify-between border-b border-[#E2E8F0] py-0.5">
+                  <span className="font-sans text-[#475569]">Mean Resultant Velocity (Overall)</span>
+                  <strong className="text-[#1D4ED8]">{officialSummary.meanSpeedMps.toFixed(3)} m/s</strong>
+                </div>
+                <div className="flex justify-between border-b border-[#E2E8F0] py-0.5">
+                  <span className="font-sans text-[#475569]">Release |v₀| → Terminal |v_end|</span>
+                  <strong className="text-[#0F172A]">
+                    {officialSummary.releaseSpeedMps.toFixed(3)} → {officialSummary.terminalSpeedMps.toFixed(3)} m/s
+                  </strong>
+                </div>
+                <div className="flex justify-between border-b border-[#E2E8F0] py-0.5">
+                  <span className="font-sans text-[#475569]">Mean Vertical Accel vs. 1g</span>
+                  <strong className="text-[#0F172A]">
+                    {officialSummary.meanVerticalAccelMps2.toFixed(3)} m/s² (Δ = {(Math.abs(officialSummary.meanVerticalAccelMps2) - 9.80665).toFixed(3)} m/s²)
+                  </strong>
+                </div>
+                <div className="flex justify-between border-b border-[#E2E8F0] py-0.5 md:border-b-0">
+                  <span className="font-sans text-[#475569]">Peak Acceleration / G-Load / Mach</span>
+                  <strong className="text-[#B91C1C]">
+                    {officialSummary.peakAccelMps2.toFixed(2)} m/s² ({officialSummary.peakGForce.toFixed(2)} g · M {officialSummary.peakMach.toFixed(4)})
+                  </strong>
+                </div>
+                <div className="flex justify-between py-0.5">
+                  <span className="font-sans text-[#475569]">Terminal KE / Gravitational ΔPE (m={officialSummary.massKg.toFixed(2)} kg)</span>
+                  <strong className="text-[#0F172A]">
+                    {officialSummary.terminalKeJ.toFixed(2)} J / {officialSummary.deltaPeJ.toFixed(2)} J
+                  </strong>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : steps.length > 0 ? (
           <table className="w-full text-left font-mono border-collapse text-[11px]">
             <thead className="bg-[#E2E8F0] sticky top-0 z-10 border-b border-[#CBD5E1] text-[#1E293B] font-bold select-none whitespace-nowrap">
               {viewMode === 'defense' ? (
@@ -955,10 +1466,20 @@ export const TableView: React.FC<TableViewProps> = ({
                   <th className="py-1.5 px-2 border-r border-[#CBD5E1] bg-[#EFF6FF] text-[#1D4ED8]">
                     {timeHeader}
                   </th>
-                  <th className="py-1.5 px-2 border-r border-[#CBD5E1]">x (m)</th>
-                  <th className="py-1.5 px-2 border-r border-[#CBD5E1]">y (m)</th>
-                  {hasZ && <th className="py-1.5 px-2 border-r border-[#CBD5E1]">z (m)</th>}
-                  <th className="py-1.5 px-2 border-r border-[#CBD5E1]">Slant R (m)</th>
+                  <th className="py-1.5 px-2 border-r border-[#CBD5E1]">
+                    {relativeToOrigin ? 'Δx (m)' : 'x (m)'}
+                  </th>
+                  <th className="py-1.5 px-2 border-r border-[#CBD5E1]">
+                    {relativeToOrigin ? 'Δy (m)' : 'y (m)'}
+                  </th>
+                  {hasZ && (
+                    <th className="py-1.5 px-2 border-r border-[#CBD5E1]">
+                      {relativeToOrigin ? 'Δz (m)' : 'z (m)'}
+                    </th>
+                  )}
+                  <th className="py-1.5 px-2 border-r border-[#CBD5E1]">
+                    {relativeToOrigin ? '|Δr| (m)' : 'Slant R (m)'}
+                  </th>
                   <th className="py-1.5 px-2 border-r border-[#CBD5E1]">Azimuth (°)</th>
                   <th className="py-1.5 px-2 border-r border-[#CBD5E1]">Elevation (°)</th>
                   <th className="py-1.5 px-2 border-r border-[#CBD5E1] bg-amber-50 text-[#B45309]">
@@ -997,9 +1518,17 @@ export const TableView: React.FC<TableViewProps> = ({
                   <th className="py-1.5 px-2 border-r border-[#CBD5E1] bg-[#EFF6FF] text-[#1D4ED8]">
                     {timeHeader}
                   </th>
-                  <th className="py-1.5 px-2 border-r border-[#CBD5E1]">x (m)</th>
-                  <th className="py-1.5 px-2 border-r border-[#CBD5E1]">y (m)</th>
-                  {hasZ && <th className="py-1.5 px-2 border-r border-[#CBD5E1]">z (m)</th>}
+                  <th className="py-1.5 px-2 border-r border-[#CBD5E1]">
+                    {relativeToOrigin ? 'Δx (m)' : 'x (m)'}
+                  </th>
+                  <th className="py-1.5 px-2 border-r border-[#CBD5E1]">
+                    {relativeToOrigin ? 'Δy (m)' : 'y (m)'}
+                  </th>
+                  {hasZ && (
+                    <th className="py-1.5 px-2 border-r border-[#CBD5E1]">
+                      {relativeToOrigin ? 'Δz (m)' : 'z (m)'}
+                    </th>
+                  )}
                   {hasZ && (
                     <th
                       className="py-1.5 px-2 border-r border-[#CBD5E1] bg-[#F8FAFC] text-[#334155]"
@@ -1041,12 +1570,14 @@ export const TableView: React.FC<TableViewProps> = ({
               {steps.map((s, idx) => {
                 const rowStepKey = getStepUniqueKey(s, idx);
                 const matchesCurrentFrame = (s.sourceCam1Frame ?? s.frame) === currentFrame || s.frame === currentFrame;
-                const isActive =
-                  selectedStepKey && steps.some((st, stIdx) => getStepUniqueKey(st, stIdx) === selectedStepKey && ((st.sourceCam1Frame ?? st.frame) === currentFrame || st.frame === currentFrame))
-                    ? rowStepKey === selectedStepKey
-                    : matchesCurrentFrame;
+                const isActive = hasSelectedKeyAtCurrentFrame
+                  ? rowStepKey === selectedStepKey
+                  : matchesCurrentFrame;
                 const isRejected = Boolean(s.rejected);
-                const isOccluded = s.valid === false;
+                const isOccluded =
+                  s.valid === false ||
+                  s.tracking?.status === 'occluded' ||
+                  s.tracking?.status === 'failed';
                 const isInvalidStep =
                   isRejected || isOccluded || !Number.isFinite(s.x) || !Number.isFinite(s.y);
                 const isInterpolatedAny = Boolean(s.isInterpolatedCam1 || s.isInterpolatedCam2);
@@ -1066,38 +1597,39 @@ export const TableView: React.FC<TableViewProps> = ({
                     ? Math.abs(norm)
                     : norm;
                 };
-                const xDisp = isInvalidStep ? null : applyCellRule(s.x, 'x');
-                const yDisp = isInvalidStep ? null : applyCellRule(s.y, 'y');
+                const snapRow = activeSnapshot?.rows[idx];
+                const rawEventT = snapRow ? snapRow.rawTimeSec : getStepEventTime(s);
+                const dispTimeSec = snapRow ? snapRow.displayTimeSec : useRelativeTime ? rawEventT - t0 : rawEventT;
+                const xDisp = isInvalidStep ? null : snapRow ? snapRow.xDisplay : applyCellRule(relativeToOrigin ? s.x - x0 : s.x, 'x');
+                const yDisp = isInvalidStep ? null : snapRow ? snapRow.yDisplay : applyCellRule(relativeToOrigin ? s.y - y0 : s.y, 'y');
                 const zDisp =
-                  isInvalidStep ||
-                  (isMonocularOnly && (s.z === undefined || s.z === null)) ||
-                  s.z === undefined ||
-                  s.z === null ||
-                  !Number.isFinite(s.z)
+                  isInvalidStep || isMonocularOnly
                     ? null
-                    : applyCellRule(s.z, 'z');
+                    : snapRow
+                    ? snapRow.zDisplay
+                    : s.z !== undefined && s.z !== null && Number.isFinite(s.z)
+                    ? applyCellRule(relativeToOrigin ? s.z - z0 : s.z, 'z')
+                    : null;
                 const slantR = isInvalidStep
                   ? null
-                  : s.slantRange !== null && s.slantRange !== undefined && Number.isFinite(s.slantRange)
-                  ? s.slantRange
-                  : Math.hypot(s.x, s.y, zDisp !== null ? (s.z ?? 0) : 0);
+                  : snapRow
+                  ? relativeToOrigin
+                    ? snapRow.displacementMag
+                    : Math.hypot(snapRow.xGlobal, snapRow.yGlobal, snapRow.zGlobal ?? 0)
+                  : relativeToOrigin
+                  ? Math.hypot(s.x - x0, s.y - y0, (s.z ?? 0) - z0)
+                  : s.slantRange ?? Math.hypot(s.x, s.y, s.z ?? 0);
                 const azimDisp = isInvalidStep ? null : applyCellRule(s.yaw ?? s.azimuthDeg, 'yaw');
                 const elevDisp = isInvalidStep ? null : applyCellRule(s.pitch ?? s.elevationDeg, 'pitch');
-                const vxDisp = isInvalidStep ? null : applyCellRule(s.vx, 'vx');
-                const vyDisp = isInvalidStep ? null : applyCellRule(s.vy, 'vy');
-                const vzDisp = isInvalidStep || isMonocularOnly ? null : applyCellRule(s.vz, 'vz');
-                const axDisp = isInvalidStep ? null : applyCellRule(s.ax, 'ax');
-                const ayDisp = isInvalidStep ? null : applyCellRule(s.ay, 'ay');
-                const vDisp = !isInvalidStep && s.v !== null && s.v !== undefined && Number.isFinite(s.v) ? s.v : null;
-                const machDisp =
-                  !isInvalidStep && s.machNumber !== null && s.machNumber !== undefined && Number.isFinite(s.machNumber)
-                    ? s.machNumber
-                    : null;
-                const gDisp =
-                  !isInvalidStep && s.gForce !== null && s.gForce !== undefined && Number.isFinite(s.gForce)
-                    ? s.gForce
-                    : null;
-                const aDisp = !isInvalidStep && s.a !== null && s.a !== undefined && Number.isFinite(s.a) ? s.a : null;
+                const vxDisp = isInvalidStep ? null : snapRow ? snapRow.vx : applyCellRule(s.vx, 'vx');
+                const vyDisp = isInvalidStep ? null : snapRow ? snapRow.vy : applyCellRule(s.vy, 'vy');
+                const vzDisp = isInvalidStep || isMonocularOnly ? null : snapRow ? snapRow.vz : applyCellRule(s.vz, 'vz');
+                const axDisp = isInvalidStep ? null : snapRow ? snapRow.ax : applyCellRule(s.ax, 'ax');
+                const ayDisp = isInvalidStep ? null : snapRow ? snapRow.ay : applyCellRule(s.ay, 'ay');
+                const vDisp = !isInvalidStep ? (snapRow ? snapRow.speed : s.v ?? null) : null;
+                const machDisp = !isInvalidStep ? (snapRow ? snapRow.mach : s.machNumber ?? null) : null;
+                const gDisp = !isInvalidStep ? (snapRow ? snapRow.gForce : s.gForce ?? null) : null;
+                const aDisp = !isInvalidStep ? (snapRow ? snapRow.accelMag : s.a ?? null) : null;
                 const hasDualSourceFrames =
                   analysisMode === '3D' &&
                   (s.sourceCam1Frame !== undefined || s.sourceCam2Frame !== undefined);
@@ -1202,7 +1734,7 @@ export const TableView: React.FC<TableViewProps> = ({
                       )}
                     </td>
                     <td className="py-1 px-2 border-r border-[#cccccc] font-semibold">
-                      {Number.isFinite(s.eventTimeSec ?? s.time) ? formatStepTime(s.eventTimeSec ?? s.time) : '—'}
+                      {Number.isFinite(dispTimeSec) ? formatStepTime(dispTimeSec) : '—'}
                     </td>
                     <td className="py-1 px-2 border-r border-[#cccccc] font-medium">
                       {xDisp !== null ? xDisp.toFixed(4) : '—'}
@@ -1381,4 +1913,5 @@ export const TableView: React.FC<TableViewProps> = ({
       </div>
     </div>
   );
-};
+});
+TableView.displayName = 'TableView';

@@ -21,6 +21,8 @@ import {
   MetrologyBudgetSource,
   PointStep,
   ProvenanceHashRecord,
+  ReferenceSensorCsvDataset,
+  TestProfileId,
   Track,
   TriangulationConfig,
 } from '../types';
@@ -51,8 +53,10 @@ import {
   DEFAULT_GRAPH_CONFIG,
   deriveSixChannelSeries,
   formatSignMatrixSummary,
+  resolveReleaseBoundaryMode,
 } from './sixChannelGraphing';
 import { computeStereoTimeWindow, normalizeStereoSyncConfig, resolveEffectiveClipCam2 } from './stereoSync';
+import { buildTelemetrySnapshot, TelemetryRunSnapshot } from './telemetrySnapshot';
 import { computeTrackSummary, ReportKinematicsSummary } from './generatePdfReport';
 
 export type ReportSnapshotKind =
@@ -131,20 +135,145 @@ export interface ReportTestArticleInfo {
 }
 
 export type ReportGraphPresetId =
-  | 'trajectory-yx'
+  | 'net-displacement-time'
+  | 'distance-vs-displacement'
+  | 'drop-depth-time'
   | 'position-xyz-time'
   | 'speed-time'
   | 'velocity-components-time'
   | 'accel-gforce-time'
   | 'accel-components-time'
-  | 'energy-mach-time'
+  | 'gload-components-time'
+  | 'speed-vs-drop'
+  | 'trajectory-yx'
   | 'mach-flightpath-time'
+  | 'energy-mach-time'
   | 'path-slant-time'
+  | 'sensor-overlay-time'
+  | 'sensor-residual-time'
   | 'attitude-rpy-time'
   | 'angular-rates-time'
   | 'angular-accel-time'
   | 'reproj-uncertainty-time'
   | 'clearance-time';
+
+export type CustomReportAxisChannel =
+  | 't'
+  | 'dx'
+  | 'dy'
+  | 'dz'
+  | 'x'
+  | 'y'
+  | 'z'
+  | 'dropDepth'
+  | 'horizontalDrift'
+  | 'displacementMag'
+  | 'pathLength'
+  | 'vx'
+  | 'vy'
+  | 'vz'
+  | 'speed'
+  | 'ax'
+  | 'ay'
+  | 'az'
+  | 'accelMag'
+  | 'gx'
+  | 'gy'
+  | 'gz'
+  | 'gForce'
+  | 'flightPathAngleDeg'
+  | 'headingAngleDeg'
+  | 'mach'
+  | 'kineticEnergy'
+  | 'potentialEnergy'
+  | 'totalEnergy'
+  | 'sensorResidual'
+  | 'roll'
+  | 'pitch'
+  | 'yaw'
+  | 'reprojectionRMSE'
+  | 'clearanceM';
+
+export interface CustomReportGraphSpec {
+  id: string;
+  /** Independent (horizontal) axis channel — defaults to elapsed time 't', or any kinematic channel */
+  xChannel: CustomReportAxisChannel;
+  /** One or more dependent (vertical) channels plotted together (e.g. ['dx'] for ΔX vs t alone, or ['dx', 'dz']) */
+  yChannels: CustomReportAxisChannel[];
+  /** Optional custom title; auto-generated from selected axes & active coordinate convention when blank */
+  title?: string;
+  /** Optional faint raw unfiltered overlay (applies when plotting single Y channel vs time) */
+  showRawOverlay?: boolean;
+  /** Optional vacuum free-fall reference (½gt² on dropDepth vs t; √(2gh) on speed vs dropDepth/pathLength) */
+  showTheoreticalRef?: boolean;
+  /** Whether this custom graph is checked for auto-inclusion on PDF export */
+  enabled?: boolean;
+  /** Optional layout override */
+  layout?: ReportSnapshotLayout;
+}
+
+/**
+ * Returns the default checked report graph presets for a given Test Profile.
+ * Automatically appends Optical-vs-Sensor overlay & residual plots when a Reference Sensor CSV is active.
+ */
+export function getDefaultReportGraphsForProfile(
+  profile: TestProfileId,
+  analysisMode: AnalysisMode,
+  hasReferenceSensor: boolean = false
+): ReportGraphPresetId[] {
+  const base: ReportGraphPresetId[] =
+    profile === 'drop_test'
+      ? [
+          'net-displacement-time',
+          'distance-vs-displacement',
+          'drop-depth-time',
+          'speed-time',
+          'velocity-components-time',
+          'accel-gforce-time',
+          'accel-components-time',
+          'gload-components-time',
+          'speed-vs-drop',
+          'trajectory-yx',
+        ]
+      : profile === 'ballistic'
+        ? [
+            'trajectory-yx',
+            'net-displacement-time',
+            'distance-vs-displacement',
+            'speed-time',
+            'velocity-components-time',
+            'accel-gforce-time',
+            'accel-components-time',
+            'gload-components-time',
+            'mach-flightpath-time',
+            'energy-mach-time',
+          ]
+        : [
+            'net-displacement-time',
+            'distance-vs-displacement',
+            'drop-depth-time',
+            'speed-time',
+            'velocity-components-time',
+            'accel-gforce-time',
+            'accel-components-time',
+            'gload-components-time',
+            'trajectory-yx',
+            ...(analysisMode === '6DOF'
+              ? ([
+                  'attitude-rpy-time',
+                  'angular-rates-time',
+                  'angular-accel-time',
+                  'clearance-time',
+                ] as ReportGraphPresetId[])
+              : []),
+          ];
+
+  if (hasReferenceSensor) {
+    if (!base.includes('sensor-overlay-time')) base.push('sensor-overlay-time');
+    if (!base.includes('sensor-residual-time')) base.push('sensor-residual-time');
+  }
+  return base;
+}
 
 export type Spatial3DViewPreset =
   | 'isometric'
@@ -276,12 +405,20 @@ export interface ReportNarrativePackage {
   section3RotationalBudgetRows: string[][] | null;
   section4KinematicsParagraph: string;
   section4SummaryRows: string[][];
+  /** Official Engineering Test Data Sheet: Test Conditions & Metrological Traceability Box */
+  section4TestConditionsRows: [string, string][];
+  /** Official Engineering Test Data Sheet: 10-column Consolidated Parameter Summary */
+  section4OfficialParameterRows: string[][];
+  /** Optional Reference Sensor vs Optical Telemetry Agreement summary rows */
+  section4SensorAgreementRows: [string, string][] | null;
   section4DropTestRows: string[][];
   section4SixDofParagraph: string | null;
   section4SixDofRows: string[][] | null;
   section4ClearanceEnvelopeRows: string[][] | null;
   section4MultiTrackRows: string[][] | null;
   section4PlotInterpretation: string;
+  /** Canonical Single-Source-of-Truth snapshot used across UI, CSV, and PDF */
+  telemetrySnapshot: TelemetryRunSnapshot | null;
   /** Local Cramer (1993) speed of sound (m/s) used for all Mach calculations */
   soundSpeedMps: number;
   /** Active versioned metrology standards profile identifier */
@@ -411,6 +548,7 @@ export function resolveStepEventTimeSec(s: PointStep): number {
 export function isValidKinematicsStep(s: PointStep): boolean {
   if (!s) return false;
   if (s.rejected === true || s.valid === false) return false;
+  if (s.tracking?.status === 'occluded' || s.tracking?.status === 'failed') return false;
   return Number.isFinite(s.x) && Number.isFinite(s.y);
 }
 
@@ -823,8 +961,18 @@ export function selectTelemetryTableRows(params: {
   sampleStride?: number;
   errorReport?: AnalysisErrorReport | null;
   analysisMode?: AnalysisMode;
+  referenceFrameT0?: number;
+  releaseRestActive?: boolean;
 }): SelectedTelemetryRow[] {
-  const { steps, mode, sampleStride = 5, errorReport, analysisMode = '2D' } = params;
+  const {
+    steps,
+    mode,
+    sampleStride = 5,
+    errorReport,
+    analysisMode = '2D',
+    referenceFrameT0,
+    releaseRestActive = false,
+  } = params;
   if (!steps || steps.length === 0) return [];
 
   // Map frame -> error metrics
@@ -844,6 +992,12 @@ export function selectTelemetryTableRows(params: {
     markerMap.set(idx, arr);
   };
 
+  if (referenceFrameT0 !== undefined) {
+    const t0Idx = steps.findIndex((s) => s.frame === referenceFrameT0);
+    if (t0Idx >= 0) {
+      addMarker(t0Idx, releaseRestActive ? 'T0/REST' : 'T0');
+    }
+  }
   addMarker(0, 'START');
   if (steps.length > 1) addMarker(steps.length - 1, 'END');
 
@@ -963,6 +1117,8 @@ export function buildReportNarrativePackage(params: {
   ambientEnvironment?: AmbientRangeEnvironment | null;
   provenanceHashes?: ProvenanceHashRecord | null;
   auditTrail?: AuditTrailEntry[] | null;
+  referenceSensor?: ReferenceSensorCsvDataset | null;
+  telemetrySnapshot?: TelemetryRunSnapshot | null;
 }): ReportNarrativePackage {
   const {
     track,
@@ -982,6 +1138,8 @@ export function buildReportNarrativePackage(params: {
     ambientEnvironment,
     provenanceHashes,
     auditTrail,
+    referenceSensor,
+    telemetrySnapshot: providedSnapshot,
   } = params;
 
   const activeProfile = metrologyProfile ?? NABL141_DEFAULT_PROFILE;
@@ -995,16 +1153,39 @@ export function buildReportNarrativePackage(params: {
     : null;
 
   const is3D = analysisMode === '3D' || analysisMode === '6DOF';
-  const steps = track?.steps || [];
-  const validSteps = steps.filter(isValidKinematicsStep);
   const fps = Math.max(0.001, clip?.fps || 30);
+
+  // Single Source of Truth: compute (or reuse) deterministic TelemetryRunSnapshot ONCE
+  const telemetrySnapshot =
+    providedSnapshot && track && providedSnapshot.trackId === track.id
+      ? providedSnapshot
+      : buildTelemetrySnapshot({
+          track,
+          graphConfig,
+          analysisMode,
+          clip,
+          calibration,
+          soundSpeedMps: localSoundSpeedMps,
+          referenceSensor: referenceSensor ?? null,
+        });
+
+  const rawTrackSteps = track?.steps || [];
+  const steps = telemetrySnapshot ? telemetrySnapshot.activeSteps : rawTrackSteps;
+  const effectiveTrack: Track = telemetrySnapshot ? { ...track, steps } : track;
+  const validSteps = steps.filter(isValidKinematicsStep);
 
   const resolvedGravity = resolvePhysicalGravityAxis({
     analysisMode,
     triangulation,
     coordConvention: graphConfig.coordConvention,
   });
-  const summary = computeTrackSummary(track, fps, is3D, resolvedGravity.axis, localSoundSpeedMps);
+  const summary = computeTrackSummary(
+    effectiveTrack,
+    fps,
+    is3D,
+    resolvedGravity.axis,
+    localSoundSpeedMps
+  );
 
   const is3DOrthogonalNoDlt =
     analysisMode === '3D' &&
@@ -1224,12 +1405,20 @@ export function buildReportNarrativePackage(params: {
   section2ConfigRows.push(
     ['Metrology Standards Profile', `${activeProfile.profileId} (${activeProfile.displayName}, v${activeProfile.version})`],
     ['Signal Conditioning Filter', filterDesc],
-    ['Active Physical Gravity Axis', resolvedGravity.label],
+    ['Active Physical Gravity Axis', telemetrySnapshot ? `Axis ${telemetrySnapshot.coordinateConvention.verticalAxis} (${telemetrySnapshot.coordinateConvention.positiveDown ? '+Down' : '+Up'})` : resolvedGravity.label],
     [
       'Coordinate & Sign Convention',
-      analysisMode === '6DOF'
-        ? `${graphConfig.coordConvention || 'NED_Z_DOWN'} | Ref Frame: ${graphConfig.referenceFrameMode || 'M_wrt_L'} | ${signSummary}`
-        : `${graphConfig.coordConvention || 'ENU_Z_UP'} | ${signSummary}`,
+      telemetrySnapshot
+        ? `${telemetrySnapshot.coordinateConvention.label}${analysisMode === '6DOF' ? ` | Ref Frame: ${graphConfig.referenceFrameMode || 'M_wrt_L'}` : ''}`
+        : analysisMode === '6DOF'
+          ? `${graphConfig.coordConvention || 'NED_Z_DOWN'} | Ref Frame: ${graphConfig.referenceFrameMode || 'M_wrt_L'} | ${signSummary}`
+          : `${graphConfig.coordConvention || 'ENU_Z_UP'} | ${signSummary}`,
+    ],
+    [
+      'Acceleration Reference Frame',
+      telemetrySnapshot?.accelFrameMode === 'specific_force_imu'
+        ? 'Onboard IMU Specific Force (a - g_vec; ~0g in free-fall, +/-1g at rest)'
+        : 'Inertial Kinematic Acceleration (true a; 0g at rest, +/-1g in free-fall)',
     ],
     [
       'Local Speed of Sound a(T, P, RH)',
@@ -1280,10 +1469,16 @@ export function buildReportNarrativePackage(params: {
     const worldLen = calibration.worldLength ?? calibration.realLength ?? 1.0;
     const ppm = calibration.pixelsPerMeter ?? calibration.scale ?? 1.0;
     const axisAngle = axes.angle ?? 0;
+    const ax = calibration.pointA?.x ?? calibration.x1 ?? 0;
+    const ay = calibration.pointA?.y ?? calibration.y1 ?? 0;
+    const bx = calibration.pointB?.x ?? calibration.x2 ?? worldLen * ppm;
+    const by = calibration.pointB?.y ?? calibration.y2 ?? 0;
+    const ox = axes.origin?.x ?? 0;
+    const oy = axes.origin?.y ?? 0;
     section3CalibrationParagraph = `Planar metric calibration was established using a ${worldLen.toFixed(4)} m reference scale stick spanning ${Math.hypot(
-      calibration.pointB.x - calibration.pointA.x,
-      calibration.pointB.y - calibration.pointA.y
-    ).toFixed(2)} pixels (${ppm.toFixed(2)} px/m). The Cartesian coordinate origin was placed at (${axes.origin.x.toFixed(1)}, ${axes.origin.y.toFixed(1)}) px with an axis tilt angle of ${axisAngle.toFixed(2)} deg.${
+      bx - ax,
+      by - ay
+    ).toFixed(2)} pixels (${ppm.toFixed(2)} px/m). The Cartesian coordinate origin was placed at (${ox.toFixed(1)}, ${oy.toFixed(1)}) px with an axis tilt angle of ${axisAngle.toFixed(2)} deg.${
       errorReport.lensDistortionNotice ? ` ${errorReport.lensDistortionNotice}` : ' Brown-Conrady radial lens distortion correction was active (u_dist = 0).'
     }`;
   }
@@ -1380,6 +1575,97 @@ export function buildReportNarrativePackage(params: {
   // ---------------- SECTION 4.0: QUANTITATIVE MOTION & KINEMATIC ANALYSIS ----------------
   const section4SummaryRows: string[][] = [];
   const section4DropTestRows: string[][] = [];
+  const section4TestConditionsRows: [string, string][] = [];
+  const section4OfficialParameterRows: string[][] = [];
+  let section4SensorAgreementRows: [string, string][] | null = null;
+
+  if (telemetrySnapshot) {
+    const snapSummary = telemetrySnapshot.summary;
+    const scaleLine =
+      is3D && errorReport.meanReprojResidualPx !== null
+        ? `3D DLT Mean Reproj RMS = ${errorReport.meanReprojResidualPx.toFixed(3)} px`
+        : telemetrySnapshot.mmPerPixel !== null
+        ? `${telemetrySnapshot.mmPerPixel.toFixed(4)} mm/px (${(calibration.pixelsPerMeter || calibration.scale || 1).toFixed(2)} px/m)`
+        : `${(calibration.pixelsPerMeter || calibration.scale || 1).toFixed(2)} px/m`;
+
+    const provDigest =
+      provenanceHashes?.projectCanonicalSha256 ?? provenanceHashes?.cam1VideoSha256 ?? null;
+
+    section4TestConditionsRows.push(
+      [
+        'Observation Window (t0 -> t_end)',
+        `F#${snapSummary.t0Frame} (${snapSummary.t0TimeSec.toFixed(4)} s) -> F#${snapSummary.tEndFrame} (${snapSummary.tEndTimeSec.toFixed(4)} s) | dt = ${snapSummary.durationSec.toFixed(4)} s | N = ${snapSummary.validCount}/${snapSummary.totalCount}`,
+      ],
+      [
+        'Frame Rate & Spatial Calibration',
+        `${telemetrySnapshot.fps.toLocaleString()} fps | ${scaleLine}`,
+      ],
+      [
+        'Origin Tare & Time Base',
+        `${telemetrySnapshot.originTareActive ? `ON (t0 = F#${telemetrySnapshot.origin.frame0}, global x0=${telemetrySnapshot.origin.x0.toFixed(3)} m, y0=${telemetrySnapshot.origin.y0.toFixed(3)} m)` : 'OFF (Global World Axes)'} | ${telemetrySnapshot.relativeTimeActive ? 'Relative dt = t - t0' : 'Absolute Physical Time t'}`,
+      ],
+      [
+        'Release Boundary Condition',
+        telemetrySnapshot.releaseMode === 'rest_clamped'
+          ? 'Rest-Clamped v(t0) = 0.000 m/s (Constrained Quadratic Fit; Spike-Free a(t0), a(t1))'
+          : `Free (2nd-Order Forward/Central/Backward Lagrange${snapSummary.velocityJitterUncertaintyMps !== null ? `; click-jitter +/-${snapSummary.velocityJitterUncertaintyMps.toFixed(3)} m/s` : ''})`,
+      ],
+      [
+        'Signal Conditioning & Nyquist Status',
+        `${telemetrySnapshot.filter.basisLabel} | fs/2 = ${telemetrySnapshot.filter.nyquistHz.toFixed(1)} Hz (${telemetrySnapshot.filter.nyquistWarning ? `CLAMPED: ${telemetrySnapshot.filter.nyquistWarning}` : 'PASS'})`,
+      ],
+      [
+        'Coordinate / Sign Convention',
+        `${telemetrySnapshot.coordConvention} | ${formatSignMatrixSummary(telemetrySnapshot.coordConvention, graphConfig.channelSignConfig)}`,
+      ],
+      [
+        'Snapshot Determinism & Provenance',
+        `Snapshot ID: ${telemetrySnapshot.snapshotHash}${provDigest ? ` | SHA-256: ${formatShortDigest(provDigest)}` : ''}`,
+      ]
+    );
+
+    const fmtNum = (val: number | null | undefined, digits: number): string =>
+      val !== null && val !== undefined && Number.isFinite(val) ? val.toFixed(digits) : '--';
+    const fmtAt = (
+      val: number | null | undefined,
+      digits: number,
+      tSec: number | null,
+      frame: number | null
+    ): string => {
+      if (val === null || val === undefined || !Number.isFinite(val)) return '--';
+      const suffix =
+        tSec !== null && frame !== null ? ` (${tSec.toFixed(3)}s/F${frame})` : '';
+      return `${val.toFixed(digits)}${suffix}`;
+    };
+
+    for (const row of snapSummary.rows) {
+      section4OfficialParameterRows.push([
+        row.label,
+        row.unit,
+        fmtNum(row.initial, row.decimals),
+        fmtNum(row.mean, row.decimals),
+        fmtNum(row.rms, row.decimals),
+        fmtAt(row.min, row.decimals, row.minTimeSec, row.minFrame),
+        fmtAt(row.peak, row.decimals, row.peakTimeSec, row.peakFrame),
+        fmtNum(row.terminal, row.decimals),
+        fmtNum(row.netDelta, row.decimals),
+        row.basis,
+      ]);
+    }
+
+    if (telemetrySnapshot.sensorComparison) {
+      const sc = telemetrySnapshot.sensorComparison;
+      section4SensorAgreementRows = [
+        ['Reference Sensor Dataset', `${sc.sensorName} (Channel: ${sc.channel}, ${sc.unit || 'SI'})`],
+        ['Overlap Samples & Time Offset', `${sc.overlapCount} aligned points | Shift = ${sc.timeOffsetSec >= 0 ? '+' : ''}${(sc.timeOffsetSec * 1000).toFixed(2)} ms`],
+        ['Root-Mean-Square Error (RMSE)', `${sc.rmse.toFixed(4)} ${sc.unit || ''}`.trim()],
+        ['Maximum Absolute Discrepancy', `${sc.maxAbsError.toFixed(4)} ${sc.unit || ''} (Opt Peak ${sc.opticalPeakValue.toFixed(3)} vs Ref ${sc.sensorPeakValue.toFixed(3)})`.trim()],
+        ['Peak Timing Lag (Optical - Sensor)', `${sc.peakTimingLagMs >= 0 ? '+' : ''}${sc.peakTimingLagMs.toFixed(2)} ms`],
+        ['Coefficient of Determination (R^2)', Number.isFinite(sc.rSquared) ? sc.rSquared.toFixed(5) : '-- (constant reference)'],
+      ];
+    }
+  }
+
   const finiteStats = (vals: number[], digits: number, finalVal?: number | null): [string, string, string, string] => {
     const clean = vals.filter((v) => Number.isFinite(v));
     if (clean.length === 0) return ['--', '--', '--', '--'];
@@ -1395,55 +1681,61 @@ export function buildReportNarrativePackage(params: {
     const lastValid = validSteps[validSteps.length - 1];
     const massKg = Number.isFinite(track.mass) && track.mass > 0 ? track.mass : 1.0;
 
-    const xs = validSteps.map((s) => s.x);
-    const ys = validSteps.map((s) => s.y);
-    const zs = validSteps
-      .filter((s) => !s.isMonocularOnly && s.z !== undefined && Number.isFinite(s.z))
-      .map((s) => s.z as number);
+    const snapRows = telemetrySnapshot?.validRows ?? [];
+    const snapSummary = telemetrySnapshot?.summary ?? null;
+    const relativeToOrigin = telemetrySnapshot ? telemetrySnapshot.originTareActive : (graphConfig.relativeToOrigin ?? true);
+    const tareFrame0 = telemetrySnapshot ? telemetrySnapshot.origin.frame0 : firstValid.frame;
+    const xs = snapRows.length > 0 ? snapRows.map((r) => r.xDisplay) : validSteps.map((s) => (relativeToOrigin ? s.x - firstValid.x : s.x));
+    const ys = snapRows.length > 0 ? snapRows.map((r) => r.yDisplay) : validSteps.map((s) => (relativeToOrigin ? s.y - firstValid.y : s.y));
+    const zs =
+      snapRows.length > 0
+        ? snapRows.map((r) => r.zDisplay).filter((v): v is number => v !== null && Number.isFinite(v))
+        : validSteps
+            .filter((s) => !s.isMonocularOnly && s.z !== undefined && Number.isFinite(s.z))
+            .map((s) => (relativeToOrigin ? (s.z as number) - (firstValid.z ?? 0) : (s.z as number)));
 
-    const vxs = validSteps.map((s) => s.vx).filter((v): v is number => v !== undefined && Number.isFinite(v));
-    const vys = validSteps.map((s) => s.vy).filter((v): v is number => v !== undefined && Number.isFinite(v));
-    const vzs = validSteps
-      .filter((s) => !s.isMonocularOnly)
-      .map((s) => s.vz)
-      .filter((v): v is number => v !== undefined && Number.isFinite(v));
-    const vs = validSteps.map((s) => s.v).filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const vxs = snapRows.length > 0 ? snapRows.map((r) => r.vx).filter((v): v is number => v !== null && Number.isFinite(v)) : validSteps.map((s) => s.vx).filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const vys = snapRows.length > 0 ? snapRows.map((r) => r.vy).filter((v): v is number => v !== null && Number.isFinite(v)) : validSteps.map((s) => s.vy).filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const vzs = snapRows.length > 0 ? snapRows.map((r) => r.vz).filter((v): v is number => v !== null && Number.isFinite(v)) : validSteps.filter((s) => !s.isMonocularOnly).map((s) => s.vz).filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const vs = snapRows.length > 0 ? snapRows.map((r) => r.speed).filter((v): v is number => v !== null && Number.isFinite(v)) : validSteps.map((s) => s.v).filter((v): v is number => v !== undefined && Number.isFinite(v));
 
-    const axs = validSteps.map((s) => s.ax).filter((v): v is number => v !== undefined && Number.isFinite(v));
-    const ays = validSteps.map((s) => s.ay).filter((v): v is number => v !== undefined && Number.isFinite(v));
-    const azs = validSteps
-      .filter((s) => !s.isMonocularOnly)
-      .map((s) => s.az)
-      .filter((v): v is number => v !== undefined && Number.isFinite(v));
-    const as = validSteps.map((s) => s.a).filter((v): v is number => v !== undefined && Number.isFinite(v));
-    const gForces = as.map((a) => Math.abs(a) / 9.80665);
+    const axs = snapRows.length > 0 ? snapRows.map((r) => r.ax).filter((v): v is number => v !== null && Number.isFinite(v)) : validSteps.map((s) => s.ax).filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const ays = snapRows.length > 0 ? snapRows.map((r) => r.ay).filter((v): v is number => v !== null && Number.isFinite(v)) : validSteps.map((s) => s.ay).filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const azs = snapRows.length > 0 ? snapRows.map((r) => r.az).filter((v): v is number => v !== null && Number.isFinite(v)) : validSteps.filter((s) => !s.isMonocularOnly).map((s) => s.az).filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const as = snapRows.length > 0 ? snapRows.map((r) => r.accelMag).filter((v): v is number => v !== null && Number.isFinite(v)) : validSteps.map((s) => s.a).filter((v): v is number => v !== undefined && Number.isFinite(v));
+    const gForces = snapRows.length > 0 ? snapRows.map((r) => r.gForce).filter((v): v is number => v !== null && Number.isFinite(v)) : as.map((a) => Math.abs(a) / 9.80665);
     const machs = vs.map((v) => Math.abs(v) / localSoundSpeedMps);
     const kes = vs.map((v) => 0.5 * massKg * v * v);
+    const lastSnap = snapRows.length > 0 ? snapRows[snapRows.length - 1] : null;
+    const firstSnap = snapRows.length > 0 ? snapRows[0] : null;
+    const isImuMode = telemetrySnapshot?.accelFrameMode === 'specific_force_imu';
 
     const pushRow = (label: string, stats: [string, string, string, string]) => {
       section4SummaryRows.push([label, stats[0], stats[1], stats[2], stats[3]]);
     };
 
-    pushRow('X Position (m)', finiteStats(xs, 4, summary.finalPos.x));
-    pushRow('Y Position (m)', finiteStats(ys, 4, summary.finalPos.y));
+    pushRow(relativeToOrigin ? 'dX Displacement (m)' : 'X Position (m)', finiteStats(xs, 4, lastSnap ? lastSnap.xDisplay : summary.finalPos.x));
+    pushRow(relativeToOrigin ? 'dY Displacement (m)' : 'Y Position (m)', finiteStats(ys, 4, lastSnap ? lastSnap.yDisplay : summary.finalPos.y));
     if (is3D) {
-      pushRow('Z Position (m)', finiteStats(zs, 4, summary.finalPos.z));
+      pushRow(
+        relativeToOrigin ? 'dZ Displacement (m)' : 'Z Position (m)',
+        finiteStats(zs, 4, lastSnap ? lastSnap.zDisplay : summary.finalPos.z)
+      );
     }
-    pushRow('Vx Velocity (m/s)', finiteStats(vxs, 3, lastValid.vx));
-    pushRow('Vy Velocity (m/s)', finiteStats(vys, 3, lastValid.vy));
+    pushRow('Vx Velocity (m/s)', finiteStats(vxs, 3, lastSnap ? lastSnap.vx : lastValid.vx));
+    pushRow('Vy Velocity (m/s)', finiteStats(vys, 3, lastSnap ? lastSnap.vy : lastValid.vy));
     if (is3D) {
-      pushRow('Vz Velocity (m/s)', finiteStats(vzs, 3, lastValid.isMonocularOnly ? null : lastValid.vz));
+      pushRow('Vz Velocity (m/s)', finiteStats(vzs, 3, lastSnap ? lastSnap.vz : (lastValid.isMonocularOnly ? null : lastValid.vz)));
     }
-    pushRow('Resultant Speed |v| (m/s)', finiteStats(vs, 3, lastValid.v));
-    pushRow('Ax Accel (m/s^2)', finiteStats(axs, 3, lastValid.ax));
-    pushRow('Ay Accel (m/s^2)', finiteStats(ays, 3, lastValid.ay));
+    pushRow('Resultant Speed |v| (m/s)', finiteStats(vs, 3, lastSnap ? lastSnap.speed : lastValid.v));
+    pushRow(isImuMode ? 'Ax Specific Force (m/s^2)' : 'Ax Accel (m/s^2)', finiteStats(axs, 3, lastSnap ? lastSnap.ax : lastValid.ax));
+    pushRow(isImuMode ? 'Ay Specific Force (m/s^2)' : 'Ay Accel (m/s^2)', finiteStats(ays, 3, lastSnap ? lastSnap.ay : lastValid.ay));
     if (is3D) {
-      pushRow('Az Accel (m/s^2)', finiteStats(azs, 3, lastValid.isMonocularOnly ? null : lastValid.az));
+      pushRow(isImuMode ? 'Az Specific Force (m/s^2)' : 'Az Accel (m/s^2)', finiteStats(azs, 3, lastSnap ? lastSnap.az : (lastValid.isMonocularOnly ? null : lastValid.az)));
     }
-    pushRow('Resultant Accel |a| (m/s^2)', finiteStats(as, 3, lastValid.a));
-    const lastA = typeof lastValid.a === 'number' && Number.isFinite(lastValid.a) ? lastValid.a : null;
-    const lastV = typeof lastValid.v === 'number' && Number.isFinite(lastValid.v) ? lastValid.v : null;
-    pushRow('Load Factor (G)', finiteStats(gForces, 2, lastA !== null ? Math.abs(lastA) / 9.80665 : null));
+    pushRow(isImuMode ? 'IMU Specific Force |a-g| (m/s^2)' : 'Resultant Accel |a| (m/s^2)', finiteStats(as, 3, lastSnap ? lastSnap.accelMag : lastValid.a));
+    const lastV = lastSnap ? lastSnap.speed : (typeof lastValid.v === 'number' && Number.isFinite(lastValid.v) ? lastValid.v : null);
+    pushRow(isImuMode ? 'IMU Load Factor (G, a-g)' : 'Load Factor (G)', finiteStats(gForces, 3, lastSnap ? lastSnap.gForce : null));
     pushRow(
       `Mach Number (a = ${localSoundSpeedMps.toFixed(2)} m/s)`,
       finiteStats(machs, 3, lastV !== null ? Math.abs(lastV) / localSoundSpeedMps : null)
@@ -1453,26 +1745,18 @@ export function buildReportNarrativePackage(params: {
     // Table 4.2: Defense Drop-Test & Ballistic Performance Metrics
     const t0 = resolveStepEventTimeSec(firstValid);
     const tEnd = resolveStepEventTimeSec(lastValid);
-    const initVStr =
-      summary.releaseVelocity !== undefined
-        ? `${summary.releaseVelocity.toFixed(3)} m/s`
-        : `${(firstValid.v ?? 0).toFixed(3)} m/s`;
-    const termVStr =
-      summary.terminalVelocity !== undefined
-        ? `${summary.terminalVelocity.toFixed(3)} m/s`
-        : `${(lastValid.v ?? 0).toFixed(3)} m/s`;
-    const firstVz =
-      is3D && !firstValid.isMonocularOnly && typeof firstValid.vz === 'number' && Number.isFinite(firstValid.vz)
-        ? firstValid.vz
-        : null;
-    const lastVz =
-      is3D && !lastValid.isMonocularOnly && typeof lastValid.vz === 'number' && Number.isFinite(lastValid.vz)
-        ? lastValid.vz
-        : null;
-    const initCompStr = `Vx=${(firstValid.vx ?? 0).toFixed(2)}, Vy=${(firstValid.vy ?? 0).toFixed(2)}${
+    const initVStr = `${(snapSummary?.releaseSpeedMps ?? summary.releaseVelocity ?? firstValid.v ?? 0).toFixed(3)} m/s`;
+    const termVStr = `${(snapSummary?.terminalSpeedMps ?? summary.terminalVelocity ?? lastValid.v ?? 0).toFixed(3)} m/s`;
+    const initVx = firstSnap?.vx ?? firstValid.vx ?? 0;
+    const initVy = firstSnap?.vy ?? firstValid.vy ?? 0;
+    const firstVz = is3D ? (firstSnap?.vz ?? null) : null;
+    const termVx = lastSnap?.vx ?? lastValid.vx ?? 0;
+    const termVy = lastSnap?.vy ?? lastValid.vy ?? 0;
+    const lastVz = is3D ? (lastSnap?.vz ?? null) : null;
+    const initCompStr = `Vx=${initVx.toFixed(2)}, Vy=${initVy.toFixed(2)}${
       firstVz !== null ? `, Vz=${firstVz.toFixed(2)}` : ''
     } m/s`;
-    const termCompStr = `Vx=${(lastValid.vx ?? 0).toFixed(2)}, Vy=${(lastValid.vy ?? 0).toFixed(2)}${
+    const termCompStr = `Vx=${termVx.toFixed(2)}, Vy=${termVy.toFixed(2)}${
       lastVz !== null ? `, Vz=${lastVz.toFixed(2)}` : ''
     } m/s`;
     const qualityNote =
@@ -1480,40 +1764,54 @@ export function buildReportNarrativePackage(params: {
         ? ` (${summary.rejectedStepCount ?? 0} rejected, ${summary.monocularStepCount ?? 0} monocular-only)`
         : ' (100% valid)';
 
-    const activeDropDisp =
-      resolvedGravity.axis === 'Z' && summary.displacementZ !== undefined
-        ? summary.displacementZ
-        : summary.displacementY;
-    const activeDropMag = Math.abs(activeDropDisp);
-    const activeVertAccel =
-      resolvedGravity.axis === 'Z' && summary.meanAz !== undefined
-        ? summary.meanAz
-        : summary.meanAy;
+    const activeGravAxis = snapSummary?.gravityAxis ?? resolvedGravity.axis;
+    const activeDropDisp = snapSummary ? snapSummary.signedVerticalDispM : (resolvedGravity.axis === 'Z' && summary.displacementZ !== undefined ? summary.displacementZ : summary.displacementY);
+    const activeDropMag = snapSummary ? snapSummary.dropHeightM : Math.abs(activeDropDisp);
+    const activeVertAccel = snapSummary ? snapSummary.meanVerticalAccelMps2 : (resolvedGravity.axis === 'Z' && summary.meanAz !== undefined ? summary.meanAz : summary.meanAy);
     const activeDeltaPe = massKg * 9.80665 * activeDropMag;
+    const dispXSigned = snapSummary ? snapSummary.displacementXM : summary.displacementX;
+    const dispYSigned = snapSummary ? snapSummary.displacementYM : summary.displacementY;
+    const dispZSigned = snapSummary ? snapSummary.displacementZM : (summary.displacementZ ?? null);
+    const horizDriftM = snapSummary ? snapSummary.horizontalDriftM : Math.abs(dispXSigned);
 
     section4DropTestRows.push(
-      ['Time of Flight / Observation Window', `${summary.deltaTime.toFixed(4)} s (t0 = ${t0.toFixed(4)} s to t_end = ${tEnd.toFixed(4)} s)`],
+      ['Time of Flight / Observation Window', `${(snapSummary?.durationSec ?? summary.deltaTime).toFixed(4)} s (t0 = ${t0.toFixed(4)} s to t_end = ${tEnd.toFixed(4)} s)`],
       ['Valid Kinematic Samples', `${validSteps.length} of ${steps.length} frames${qualityNote}`],
-      ['Active Physical Gravity Axis', resolvedGravity.label],
+      [
+        'Coordinate & Accel Convention',
+        telemetrySnapshot
+          ? `${telemetrySnapshot.coordinateConvention.shortTag} | ${isImuMode ? 'IMU Specific Force (a - g)' : 'Kinematic Inertial (a)'}`
+          : resolvedGravity.label,
+      ],
       [
         'Vertical Drop / Elevation Excursion',
-        `${activeDropMag.toFixed(4)} m [Axis ${resolvedGravity.axis}: d${resolvedGravity.axis} = ${activeDropDisp.toFixed(4)} m]`,
+        `${activeDropMag.toFixed(4)} m [Axis ${activeGravAxis}: d${activeGravAxis} = ${activeDropDisp.toFixed(4)} m]`,
       ],
       [
-        'Horizontal Downrange / Lateral Drift',
-        resolvedGravity.axis === 'Z'
-          ? `dX = ${summary.displacementX.toFixed(4)} m | Crossrange dY = ${summary.displacementY.toFixed(4)} m`
-          : `dX = ${summary.displacementX.toFixed(4)} m${
-              summary.displacementZ !== undefined ? ` | Depth/Cross dZ = ${summary.displacementZ.toFixed(4)} m` : ''
-            }`,
+        'Horizontal Drift & Axial Displacement',
+        `Drift = ${horizDriftM.toFixed(4)} m | dX = ${dispXSigned.toFixed(4)} m, dY = ${dispYSigned.toFixed(4)} m${
+          dispZSigned !== null ? `, dZ = ${dispZSigned.toFixed(4)} m` : ''
+        }`,
       ],
       [
-        'Total Path Length & Net Displacement',
-        `Path L = ${(summary.pathLength ?? summary.totalDisplacement).toFixed(4)} m | Net = ${summary.totalDisplacement.toFixed(4)} m${
-          summary.slantRange !== undefined ? ` | Slant Range R = ${summary.slantRange.toFixed(4)} m` : ''
+        'Total Path Distance s(t) & Net Displacement |dr|',
+        `Path s = ${(snapSummary?.pathLengthM ?? summary.pathLength ?? summary.totalDisplacement).toFixed(4)} m | Net |dr| = ${(snapSummary?.netDisplacementM ?? summary.totalDisplacement).toFixed(4)} m`,
+      ],
+      [
+        'Reference Origin Tare & Release Boundary',
+        `${relativeToOrigin ? `t0 Tare ON (F#${tareFrame0}, x0=0, y0=0)` : 'World Axes (Untared)'} | ${
+          resolveReleaseBoundaryMode(graphConfig) === 'rest_clamped'
+            ? 'v(t0) = 0.000 m/s Stationary Release Enforced'
+            : 'Free 2nd-Order Lagrange Initial Velocity'
         }`,
       ],
       ['Initial Release Velocity (t0)', `${initVStr} (${initCompStr})`],
+      [
+        'Mean Resultant Velocity (Overall)',
+        `${(snapSummary?.meanSpeedMps ?? summary.meanVelocity).toFixed(3)} m/s (Avg |dr|/dt = ${(snapSummary?.avgVelocityMagMps ?? summary.totalDisplacement / Math.max(1e-9, summary.deltaTime)).toFixed(3)} m/s | Mean Vx=${(vxs.length ? vxs.reduce((a, b) => a + b, 0) / vxs.length : summary.meanVx).toFixed(2)}, Vy=${(vys.length ? vys.reduce((a, b) => a + b, 0) / vys.length : summary.meanVy).toFixed(2)}${
+          is3D && vzs.length ? `, Vz=${(vzs.reduce((a, b) => a + b, 0) / vzs.length).toFixed(2)}` : ''
+        } m/s)`,
+      ],
       [
         'Peak Resultant Velocity',
         `${summary.maxVelocity.toFixed(3)} m/s${
@@ -1863,12 +2161,16 @@ export function buildReportNarrativePackage(params: {
     section3RotationalBudgetRows,
     section4KinematicsParagraph,
     section4SummaryRows,
+    section4TestConditionsRows,
+    section4OfficialParameterRows,
+    section4SensorAgreementRows,
     section4DropTestRows,
     section4SixDofParagraph,
     section4SixDofRows,
     section4ClearanceEnvelopeRows,
     section4MultiTrackRows,
     section4PlotInterpretation,
+    telemetrySnapshot,
     soundSpeedMps: localSoundSpeedMps,
     activeProfileId: activeProfile.profileId,
     provenanceAppendix: {
